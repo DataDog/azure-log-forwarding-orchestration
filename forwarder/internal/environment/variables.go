@@ -26,6 +26,7 @@ const (
 	PiiScrubberRules                  = "PII_SCRUBBER_RULES"
 	VersionTag                        = "VERSION_TAG"
 	SplitVnetFlowTuples               = "SPLIT_VNET_FLOW_TUPLES"
+	SplitNSGFlowTuples                = "SPLIT_NSG_FLOW_TUPLES"
 )
 
 func Get(envVar string) string {
