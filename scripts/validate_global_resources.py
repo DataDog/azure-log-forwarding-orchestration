@@ -3611,6 +3611,18 @@ class Lab:
         return True
 
     def delivery(self, phase: str, globals_expected: bool) -> None:
+        receipt: dict[str, Any] = {
+            "complete": False,
+            "phase": phase,
+            "run_id": self.run_id,
+            "config_digest": self.state["config_digest"],
+            "collector_sha256": HARNESS_SHA256,
+            "started_at": datetime.now(UTC).isoformat(),
+            "globals_expected": globals_expected,
+            "sources": [],
+            "rejected_globals": [],
+        }
+        self.evidence("delivery-" + phase, receipt)
         self.wait(
             lambda: self.routes_ready(globals_expected),
             self.config["deadlines"]["export"],
@@ -3622,6 +3634,7 @@ class Lab:
                 raise ValidationError("A global bucket reached a published cache")
         self.evidence("resources-" + phase, resources)
         self.evidence("assignments-" + phase, assignments)
+        receipt.update(resources_sha256=digest(resources), assignments_sha256=digest(assignments))
         for source, info in self.state["sources"].items():
             started_at = datetime.now(UTC).isoformat()
             sub = info["subscription"]
@@ -3629,6 +3642,7 @@ class Lab:
             if info["kind"] != "regional" and not globals_expected:
                 if source.lower() in bucket:
                     raise ValidationError("Baseline unexpectedly admitted a global fixture")
+                receipt["rejected_globals"].append(source.lower())
                 continue
             if source.lower() not in bucket:
                 raise ValidationError("Runtime discovery has not placed the source")
@@ -3692,6 +3706,41 @@ class Lab:
                 info["kind"] == "tm",
                 probe_window,
             )
+            suffix = digest(marker + started_at)[:12]
+            blob_key, datadog_key = "blob-" + suffix, "datadog-" + suffix
+            blob = self.state["evidence"].get(blob_key, {})
+            datadog = self.state["evidence"].get(datadog_key, {})
+            if (
+                blob.get("source") != source
+                or blob.get("marker") != marker
+                or blob.get("stimulus_started_at") != started_at
+                or not blob.get("proofs")
+                or datadog.get("source") != source
+                or datadog.get("marker") != marker
+                or not datadog.get("event_ids")
+                or blob.get("probe_window") != probe_window
+                or datadog.get("probe_window") != probe_window
+            ):
+                raise ValidationError("Delivery lacks matched source export and ingested-event receipts")
+            setting_key = "setting-" + phase + "-" + digest(source)[:12]
+            receipt["sources"].append(
+                {
+                    "source": source.lower(),
+                    "subscription": sub,
+                    "kind": info["kind"],
+                    "destination": destination.lower(),
+                    "stimulus_started_at": started_at,
+                    "marker": marker,
+                    "observations": [
+                        {"key": key, "sha256": digest(self.state["evidence"][key])}
+                        for key in (setting_key, blob_key, datadog_key)
+                    ],
+                }
+            )
+        if not receipt["sources"]:
+            raise ValidationError("Delivery has no included source observations")
+        receipt.update(complete=True, completed_at=datetime.now(UTC).isoformat())
+        self.evidence("delivery-" + phase, receipt)
 
     def probes(self, source: str, info: dict[str, Any]) -> dict[str, str]:
         window = {}

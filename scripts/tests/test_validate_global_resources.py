@@ -3608,6 +3608,144 @@ class TestLab(unittest.TestCase):
             [{"status": "Up", "time": recovery["time"]}],
         )
 
+    def delivery_fixture(self, *, globals_expected=True):
+        region = self.lab.config["region"]
+        config_id = "123456abcdef"
+        sources = {
+            self.lab.rg(self.lab.sub_a, "source-a").lower() + "/providers/microsoft.web/sites/origin": {
+                "subscription": self.lab.sub_a,
+                "kind": "regional",
+                "host": "owned-origin.example",
+            },
+            self.lab.rg(self.lab.sub_b, "source-b").lower()
+            + "/providers/microsoft.network/trafficmanagerprofiles/global": {
+                "subscription": self.lab.sub_b,
+                "kind": "tm",
+                "endpoint_name": "same-endpoint-across-phases",
+            },
+        }
+        self.lab.state.update(sources=sources, setting_name="datadog_log_forwarding_123456abcdef")
+        resources, assignments = {}, {}
+        for source, info in sources.items():
+            if not globals_expected and info["kind"] != "regional":
+                continue
+            sub = info["subscription"]
+            resources.setdefault(sub, {}).setdefault(region, {})[source] = {"include": True}
+            assignments.setdefault(sub, {}).setdefault(region, {"resources": {}})["resources"][source] = config_id
+        self.lab.cache = Mock(side_effect=lambda name: resources if name == "resources.json" else assignments)
+        self.lab.routes_ready = Mock(return_value=True)
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.http = Mock(return_value=True)
+        self.lab.probes = Mock(return_value={"down_requested_at": "2026-12-04T00:01:00+00:00"})
+
+        def az(args):
+            if args[:2] == ["resource", "show"]:
+                return {"name": "ddlogstorage" + config_id, "location": region}
+            if args[:3] == ["monitor", "diagnostic-settings", "categories"]:
+                return [{"name": "actual-category"}]
+            self.assertEqual(args[:3], ["monitor", "diagnostic-settings", "list"])
+            sub = args[args.index("--subscription") + 1]
+            return [
+                {
+                    "name": self.lab.state["setting_name"],
+                    "storageAccountId": self.lab.rg(sub, self.config["control_plane_group"])
+                    + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage"
+                    + config_id,
+                }
+            ]
+
+        def observe(source, account, sub, marker, started, probe, window):
+            suffix = validation.digest(marker + started)[:12]
+            self.lab.evidence(
+                "blob-" + suffix,
+                {
+                    "source": source,
+                    "account": account,
+                    "marker": marker,
+                    "stimulus_started_at": started,
+                    "probe_window": window,
+                    "proofs": [{"blob": "observed.json", "sha256": "a" * 64}],
+                },
+            )
+            self.lab.evidence(
+                "datadog-" + suffix,
+                {"source": source, "marker": marker, "event_ids": ["actual-event-" + suffix], "probe_window": window},
+            )
+
+        self.lab.az = az
+        self.lab.observe_blob_and_datadog = Mock(side_effect=observe)
+        return sources, resources, assignments
+
+    def test_delivery_binds_each_phase_to_its_own_export_and_ingested_event_receipts(self):
+        sources, resources, assignments = self.delivery_fixture()
+        self.lab.delivery("candidate", True)
+        self.lab.delivery("late", True)
+        candidate = self.lab.state["evidence"]["delivery-candidate"]
+        late = self.lab.state["evidence"]["delivery-late"]
+        for receipt in (candidate, late):
+            self.assertTrue(receipt["complete"])
+            self.assertEqual(receipt["run_id"], self.lab.run_id)
+            self.assertEqual(receipt["config_digest"], self.lab.state["config_digest"])
+            self.assertEqual(receipt["collector_sha256"], validation.HARNESS_SHA256)
+            self.assertEqual(receipt["resources_sha256"], validation.digest(resources))
+            self.assertEqual(receipt["assignments_sha256"], validation.digest(assignments))
+            self.assertEqual({x["source"] for x in receipt["sources"]}, set(sources))
+            for item in receipt["sources"]:
+                for observation in item["observations"]:
+                    self.assertEqual(
+                        observation["sha256"], validation.digest(self.lab.state["evidence"][observation["key"]])
+                    )
+        first = next(x for x in candidate["sources"] if x["kind"] == "tm")
+        second = next(x for x in late["sources"] if x["kind"] == "tm")
+        self.assertEqual(first["marker"], second["marker"])
+        self.assertNotEqual(first["stimulus_started_at"], second["stimulus_started_at"])
+        self.assertNotEqual(first["observations"], second["observations"])
+
+    def test_delivery_records_rejected_globals_without_inventing_events(self):
+        sources, _, _ = self.delivery_fixture(globals_expected=False)
+        self.lab.delivery("baseline", False)
+        receipt = self.lab.state["evidence"]["delivery-baseline"]
+        self.assertTrue(receipt["complete"])
+        self.assertEqual(
+            [x["source"] for x in receipt["sources"]], [next(s for s, i in sources.items() if i["kind"] == "regional")]
+        )
+        self.assertEqual(receipt["rejected_globals"], [next(s for s, i in sources.items() if i["kind"] == "tm")])
+
+    def test_failed_delivery_invalidates_a_previous_passing_phase(self):
+        self.delivery_fixture()
+        self.lab.delivery("candidate", True)
+        original = self.lab.observe_blob_and_datadog
+        calls = 0
+
+        def fail_later(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise validation.ValidationError("Missing actual source event")
+            return original(*args)
+
+        self.lab.observe_blob_and_datadog = Mock(side_effect=fail_later)
+        with self.assertRaisesRegex(validation.ValidationError, "Missing actual"):
+            self.lab.delivery("candidate", True)
+        persisted = json.loads(self.lab.path.read_text())["evidence"]["delivery-candidate"]
+        self.assertFalse(persisted["complete"])
+        self.assertNotIn("completed_at", persisted)
+
+    def test_delivery_cannot_pass_without_new_export_and_datadog_observations(self):
+        self.delivery_fixture()
+        self.lab.delivery("candidate", True)
+        self.lab.observe_blob_and_datadog = Mock()
+        with self.assertRaisesRegex(validation.ValidationError, "matched source"):
+            self.lab.delivery("candidate", True)
+        self.assertFalse(self.lab.state["evidence"]["delivery-candidate"]["complete"])
+
+    def test_delivery_cannot_record_success_without_an_included_source(self):
+        self.delivery_fixture()
+        self.lab.state["sources"] = {}
+        with self.assertRaisesRegex(validation.ValidationError, "no included source"):
+            self.lab.delivery("candidate", True)
+        self.assertFalse(self.lab.state["evidence"]["delivery-candidate"]["complete"])
+
     def test_probe_proof_keeps_both_blob_identities_and_ingested_transitions(self):
         source = "/subscriptions/sub/providers/Microsoft.Network/trafficManagerProfiles/source"
         marker = "unique-endpoint"
