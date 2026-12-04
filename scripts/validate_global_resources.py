@@ -3789,6 +3789,30 @@ class Lab:
         return observation
 
     def routes_ready(self, globals_expected: bool) -> bool:
+        account = self.state["cache_account"]
+        with self.storage_auth(self.sub_b, self.config["control_plane_group"], account):
+            for name in ("resources.json", "assignments.json"):
+                result = self.az(
+                    [
+                        "storage",
+                        "blob",
+                        "exists",
+                        "--subscription",
+                        self.sub_b,
+                        "--account-name",
+                        account,
+                        "--auth-mode",
+                        "key",
+                        "--container-name",
+                        "control-plane-cache",
+                        "--name",
+                        name,
+                    ]
+                )
+                if not isinstance(result, dict) or type(result.get("exists")) is not bool:
+                    raise ValidationError("Cache blob existence is unknown")
+                if not result["exists"]:
+                    return False
         resources = self.cache("resources.json")
         assignments = self.cache("assignments.json")
         for source, info in self.state["sources"].items():

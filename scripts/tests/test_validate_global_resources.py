@@ -2149,14 +2149,21 @@ class TestLab(unittest.TestCase):
         self.lab.state.update(
             sources={source: {"kind": "tm", "subscription": sub}},
             setting_name="owned-setting",
+            cache_account="cacheaccount",
         )
+        self.lab.storage_auth = Mock(return_value=contextlib.nullcontext())
+        self.lab.az = Mock(return_value={"exists": True})
         stale = {sub: {"westus": {"resources": {source.lower(): "configuration"}}}}
         with (
             patch.object(self.lab, "cache", side_effect=[{}, stale]),
             self.assertRaisesRegex(validation.ValidationError, "global assignment"),
         ):
             self.lab.routes_ready(False)
-        self.lab.az = Mock(return_value=[{"name": "owned-setting"}])
+        self.lab.az = Mock(
+            side_effect=lambda args: {"exists": True}
+            if args[:3] == ["storage", "blob", "exists"]
+            else [{"name": "owned-setting"}]
+        )
         with (
             patch.object(self.lab, "cache", return_value={}),
             self.assertRaisesRegex(validation.ValidationError, "global export"),
@@ -3778,25 +3785,91 @@ class TestLab(unittest.TestCase):
         self.assertIn("payload-ran", result.stdout)
         self.assertNotIn("private-sas", self.lab.path.read_text())
 
+    def test_delivery_readiness_waits_for_both_cache_blobs(self):
+        self.lab.state.update(
+            cache_account="cacheaccount",
+            sources={"/source": {"subscription": self.lab.sub_a, "kind": "regional"}},
+            setting_name="owned-setting",
+        )
+        present = {"resources.json": False, "assignments.json": False}
+        resources = {self.lab.sub_a: {"eastus": {"/source": {"include": True}}}}
+        assignments = {self.lab.sub_a: {"eastus": {"resources": {"/source": "abc"}}}}
+        destination = (
+            self.lab.rg(self.lab.sub_a, self.config["control_plane_group"])
+            + "/providers/Microsoft.Storage/storageAccounts/ddlogstorageabc"
+        )
+
+        def az(args):
+            if args[:3] == ["storage", "blob", "exists"]:
+                return {"exists": present[args[args.index("--name") + 1]]}
+            return {"value": [{"name": "owned-setting", "storageAccountId": destination}]}
+
+        def read_cache(name):
+            if not present[name]:
+                raise validation.CLIError("command-error", 3)
+            return resources if name == "resources.json" else assignments
+
+        self.lab.az = az
+        with (
+            patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
+            patch.object(
+                self.lab,
+                "cache",
+                side_effect=read_cache,
+            ) as cache,
+        ):
+            self.assertFalse(self.lab.routes_ready(False))
+            cache.assert_not_called()
+            present["resources.json"] = True
+            self.assertFalse(self.lab.routes_ready(False))
+            cache.assert_not_called()
+            present["assignments.json"] = True
+            self.assertTrue(self.lab.routes_ready(False))
+            self.assertEqual(cache.call_count, 2)
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def test_delivery_cache_readiness_preserves_unknown_and_failed_reads(self):
+        self.lab.state["cache_account"] = "cacheaccount"
+        with patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()):
+            for response in ({}, {"exists": None}, {"exists": 1}, []):
+                with self.subTest(response=response):
+                    self.lab.az = Mock(return_value=response)
+                    with self.assertRaisesRegex(validation.ValidationError, "Cache blob existence is unknown"):
+                        self.lab.routes_ready(False)
+            for category in ("forbidden", "timeout", "command-error"):
+                with self.subTest(category=category):
+                    self.lab.az = Mock(side_effect=validation.CLIError(category))
+                    with self.assertRaises(validation.CLIError):
+                        self.lab.routes_ready(False)
+
     def test_delivery_readiness_requires_actual_assignment_and_owned_setting(self):
+        self.lab.state["cache_account"] = "cacheaccount"
         self.lab.state["sources"] = {"/source": {"subscription": self.lab.sub_a, "kind": "regional"}}
         self.lab.state["setting_name"] = "owned-setting"
         resources = {self.lab.sub_a: {"eastus": {"/source": {"include": True}}}}
         assignments = {}
-        with patch.object(
-            self.lab,
-            "cache",
-            side_effect=lambda name: resources if name == "resources.json" else assignments,
+        settings = []
+        self.lab.az = Mock(
+            side_effect=lambda args: {"exists": True}
+            if args[:3] == ["storage", "blob", "exists"]
+            else {"value": settings}
+        )
+        with (
+            patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
+            patch.object(
+                self.lab,
+                "cache",
+                side_effect=lambda name: resources if name == "resources.json" else assignments,
+            ),
         ):
             self.assertFalse(self.lab.routes_ready(True))
             assignments[self.lab.sub_a] = {"eastus": {"resources": {"/source": "abc"}}}
-            self.lab.az = Mock(return_value={"value": []})
             self.assertFalse(self.lab.routes_ready(True))
             expected = (
                 self.lab.rg(self.lab.sub_a, self.config["control_plane_group"])
                 + "/providers/Microsoft.Storage/storageAccounts/ddlogstorageabc"
             )
-            self.lab.az.return_value = {"value": [{"name": "owned-setting", "storageAccountId": expected}]}
+            settings.append({"name": "owned-setting", "storageAccountId": expected})
             self.assertTrue(self.lab.routes_ready(True))
 
     def test_operator_storage_auth_is_ephemeral_and_never_journaled(self):
