@@ -226,6 +226,58 @@ class TestLab(unittest.TestCase):
                     self.lab.qa()
                 self.assertFalse(any(args[:3] == ["storage", "blob", "download"] for args in calls))
 
+    def test_bootstrap_registry_uses_the_existing_installer_parameter_without_secret_argv(self):
+        self.lab.stage_script = Mock(return_value=("https://private.blob.core.windows.net", "SAS_CANARY"))
+        self.lab.installer = Mock(return_value=self.root)
+        self.lab.deployment_succeeded = Mock(return_value=True)
+        self.lab.deployment_tree = Mock()
+        self.lab.discover_tasks = Mock()
+        self.lab.capture_initial_script = Mock()
+        self.lab.job_executions = Mock(return_value=[{"properties": {"status": "Succeeded"}}])
+        self.lab.pause = Mock()
+        self.lab.capture_grants = Mock()
+        self.lab.stage_tasks = Mock()
+        self.lab.resume_periodic = Mock()
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.state["tasks"] = {"deployer_task": "/owned/deployer"}
+        observed = []
+
+        def az(args):
+            self.assertEqual(args[:3], ["deployment", "mg", "create"])
+            path = Path(args[args.index("--parameters") + 1][1:])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            values = json.loads(path.read_text())["parameters"]
+            observed.append(values.get("imageRegistry"))
+            self.assertNotIn("SAS_CANARY", str(args))
+            self.assertNotIn("DD_KEY_CANARY", str(args))
+            return {}
+
+        self.lab.az = az
+        with patch.dict(os.environ, {self.config["datadog_api_key_env"]: "DD_KEY_CANARY"}):
+            self.lab.config["bootstrap_registry"] = "lfoqa.azurecr.io"
+            self.lab.install_baseline()
+            self.lab.config.pop("bootstrap_registry")
+            self.lab.install_baseline()
+        self.assertEqual(observed, [{"value": "lfoqa.azurecr.io"}, None])
+        self.assertNotIn("SAS_CANARY", self.lab.path.read_text())
+        self.assertNotIn("DD_KEY_CANARY", self.lab.path.read_text())
+
+    def test_bootstrap_registry_rejects_credentials_urls_and_ambiguous_prefixes(self):
+        for prefix in (
+            "https://lfoqa.azurecr.io",
+            "user:SECRET@lfoqa.azurecr.io",
+            "lfoqa.azurecr.io/?token=SECRET",
+            "lfoqa.azurecr.io/",
+            "lfoqa.azurecr.io//namespace",
+            True,
+            "",
+        ):
+            with self.subTest(prefix=prefix):
+                config = example_config()
+                config["bootstrap_registry"] = prefix
+                with self.assertRaisesRegex(validation.ValidationError, "Bootstrap registry"):
+                    validation.validate_config(config)
+
     def test_changed_role_definition_fails_unchanged_grants_gate(self):
         resource_id = "/owned/resources-task"
         self.lab.state["runtime_principals"] = {resource_id: "runtime-principal"}

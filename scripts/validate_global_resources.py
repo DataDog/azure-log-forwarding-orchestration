@@ -256,8 +256,16 @@ def validate_config(config: dict[str, Any]) -> None:
     }
     if missing := required - config.keys():
         raise ValidationError(f"Missing configuration fields: {', '.join(sorted(missing))}")
-    if unknown := config.keys() - required - {"recovery"}:
+    if unknown := config.keys() - required - {"recovery", "bootstrap_registry"}:
         raise ValidationError(f"Unknown configuration fields: {sorted(unknown)}")
+    if "bootstrap_registry" in config and (
+        not isinstance(config["bootstrap_registry"], str)
+        or not re.fullmatch(
+            r"[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:[._/-][a-z0-9]+)*)?",
+            config["bootstrap_registry"],
+        )
+    ):
+        raise ValidationError("Bootstrap registry must be an existing image-registry prefix without credentials")
 
     def fields(value: Any, required_fields: set[str], optional_fields: set[str] | None = None) -> None:
         if (
@@ -1568,6 +1576,8 @@ class Lab:
             "storageAccountUrl": url,
             "storageAccountSas": sas,
         }
+        if "bootstrap_registry" in self.config:
+            values["imageRegistry"] = self.config["bootstrap_registry"]
         name = "lfoval-" + self.run_id
         deployment_id = f"/providers/Microsoft.Management/managementGroups/{self.config['management_group']}/providers/Microsoft.Resources/deployments/{name}"
         self.state["root_deployment"] = deployment_id

@@ -13,6 +13,7 @@
   ],
   "control_plane_group": "fresh-lfo-control-plane",
   "mode": "caj",
+  "bootstrap_registry": "lfoqa.azurecr.io",
   "scenario": "upgrade",
   "installer_checkout": "/absolute/path/integrations-management-at-pin",
   "baseline": {

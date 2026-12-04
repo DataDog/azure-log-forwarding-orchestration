@@ -20,6 +20,8 @@ Use separate run directories for each mode and scenario. Provide one or two sour
 
 Copy `scripts/global_resource_fixtures/sandbox.example.json` outside the checkout. Replace every example value. Record the existing operator identity, release owner, frozen CLI and extension versions, immutable baseline and candidate artifacts, SHA-256 digests, physical region, fresh group names, deadlines, and Datadog environment-variable references. Store credentials only in the referenced environment variables.
 
+The optional `bootstrap_registry` passes through the pinned installer's existing `imageRegistry` parameter; the example selects `lfoqa.azurecr.io`. Omit it to retain that installer's default. Use an existing compatible registry without changing pull credentials or grants. This selects bootstrap references and does not pin their mutable tags. Capture their actual runtime artifact evidence separately; a later operator-staged task digest does not prove which bootstrap image ran.
+
 The pinned installer creates a forwarding resource group with the control-plane group name in each monitored subscription. The validation tool records those exact targets and rejects pre-existing groups. It does not adopt shared QA resources, register providers, add artifact-reader grants, or change the user's Azure defaults.
 
 Use the unmodified integrations-management checkout for the selected mode:
