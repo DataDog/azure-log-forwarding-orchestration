@@ -358,7 +358,7 @@ class TestLab(unittest.TestCase):
                     self.lab.config.pop("bootstrap_registry", None)
                 else:
                     self.lab.config["bootstrap_registry"] = registry
-                image = (registry or "ddazurelfo.azurecr.io") + (
+                image = (registry or "datadoghq.azurecr.io") + (
                     "/deployer:latest" if mode == "fa" else "/deployer-caj:latest"
                 )
                 details[updater]["properties"]["template"]["containers"][0]["image"] = image
@@ -592,6 +592,177 @@ class TestLab(unittest.TestCase):
                 executions[0]["properties"]["detailedStatus"] = details
                 self.lab.capture_bootstrap_console("baseline", job, executions)
                 self.assertFalse(self.lab.state["evidence"]["bootstrap-console-baseline"]["available"])
+
+    def live_bootstrap_fixture(self):
+        job, executions, mode, calls = self.bootstrap_console_fixture()
+        group = self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+        self.lab.state["groups"][group] = {"absent_before": True, "installer": True}
+        self.lab.state.update(root_deployment="/owned/root", paused=False)
+        executions[0]["properties"]["status"] = "Running"
+        executions[0]["properties"]["detailedStatus"] = {"replicas": [{"name": executions[0]["name"] + "-replica"}]}
+        original = self.lab.az
+
+        def az(args):
+            if args[:2] == ["resource", "show"]:
+                self.assertEqual(args[-1], job["id"])
+                return job
+            return original(args)
+
+        self.lab.az = az
+        return job, executions, mode, calls
+
+    def test_live_bootstrap_stream_is_bound_to_final_identity_and_execution_after_replica_retirement(self):
+        job, executions, _, _ = self.live_bootstrap_fixture()
+        payload = (
+            json.dumps({"Log": "/app/tasks/container_app_jobs_deployer_task.py in get_public_manifests"})
+            + "\n"
+            + json.dumps({"Log": "AuthorizationPermissionMismatch RAW_LOG_CANARY"})
+            + "\n"
+        ).encode()
+        body = io.BytesIO(payload + b'{"Log":"UNREAD_TAIL_CANARY"}\n')
+
+        def open_request(request, *, timeout):
+            self.assertEqual(
+                validation.urllib.parse.parse_qs(validation.urllib.parse.urlsplit(request.full_url).query)["follow"],
+                ["true"],
+            )
+            self.assertEqual(timeout, 30)
+            return contextlib.nullcontext(body)
+
+        self.lab.deployment_succeeded = Mock(return_value=False)
+        with patch.object(validation.urllib.request, "urlopen", side_effect=open_request):
+            self.assertFalse(self.lab.bootstrap_deployment_succeeded("/owned/root", "baseline"))
+        live = self.lab.state["evidence"]["bootstrap-live-console-baseline"]
+        self.assertFalse(live["available"])
+        self.assertFalse(live["artifact_permission_denial_observed"])
+        self.assertEqual(body.tell(), len(payload))
+        self.assertEqual(live["samples"][0]["sha256"], validation.hashlib.sha256(payload).hexdigest())
+        executions[0]["properties"]["status"] = "Failed"
+        self.lab.state["paused"] = True
+        with patch.object(
+            validation.urllib.request, "urlopen", side_effect=AssertionError("Completed pod no longer exists")
+        ):
+            self.lab.capture_bootstrap_console("baseline", job, executions)
+        proof = self.lab.state["evidence"]["bootstrap-console-baseline"]
+        self.assertTrue(proof["available"])
+        self.assertTrue(proof["artifact_permission_denial_observed"])
+        self.assertEqual(proof["samples"][0]["captured_execution_status"], "Running")
+        self.assertEqual(proof["samples"][0]["execution_status"], "Failed")
+        self.assertNotIn("RAW_LOG_CANARY", self.lab.path.read_text())
+        self.assertNotIn("UNREAD_TAIL_CANARY", self.lab.path.read_text())
+        self.assertNotIn("BOOTSTRAP_LOG_TOKEN_CANARY", self.lab.path.read_text())
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def test_live_bootstrap_samples_cannot_be_reused_after_scope_source_or_execution_drift(self):
+        job, executions, _, _ = self.live_bootstrap_fixture()
+        payload = json.dumps(
+            {
+                "Log": "/app/tasks/container_app_jobs_deployer_task.py in get_public_manifests AuthorizationPermissionMismatch"
+            }
+        ).encode()
+        with patch.object(
+            validation.urllib.request, "urlopen", return_value=contextlib.nullcontext(io.BytesIO(payload))
+        ):
+            self.lab.observe_bootstrap_progress("baseline")
+        live = copy.deepcopy(self.lab.state["evidence"]["bootstrap-live-console-baseline"])
+        executions[0]["properties"]["status"] = "Failed"
+        for key, value in (
+            ("job_id", "/foreign/job"),
+            ("requested_image", "foreign.azurecr.io/deployer:latest"),
+            ("artifact_store", "https://foreign.blob.core.windows.net"),
+            ("updater_principal_id", "foreign-principal"),
+            ("config_digest", "foreign-config"),
+            ("run_id", "foreign-run"),
+            ("collector_sha256", "foreign-source"),
+            ("replica", executions[0]["name"] + "-unrecorded"),
+            ("execution", "old-execution"),
+        ):
+            with self.subTest(key=key):
+                changed = copy.deepcopy(live)
+                if key in {"replica", "execution"}:
+                    changed["samples"][0][key] = value
+                else:
+                    changed[key] = value
+                self.lab.state["evidence"]["bootstrap-live-console-baseline"] = changed
+                with patch.object(
+                    validation.urllib.request,
+                    "urlopen",
+                    side_effect=urllib.error.HTTPError(
+                        "https://eastus.azurecontainerapps.dev", 404, "withheld", Message(), None
+                    ),
+                ):
+                    self.lab.capture_bootstrap_console("baseline", job, executions)
+                self.assertFalse(
+                    self.lab.state["evidence"]["bootstrap-console-baseline"]["artifact_permission_denial_observed"]
+                )
+        self.lab.state["evidence"]["bootstrap-live-console-baseline"] = live
+        executions[0]["properties"]["status"] = "Succeeded"
+        self.lab.capture_bootstrap_console("baseline", job, executions)
+        self.assertFalse(
+            self.lab.state["evidence"]["bootstrap-console-baseline"]["artifact_permission_denial_observed"]
+        )
+
+    def test_live_bootstrap_observation_keeps_conflicting_error_codes_across_reads(self):
+        job, executions, _, _ = self.live_bootstrap_fixture()
+        for code in ("AuthorizationPermissionMismatch", "AuthorizationFailed", "AuthorizationPermissionMismatch"):
+            payload = json.dumps(
+                {"Log": "/app/tasks/container_app_jobs_deployer_task.py in get_public_manifests " + code}
+            ).encode()
+            with patch.object(
+                validation.urllib.request, "urlopen", return_value=contextlib.nullcontext(io.BytesIO(payload))
+            ):
+                self.lab.observe_bootstrap_progress("baseline")
+        executions[0]["properties"]["status"] = "Failed"
+        self.lab.capture_bootstrap_console("baseline", job, executions)
+        proof = self.lab.state["evidence"]["bootstrap-console-baseline"]
+        self.assertEqual(proof["samples"][0]["error_codes"], ["AuthorizationFailed", "AuthorizationPermissionMismatch"])
+        self.assertFalse(proof["artifact_permission_denial_observed"])
+
+    def test_live_bootstrap_reads_cannot_combine_separate_frames_and_codes_into_a_denial_witness(self):
+        job, executions, _, _ = self.live_bootstrap_fixture()
+        for text in (
+            "/app/tasks/container_app_jobs_deployer_task.py in get_public_manifests",
+            "AuthorizationPermissionMismatch from a different read",
+        ):
+            payload = json.dumps({"Log": text}).encode()
+            with patch.object(
+                validation.urllib.request, "urlopen", return_value=contextlib.nullcontext(io.BytesIO(payload))
+            ):
+                self.lab.observe_bootstrap_progress("baseline")
+        executions[0]["properties"]["status"] = "Failed"
+        self.lab.capture_bootstrap_console("baseline", job, executions)
+        self.assertFalse(
+            self.lab.state["evidence"]["bootstrap-console-baseline"]["artifact_permission_denial_observed"]
+        )
+
+    def test_live_fresh_bootstrap_observation_excludes_prior_executions(self):
+        job, executions, _, _ = self.live_bootstrap_fixture()
+        old = copy.deepcopy(executions[0])
+        self.lab.state["fresh_reset"] = {"prior_deployer_executions": [old["name"]]}
+        executions[0]["name"] = job["id"].rsplit("/", 1)[1] + "-replay"
+        replica = executions[0]["name"] + "-replica"
+        self.lab.job_executions = Mock(return_value=[old, executions[0]])
+        original = self.lab.az
+
+        def az(args):
+            if "/replicas?" in " ".join(args):
+                self.assertIn(executions[0]["name"], args[args.index("--url") + 1])
+                return {"value": [{"name": replica}]}
+            return original(args)
+
+        self.lab.az = az
+        payload = json.dumps(
+            {
+                "Log": "/app/tasks/container_app_jobs_deployer_task.py in get_public_manifests AuthorizationPermissionMismatch"
+            }
+        ).encode()
+        with patch.object(
+            validation.urllib.request, "urlopen", return_value=contextlib.nullcontext(io.BytesIO(payload))
+        ):
+            self.lab.observe_bootstrap_progress("candidate")
+        samples = self.lab.state["evidence"]["bootstrap-live-console-candidate"]["samples"]
+        self.assertEqual({sample["execution"] for sample in samples}, {executions[0]["name"]})
+        self.assertEqual(self.lab.state["operations"], [])
 
     def test_fresh_bootstrap_observation_selects_the_new_execution_and_rejects_missing_replay_history(self):
         _, _, _, executions, _ = self.bootstrap_observation_fixture()

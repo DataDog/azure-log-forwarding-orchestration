@@ -38,6 +38,7 @@ PINS = {
     "caj": "490c63e95cc46db09a5d27eff22bc546dc0af20b",
     "fa": "2e79fab6378ef62fe395f7e3468cda31ef0c94c2",
 }
+DEFAULT_BOOTSTRAP_REGISTRY = "datadoghq.azurecr.io"
 TERMINAL = {"Succeeded", "Failed", "Canceled", "Cancelled", "Stopped"}
 TASKS = ("resources_task", "scaling_task", "diagnostic_settings_task")
 SECRET_KEYS = re.compile(
@@ -1603,7 +1604,7 @@ class Lab:
                 ],
             )
         self.wait(
-            lambda: self.deployment_succeeded(deployment_id),
+            lambda: self.bootstrap_deployment_succeeded(deployment_id, "baseline"),
             self.config["deadlines"]["provision"],
         )
         self.deployment_tree(deployment_id)
@@ -1618,6 +1619,7 @@ class Lab:
         deployer_id = self.state["tasks"]["deployer_task"]
 
         def deployer_finished() -> bool:
+            self.observe_bootstrap_progress("baseline")
             executions = self.job_executions(deployer_id)
             return bool(executions) and all(e["properties"]["status"] in TERMINAL for e in executions)
 
@@ -1713,7 +1715,7 @@ class Lab:
         containers = job.get("properties", {}).get("template", {}).get("containers", [])
         if len(containers) != 1:
             raise ValidationError("Bootstrap updater has an unexpected container inventory")
-        image = self.config.get("bootstrap_registry", "ddazurelfo.azurecr.io") + (
+        image = self.config.get("bootstrap_registry", DEFAULT_BOOTSTRAP_REGISTRY) + (
             "/deployer:latest" if self.config["mode"] == "fa" else "/deployer-caj:latest"
         )
         if containers[0].get("image") != image:
@@ -1781,22 +1783,215 @@ class Lab:
         )
         self.capture_bootstrap_console(phase, job, executions)
 
+    def observe_bootstrap_progress(self, phase: str) -> None:
+        """Read live bootstrap output while ARM continues its asynchronous deployment."""
+        group = self.rg(self.sub_b, self.config["control_plane_group"])
+        ownership = self.state["groups"].get(group, {})
+        if (
+            not self.state.get("root_deployment")
+            or not ownership.get("absent_before")
+            or not ownership.get("installer")
+        ):
+            return
+        key = "bootstrap-live-console-" + phase
+        try:
+            job_id = self.state.get("tasks", {}).get("deployer_task")
+            if not job_id:
+                if not self.exists(group):
+                    return
+                jobs = self.az(
+                    [
+                        "resource",
+                        "list",
+                        "--subscription",
+                        self.sub_b,
+                        "--resource-group",
+                        self.config["control_plane_group"],
+                        "--resource-type",
+                        "Microsoft.App/jobs",
+                    ]
+                )
+                matches = [
+                    job["id"] for job in jobs if re.fullmatch(r"deployer-task-[a-f0-9]{12}", job.get("name", ""))
+                ]
+                if not matches:
+                    return
+                if len(matches) != 1:
+                    raise ValidationError("Bootstrap job discovery is ambiguous")
+                job_id = matches[0]
+            if not re.fullmatch(
+                re.escape(group) + r"/providers/Microsoft.App/jobs/deployer-task-[a-f0-9]{12}", job_id, re.I
+            ):
+                raise ValidationError("Live bootstrap observer requires the expected owned job scope")
+            prior = (
+                set(self.state.get("fresh_reset", {}).get("prior_deployer_executions", []))
+                if phase == "candidate"
+                else set()
+            )
+            executions = [
+                item
+                for item in self.job_executions(job_id)
+                if item["name"] not in prior and item["properties"]["status"] not in TERMINAL
+            ]
+            if not executions:
+                return
+            if any(
+                not isinstance(item.get("name"), str)
+                or not re.fullmatch(r"[a-z0-9-]+", item["name"])
+                or not item["name"].startswith(job_id.rsplit("/", 1)[1] + "-")
+                for item in executions
+            ):
+                raise ValidationError("Live bootstrap execution differs from its owned job")
+            job = self.az(["resource", "show", "--ids", job_id])
+            containers = job.get("properties", {}).get("template", {}).get("containers", [])
+            image = self.config.get("bootstrap_registry", DEFAULT_BOOTSTRAP_REGISTRY) + (
+                "/deployer:latest" if self.config["mode"] == "fa" else "/deployer-caj:latest"
+            )
+            store = (
+                "https://"
+                + self.state["staging_account"].rsplit("/", 1)[1]
+                + ".blob."
+                + self.cloud["suffixes"]["storageEndpoint"]
+            )
+            principal = (job.get("identity") or {}).get("principalId")
+            if (
+                job.get("id", "").lower() != job_id.lower()
+                or len(containers) != 1
+                or containers[0].get("image") != image
+            ):
+                raise ValidationError("Live bootstrap image or job scope differs from the installer")
+            stores = [
+                item.get("value") for item in containers[0].get("env", []) if item.get("name") == "STORAGE_ACCOUNT_URL"
+            ]
+            if stores != [store] or not isinstance(principal, str) or not principal:
+                raise ValidationError("Live bootstrap store or identity differs from its private installation")
+            scope = {
+                "job_id": job_id.lower(),
+                "requested_image": image,
+                "artifact_store": store,
+                "updater_principal_id": principal.lower(),
+                "config_digest": self.state["config_digest"],
+                "run_id": self.run_id,
+                "collector_sha256": HARNESS_SHA256,
+            }
+            previous = self.state["evidence"].get(key, {})
+            if previous.get("samples") and any(previous.get(field) != value for field, value in scope.items()):
+                raise ValidationError("Bootstrap scope changed between live observations")
+            observed = self.read_bootstrap_console(job, executions, store, follow=True)
+            samples = {(item["execution"], item["replica"]): item for item in previous.get("samples", [])}
+            for sample in observed["samples"]:
+                if not sample["error_codes"] and not sample["manifest_frame_observed"]:
+                    continue
+                sample_key = (sample["execution"], sample["replica"])
+                old = samples.get(sample_key)
+                if old:
+                    sample["error_codes"] = sorted(set(old["error_codes"]) | set(sample["error_codes"]))
+                    sample["manifest_frame_observed"] |= old["manifest_frame_observed"]
+                    sample["manifest_permission_denial_witness"] |= old["manifest_permission_denial_witness"]
+                    sample["capture_sha256_chain"] = digest(
+                        [old.get("capture_sha256_chain", old["sha256"]), sample["sha256"]]
+                    )
+                samples[sample_key] = sample
+            self.evidence(
+                key,
+                {
+                    **scope,
+                    "observed_at": datetime.now(UTC).isoformat(),
+                    "available": False,
+                    "artifact_permission_denial_observed": False,
+                    "samples": list(samples.values()),
+                    "latest_read_reason": observed.get("reason"),
+                    "scope": "live read samples only; final execution and identity binding required before acceptance",
+                },
+            )
+        except CLIError as exc:
+            self.evidence("bootstrap-live-read-error-" + phase, {"reason": "operator_cli_" + exc.category})
+
+    def bootstrap_deployment_succeeded(self, deployment_id: str, phase: str) -> bool:
+        complete = self.deployment_succeeded(deployment_id)
+        self.observe_bootstrap_progress(phase)
+        return complete
+
     def capture_bootstrap_console(self, phase: str, job: dict[str, Any], executions: list[dict[str, Any]]) -> None:
+        key = "bootstrap-console-" + phase
+        self.evidence(key, {"available": False, "artifact_permission_denial_observed": False})
+        live = self.state["evidence"].get("bootstrap-live-console-" + phase, {})
+        artifacts = self.state["evidence"]["bootstrap-artifacts-" + phase]
+        expected_scope = {
+            "job_id": job["id"].lower(),
+            "requested_image": artifacts["requested_image"],
+            "artifact_store": artifacts["artifact_store"],
+            "updater_principal_id": artifacts["updater_principal_id"].lower(),
+            "config_digest": self.state["config_digest"],
+            "run_id": self.run_id,
+            "collector_sha256": HARNESS_SHA256,
+        }
+        execution_map = {item["name"]: item for item in executions}
+        samples = live.get("samples", [])
+        recorded_replicas = {}
+        for item in executions:
+            details = item["properties"].get("detailedStatus")
+            replicas = details.get("replicas") if isinstance(details, dict) else None
+            recorded_replicas[item["name"]] = (
+                {
+                    replica["name"]
+                    for replica in replicas
+                    if isinstance(replica, dict) and isinstance(replica.get("name"), str)
+                }
+                if isinstance(replicas, list)
+                else set()
+            )
+        if (
+            samples
+            and all(live.get(field) == value for field, value in expected_scope.items())
+            and {sample["execution"] for sample in samples} == set(execution_map)
+            and all(sample["replica"].startswith(sample["execution"] + "-") for sample in samples)
+            and all(
+                not recorded_replicas[sample["execution"]]
+                or sample["replica"] in recorded_replicas[sample["execution"]]
+                for sample in samples
+            )
+            and all(item["properties"]["status"] in TERMINAL for item in executions)
+        ):
+            proof = json.loads(json.dumps(live))
+            for sample in proof["samples"]:
+                sample["captured_execution_status"] = sample["execution_status"]
+                sample["execution_status"] = execution_map[sample["execution"]]["properties"]["status"]
+            proof.update(
+                available=True,
+                terminal_status_observed_at=datetime.now(UTC).isoformat(),
+                scope="live log samples bound to the final bootstrap identity and execution; no sole-cause or successful-deployer claim",
+            )
+            proof["artifact_permission_denial_observed"] = bool(
+                all(
+                    sample["manifest_frame_observed"]
+                    and sample["manifest_permission_denial_witness"]
+                    and sample["error_codes"] == ["AuthorizationPermissionMismatch"]
+                    and sample["execution_status"] == "Failed"
+                    for sample in proof["samples"]
+                )
+            )
+        else:
+            proof = self.read_bootstrap_console(job, executions, artifacts["artifact_store"])
+        self.evidence(key, proof)
+
+    def read_bootstrap_console(
+        self, job: dict[str, Any], executions: list[dict[str, Any]], artifact_store: str, *, follow: bool = False
+    ) -> dict[str, Any]:
         proof: dict[str, Any] = {
             "available": False,
             "observed_at": datetime.now(UTC).isoformat(),
             "job_id": job["id"],
-            "artifact_store": self.state["evidence"]["bootstrap-artifacts-" + phase]["artifact_store"],
+            "artifact_store": artifact_store,
             "artifact_permission_denial_observed": False,
             "samples": [],
             "scope": "operator read of bootstrap console; no raw messages, auth tokens or runtime permission changes",
         }
 
-        def unavailable(reason: str) -> None:
+        def unavailable(reason: str) -> dict[str, Any]:
             proof["reason"] = reason
-            self.evidence("bootstrap-console-" + phase, proof)
+            return proof
 
-        self.evidence("bootstrap-console-" + phase, proof)
         advertised = job["properties"].get("eventStreamEndpoint")
         if not isinstance(advertised, str):
             return unavailable("unavailable_event_endpoint")
@@ -1857,7 +2052,11 @@ class Lab:
                         return unavailable("unavailable_or_incomplete_replica_inventory")
                 for replica in replicas:
                     name = replica.get("name") if isinstance(replica, dict) else None
-                    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9-]+", name):
+                    if (
+                        not isinstance(name, str)
+                        or not re.fullmatch(r"[a-z0-9-]+", name)
+                        or not name.startswith(execution["name"] + "-")
+                    ):
                         return unavailable("unavailable_replica_identity")
                     path = (
                         "/subscriptions/"
@@ -1878,35 +2077,63 @@ class Lab:
                         base
                         + path
                         + "?"
-                        + urllib.parse.urlencode({"follow": "false", "output": "json", "tailLines": 300}),
+                        + urllib.parse.urlencode({"follow": str(follow).lower(), "output": "json", "tailLines": 300}),
                     )
                     request.add_unredirected_header("Authorization", "Bearer " + token)
+                    payload = bytearray()
+                    records = 0
+                    module_seen = False
+                    manifest_method_seen = False
+                    codes_seen: set[str] = set()
+                    capture_deadline = time.monotonic() + 30
+                    cutoff = "eof"
                     with urllib.request.urlopen(request, timeout=30) as response:
-                        payload = response.read(1048577)
-                    if len(payload) > 1048576:
-                        return unavailable("log_capture_exceeded_bound")
-                    lines = [json.loads(line) for line in payload.decode().splitlines() if line.strip()]
-                    if not lines or any(
-                        not isinstance(line, dict) or not isinstance(line.get("Log"), str) for line in lines
-                    ):
-                        return unavailable("unavailable_structured_console_records")
-                    text = "\n".join(line["Log"] for line in lines)
-                    codes = sorted(
-                        set(
-                            re.findall(
-                                r"\b(?:AuthorizationPermissionMismatch|AuthorizationFailure|AuthorizationFailed|AuthenticationFailed|KeyBasedAuthenticationNotPermitted)\b",
-                                text,
+                        while True:
+                            if time.monotonic() >= capture_deadline:
+                                cutoff = "deadline"
+                                break
+                            try:
+                                line = response.readline(1048577 - len(payload))
+                            except TimeoutError:
+                                cutoff = "idle_timeout"
+                                break
+                            if not line:
+                                break
+                            payload.extend(line)
+                            if len(payload) > 1048576:
+                                return unavailable("log_capture_exceeded_bound")
+                            if not line.strip():
+                                continue
+                            record = json.loads(line.decode())
+                            if not isinstance(record, dict) or not isinstance(record.get("Log"), str):
+                                return unavailable("unavailable_structured_console_records")
+                            records += 1
+                            text = record["Log"]
+                            module_seen |= "/tasks/" + source in text
+                            manifest_method_seen |= "in get_public_manifests" in text
+                            codes_seen.update(
+                                re.findall(
+                                    r"\b(?:AuthorizationPermissionMismatch|AuthorizationFailure|AuthorizationFailed|AuthenticationFailed|KeyBasedAuthenticationNotPermitted)\b",
+                                    text,
+                                )
                             )
-                        )
-                    )
+                            if follow and module_seen and manifest_method_seen and codes_seen:
+                                cutoff = "manifest_error_marker"
+                                break
+                    if not records:
+                        return unavailable("unavailable_structured_console_records")
                     proof["samples"].append(
                         {
                             "execution": execution["name"],
                             "replica": name,
-                            "records": len(lines),
+                            "records": records,
                             "sha256": hashlib.sha256(payload).hexdigest(),
-                            "error_codes": codes,
-                            "manifest_frame_observed": "/tasks/" + source in text and "in get_public_manifests" in text,
+                            "error_codes": sorted(codes_seen),
+                            "manifest_frame_observed": module_seen and manifest_method_seen,
+                            "manifest_permission_denial_witness": module_seen
+                            and manifest_method_seen
+                            and codes_seen == {"AuthorizationPermissionMismatch"},
+                            "capture_cutoff": cutoff,
                             "execution_status": execution["properties"]["status"],
                         }
                     )
@@ -1927,7 +2154,7 @@ class Lab:
                 for item in proof["samples"]
             )
         )
-        self.evidence("bootstrap-console-" + phase, proof)
+        return proof
 
     def discover_tasks(self) -> None:
         group = self.config["control_plane_group"]
@@ -5219,7 +5446,7 @@ class Lab:
 
                 def completed() -> bool:
                     try:
-                        return self.deployment_succeeded(deployment)
+                        return self.bootstrap_deployment_succeeded(deployment, "candidate")
                     except CLIError as exc:
                         if exc.category == "not-found":
                             return False  # A lost response never authorizes another create against partial caches.
@@ -5239,6 +5466,7 @@ class Lab:
                 new_deployer = []
 
                 def deployer_terminal() -> bool:
+                    self.observe_bootstrap_progress("candidate")
                     new_deployer[:] = [
                         item
                         for item in self.job_executions(self.state["tasks"]["deployer_task"])
