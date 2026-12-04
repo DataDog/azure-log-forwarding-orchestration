@@ -4272,6 +4272,90 @@ class Lab:
             },
         )
 
+    def complete_scenario_observations(self) -> None:
+        key = "scenario-observations"
+        self.evidence(key, {"complete": False})
+        evidence = self.state["evidence"]
+        scenario = self.config["scenario"]
+        expected_phase = "recovery-observed" if scenario == "recovery" else "delivery-observed"
+        if not self.state.get("paused") or self.state["phase"] != expected_phase:
+            raise ValidationError("Scenario completion requires its final paused observation boundary")
+        required = {
+            "bootstrap-artifacts-baseline": "observation_complete",
+            "bootstrap-console-baseline": "artifact_permission_denial_observed",
+            "bootstrap-registry-resolution": "complete",
+            "periodic-candidate-artifacts": "complete",
+            "mixed-case-environment": "state",
+            **{
+                "filter-result-" + label: "completed"
+                for label in (
+                    "provider-excluded",
+                    "provider-reincluded",
+                    "mixed-case-tag-excluded",
+                    "mixed-case-reincluded",
+                )
+            },
+        }
+        phases = ["baseline", "candidate", "late", "filters-reincluded"]
+        if scenario == "fresh":
+            required.update(
+                {
+                    "fresh-initial-run": "observed_before_periodic_writers",
+                    "bootstrap-artifacts-candidate": "observation_complete",
+                    "bootstrap-console-candidate": "artifact_permission_denial_observed",
+                }
+            )
+        if scenario == "recovery":
+            phases.append("recovery")
+            required["recovery-observed"] = "discovery_then_scaling_then_diagnostics"
+            for label in ("exports-stopped", "drain-accepted", "delayed-buffer-rehearsal"):
+                if not evidence.get(label):
+                    raise ValidationError("Scenario lacks recovery observations: " + label)
+        required.update({"delivery-" + phase: "complete" for phase in phases})
+        required.update({"forwarder-artifacts-" + phase: "complete" for phase in ("baseline", "filters-reincluded")})
+        if scenario == "recovery":
+            required["forwarder-artifacts-recovery"] = "complete"
+        artifact_phases = ["candidate", *(["recovery"] if scenario == "recovery" else [])]
+        required.update({"qa-" + phase: "complete" for phase in artifact_phases})
+        for name, field in required.items():
+            expected = "Succeeded" if name == "mixed-case-environment" else True
+            if evidence.get(name, {}).get(field) != expected:
+                raise ValidationError("Scenario observation is incomplete: " + name)
+        for phase in ["baseline", *(["candidate"] if scenario == "fresh" else [])]:
+            if evidence["bootstrap-console-" + phase].get("available") is not True:
+                raise ValidationError("Scenario bootstrap console observation is unavailable")
+        for phase in phases:
+            receipt = evidence["delivery-" + phase]
+            if receipt.get("run_id") != self.run_id or receipt.get("config_digest") != self.state["config_digest"]:
+                raise ValidationError("Delivery observation belongs to another run or configuration")
+        for phase in ["baseline", *artifact_phases]:
+            if evidence.get("staged-" + phase, {}).get("artifacts") != self.config[phase]:
+                raise ValidationError("Scenario staged artifact differs from its sealed configuration")
+        for phase in artifact_phases:
+            if evidence["qa-" + phase].get("source_revision") != self.config[phase]["revision"]:
+                raise ValidationError("Scenario QA source differs from its rehearsed artifact")
+        if not evidence.get("grants-baseline") or evidence.get("grants-acceptance") != evidence["grants-baseline"]:
+            raise ValidationError("Scenario lacks its unchanged final runtime identity and grant comparison")
+        self.evidence(
+            key,
+            {
+                "complete": True,
+                "run_id": self.run_id,
+                "config_digest": self.state["config_digest"],
+                "collector_sha256": HARNESS_SHA256,
+                "mode": self.config["mode"],
+                "scenario": scenario,
+                "artifact_phases_rehearsed": artifact_phases,
+                "completed_at": datetime.now(UTC).isoformat(),
+                "receipts": {name: value for name, value in evidence.items() if name != key},
+                "release_ready": False,
+                "teardown_verified": False,
+                "native_first_bootstrap_candidate_distribution_proven": False,
+                "mutable_image_runtime_pull_digest_proven": False,
+                "scope": "One scenario's controlled functional observations before teardown; no full matrix, native first-bootstrap distribution or wider promotion claim",
+            },
+        )
+
     def verify(self) -> None:
         self.context()
         resume_fresh = self.config["scenario"] == "fresh" and (
@@ -4321,6 +4405,14 @@ class Lab:
             for source, info in self.state["sources"].items()
         ):
             raise ValidationError("Controlled scaling did not assign the expected sources")
+        baseline = self.state["evidence"]["assignments-baseline"]
+        if any(
+            assignments[info["subscription"]][self.config["region"]]["resources"].get(source.lower())
+            != baseline[info["subscription"]][self.config["region"]]["resources"].get(source.lower())
+            for source, info in self.state["sources"].items()
+            if info["kind"] == "regional"
+        ):
+            raise ValidationError("Candidate scaling changed an established regional assignment")
         self.run_task_once("diagnostic_settings_task", "candidate-diagnostics", phase="candidate")
         if not self.routes_ready(globals_expected=True):
             raise ValidationError("Controlled diagnostics did not install the expected exports")
@@ -4362,9 +4454,10 @@ class Lab:
             self.recover()
             self.capture_forwarder_artifacts("recovery")
         self.qa()
-        raise ValidationError(
-            "Scenario observations recorded; full artifact/runtime identity, QA and release-matrix acceptance remain gated."
-        )
+        self.verify_staged_tasks("recovery" if self.config["scenario"] == "recovery" else "candidate")
+        self.capture_grants("acceptance")
+        self.wait_for_quiescence()
+        self.complete_scenario_observations()
 
     def rest_url(self, resource_id: str, api_version: str) -> str:
         if not resource_id.startswith("/") or "?" in resource_id or "#" in resource_id:

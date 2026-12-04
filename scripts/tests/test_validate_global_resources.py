@@ -1474,6 +1474,141 @@ class TestLab(unittest.TestCase):
         with self.assertRaisesRegex(validation.ValidationError, "distinct"):
             validation.validate_config(config)
 
+    def scenario_observation_fixture(self, scenario="upgrade"):
+        self.lab.config["scenario"] = scenario
+        if scenario == "recovery":
+            self.lab.config["recovery"] = copy.deepcopy(self.lab.config["candidate"])
+        self.lab.state.update(paused=True, phase="recovery-observed" if scenario == "recovery" else "delivery-observed")
+        self.lab.state["evidence"] = {
+            "bootstrap-artifacts-baseline": {"observation_complete": True},
+            "bootstrap-console-baseline": {"artifact_permission_denial_observed": True, "available": True},
+            "bootstrap-registry-resolution": {"complete": True},
+            "periodic-candidate-artifacts": {"complete": True},
+            "mixed-case-environment": {"state": "Succeeded"},
+            "grants-baseline": {
+                "schema": 2,
+                "identities": [{"resource_id": "/owned/task", "principal_id": "existing"}],
+            },
+        }
+        evidence = self.lab.state["evidence"]
+        evidence["staged-baseline"] = {"artifacts": copy.deepcopy(self.lab.config["baseline"])}
+        evidence["grants-acceptance"] = copy.deepcopy(evidence["grants-baseline"])
+        for label in ("provider-excluded", "provider-reincluded", "mixed-case-tag-excluded", "mixed-case-reincluded"):
+            evidence["filter-result-" + label] = {"completed": True}
+        phases = ["baseline", "candidate", "late", "filters-reincluded"]
+        if scenario == "fresh":
+            evidence.update(
+                {
+                    "fresh-initial-run": {"observed_before_periodic_writers": True},
+                    "bootstrap-artifacts-candidate": {"observation_complete": True},
+                    "bootstrap-console-candidate": {"artifact_permission_denial_observed": True, "available": True},
+                }
+            )
+        if scenario == "recovery":
+            phases.append("recovery")
+            evidence.update(
+                {
+                    "recovery-observed": {"discovery_then_scaling_then_diagnostics": True},
+                    "exports-stopped": {"stopped_at": "observed-cutoff"},
+                    "drain-accepted": {"observation": "actual-cursor-proof"},
+                    "delayed-buffer-rehearsal": {"datadog_event_ids": ["delayed-event"]},
+                }
+            )
+        for phase in phases:
+            evidence["delivery-" + phase] = {
+                "complete": True,
+                "run_id": self.lab.run_id,
+                "config_digest": self.lab.state["config_digest"],
+            }
+        for phase in ["baseline", "filters-reincluded", *(["recovery"] if scenario == "recovery" else [])]:
+            evidence["forwarder-artifacts-" + phase] = {"complete": True}
+        for phase in ["candidate", *(["recovery"] if scenario == "recovery" else [])]:
+            evidence["staged-" + phase] = {"artifacts": copy.deepcopy(self.lab.config[phase])}
+            evidence["qa-" + phase] = {"complete": True, "source_revision": self.lab.config[phase]["revision"]}
+        return evidence
+
+    def test_completed_scenario_freezes_its_observations_without_claiming_release_or_teardown(self):
+        for scenario in ("upgrade", "fresh", "recovery"):
+            with self.subTest(scenario=scenario):
+                evidence = self.scenario_observation_fixture(scenario)
+                self.lab.complete_scenario_observations()
+                proof = self.lab.state["evidence"]["scenario-observations"]
+                self.assertTrue(proof["complete"])
+                self.assertEqual(proof["scenario"], scenario)
+                self.assertFalse(proof["release_ready"])
+                self.assertFalse(proof["teardown_verified"])
+                self.assertFalse(proof["native_first_bootstrap_candidate_distribution_proven"])
+                self.assertFalse(proof["mutable_image_runtime_pull_digest_proven"])
+                self.assertNotIn("scenario-observations", proof["receipts"])
+                evidence["delivery-candidate"]["complete"] = False
+                self.assertTrue(proof["receipts"]["delivery-candidate"]["complete"])
+
+    def test_incomplete_scenario_observations_invalidate_an_earlier_success(self):
+        for missing in (
+            "bootstrap-artifacts-baseline",
+            "bootstrap-console-baseline",
+            "bootstrap-registry-resolution",
+            "periodic-candidate-artifacts",
+            "mixed-case-environment",
+            "filter-result-provider-excluded",
+            "filter-result-mixed-case-reincluded",
+            "delivery-baseline",
+            "delivery-late",
+            "forwarder-artifacts-filters-reincluded",
+            "qa-candidate",
+        ):
+            with self.subTest(missing=missing):
+                evidence = self.scenario_observation_fixture()
+                self.lab.complete_scenario_observations()
+                evidence.pop(missing)
+                with self.assertRaisesRegex(validation.ValidationError, "observation is incomplete"):
+                    self.lab.complete_scenario_observations()
+                self.assertFalse(evidence["scenario-observations"]["complete"])
+
+    def test_scenario_rejects_foreign_delivery_changed_grants_and_wrong_artifact_provenance(self):
+        for fault in ("run", "config", "grant", "staged", "qa"):
+            with self.subTest(fault=fault):
+                evidence = self.scenario_observation_fixture()
+                if fault in {"run", "config"}:
+                    evidence["delivery-late"]["run_id" if fault == "run" else "config_digest"] = "foreign"
+                elif fault == "grant":
+                    evidence["grants-acceptance"]["identities"][0]["principal_id"] = "changed"
+                elif fault == "staged":
+                    evidence["staged-candidate"]["artifacts"]["revision"] = "different"
+                else:
+                    evidence["qa-candidate"]["source_revision"] = "different"
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.complete_scenario_observations()
+                self.assertFalse(evidence["scenario-observations"]["complete"])
+
+    def test_fresh_and_recovery_require_their_own_initialization_and_drain_observations(self):
+        for scenario, missing in (
+            ("fresh", "fresh-initial-run"),
+            ("fresh", "bootstrap-console-candidate"),
+            ("recovery", "drain-accepted"),
+            ("recovery", "delayed-buffer-rehearsal"),
+            ("recovery", "qa-recovery"),
+            ("recovery", "forwarder-artifacts-recovery"),
+        ):
+            with self.subTest(scenario=scenario, missing=missing):
+                evidence = self.scenario_observation_fixture(scenario)
+                evidence.pop(missing)
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.complete_scenario_observations()
+                self.assertFalse(evidence["scenario-observations"]["complete"])
+
+    def test_scenario_completion_requires_the_final_paused_boundary(self):
+        for fault in ("running", "phase"):
+            with self.subTest(fault=fault):
+                evidence = self.scenario_observation_fixture()
+                if fault == "running":
+                    self.lab.state["paused"] = False
+                else:
+                    self.lab.state["phase"] = "candidate-transition"
+                with self.assertRaisesRegex(validation.ValidationError, "final paused"):
+                    self.lab.complete_scenario_observations()
+                self.assertFalse(evidence["scenario-observations"]["complete"])
+
     def bootstrap_registry_fixture(self):
         self.lab.state["paused"] = True
         self.lab.state["evidence"]["bootstrap-artifacts-baseline"] = {"observation_complete": True}
