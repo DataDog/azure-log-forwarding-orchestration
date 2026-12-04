@@ -233,6 +233,7 @@ class TestLab(unittest.TestCase):
         self.lab.deployment_tree = Mock()
         self.lab.discover_tasks = Mock()
         self.lab.capture_initial_script = Mock()
+        self.lab.capture_bootstrap_artifacts = Mock()
         self.lab.job_executions = Mock(return_value=[{"properties": {"status": "Succeeded"}}])
         self.lab.pause = Mock()
         self.lab.capture_grants = Mock()
@@ -277,6 +278,141 @@ class TestLab(unittest.TestCase):
                 config["bootstrap_registry"] = prefix
                 with self.assertRaisesRegex(validation.ValidationError, "Bootstrap registry"):
                     validation.validate_config(config)
+
+    def bootstrap_observation_fixture(self):
+        self.lab.az = self.azure
+        self.lab.context()
+        self.lab.wait_for_quiescence = Mock()
+        group = self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+        updater = group + "/providers/Microsoft.App/jobs/deployer-task-123456abcdef"
+        initial_identity = (
+            group + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/initialRunIdentity123456abcdef"
+        )
+        self.lab.state.update(
+            paused=True,
+            control_plane_id="123456abcdef",
+            tasks={"deployer_task": updater},
+            runtime_principals={updater: "updater-principal", initial_identity: "initial-principal"},
+            staging_account=self.lab.rg(self.lab.sub_a, self.config["fixture_groups"][0])
+            + "/providers/Microsoft.Storage/storageAccounts/lfostgowned",
+        )
+        self.lab.state["evidence"]["initial-script-baseline"] = {
+            "id": group + "/providers/Microsoft.Resources/deploymentScripts/initialRun",
+            "identity": initial_identity,
+            "status": "Succeeded",
+            "executed_sha256": "a" * 64,
+        }
+        details = {
+            updater: {
+                "id": updater,
+                "identity": {"principalId": "updater-principal"},
+                "properties": {
+                    "configuration": {"secrets": [{"name": "dd-api-key", "value": "BOOTSTRAP_KEY_CANARY"}]},
+                    "template": {
+                        "containers": [
+                            {
+                                "image": "lfoqa.azurecr.io/deployer-caj:latest",
+                                "env": [
+                                    {
+                                        "name": "STORAGE_ACCOUNT_URL",
+                                        "value": "https://lfostgowned.blob.core.windows.net",
+                                    },
+                                    {"name": "DD_API_KEY", "value": "BOOTSTRAP_KEY_CANARY"},
+                                ],
+                            }
+                        ]
+                    },
+                },
+            },
+            initial_identity: {"id": initial_identity, "properties": {"principalId": "initial-principal"}},
+        }
+        executions = [
+            {
+                "name": "deployer-task-123456abcdef-first",
+                "properties": {"status": "Failed", "startTime": "2026-12-04T00:00:00+00:00"},
+            }
+        ]
+        calls = []
+
+        def az(args):
+            calls.append(args)
+            self.assertEqual(args[:2], ["resource", "show"])
+            return details[args[args.index("--ids") + 1]]
+
+        self.lab.az = az
+        self.lab.job_executions = Mock(return_value=executions)
+        return updater, initial_identity, details, executions, calls
+
+    def test_bootstrap_observation_records_actual_identities_but_never_guesses_failure_or_pull_digest(self):
+        for mode, registry in (("caj", "lfoqa.azurecr.io"), ("fa", None)):
+            with self.subTest(mode=mode):
+                updater, initial, details, _, calls = self.bootstrap_observation_fixture()
+                self.lab.config["mode"] = mode
+                if registry is None:
+                    self.lab.config.pop("bootstrap_registry", None)
+                else:
+                    self.lab.config["bootstrap_registry"] = registry
+                image = (registry or "ddazurelfo.azurecr.io") + (
+                    "/deployer:latest" if mode == "fa" else "/deployer-caj:latest"
+                )
+                details[updater]["properties"]["template"]["containers"][0]["image"] = image
+                self.lab.capture_bootstrap_artifacts("baseline")
+                proof = self.lab.state["evidence"]["bootstrap-artifacts-baseline"]
+                self.assertTrue(proof["observation_complete"])
+                self.assertEqual(proof["requested_image"], image)
+                self.assertEqual(proof["updater_principal_id"], "updater-principal")
+                self.assertEqual(proof["initial_principal_id"], "initial-principal")
+                self.assertEqual(proof["executions"][0]["status"], "Failed")
+                self.assertIn("unproved", proof["updater_failure_cause"])
+                self.assertFalse(proof["runtime_pull_digest_proven"])
+                self.assertEqual({args[-1] for args in calls}, {updater, initial})
+                self.assertNotIn("BOOTSTRAP_KEY_CANARY", self.lab.path.read_text())
+                self.assertEqual(self.lab.state.get("operations", []), [])
+
+    def test_bootstrap_observation_rejects_drift_and_incomplete_execution_evidence(self):
+        for fault in (
+            "updater-principal",
+            "initial-principal",
+            "image",
+            "store",
+            "duplicate-store",
+            "initial-failed",
+            "empty",
+            "running",
+            "foreign-execution",
+            "duplicate-execution",
+        ):
+            with self.subTest(fault=fault):
+                self.lab.config.update(mode="caj", bootstrap_registry="lfoqa.azurecr.io")
+                updater, initial, details, executions, _ = self.bootstrap_observation_fixture()
+                self.lab.capture_bootstrap_artifacts("baseline")
+                container = details[updater]["properties"]["template"]["containers"][0]
+                if fault == "updater-principal":
+                    details[updater]["identity"]["principalId"] = "replacement"
+                elif fault == "initial-principal":
+                    details[initial]["properties"]["principalId"] = "replacement"
+                elif fault == "image":
+                    container["image"] = "foreign/image:latest"
+                elif fault == "store":
+                    container["env"][0]["value"] += "?sig=STORE_CANARY"
+                elif fault == "duplicate-store":
+                    container["env"].append(copy.deepcopy(container["env"][0]))
+                elif fault == "initial-failed":
+                    self.lab.state["evidence"]["initial-script-baseline"]["status"] = "Failed"
+                elif fault == "empty":
+                    executions.clear()
+                elif fault == "running":
+                    executions[0]["properties"]["status"] = "Running"
+                elif fault == "foreign-execution":
+                    executions[0]["name"] = "another-job-execution"
+                else:
+                    executions.append(copy.deepcopy(executions[0]))
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.capture_bootstrap_artifacts("baseline")
+                self.assertFalse(self.lab.state["evidence"]["bootstrap-artifacts-baseline"]["observation_complete"])
+                self.assertNotIn("BOOTSTRAP_KEY_CANARY", self.lab.path.read_text())
+                self.assertNotIn("STORE_CANARY", self.lab.path.read_text())
+                self.assertEqual(self.lab.state.get("operations", []), [])
 
     def test_changed_role_definition_fails_unchanged_grants_gate(self):
         resource_id = "/owned/resources-task"
@@ -2117,6 +2253,7 @@ class TestLab(unittest.TestCase):
             }
 
         self.lab.capture_initial_script = script_proof
+        self.lab.capture_bootstrap_artifacts = Mock()
         self.lab.pause = Mock(side_effect=lambda: events.append("pause"))
         self.lab.quiescent_snapshot = Mock(return_value={"tasks": "stopped", "updater": "manual"})
         self.lab.task_telemetry = Mock(

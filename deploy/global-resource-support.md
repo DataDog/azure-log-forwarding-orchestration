@@ -22,6 +22,8 @@ Copy `scripts/global_resource_fixtures/sandbox.example.json` outside the checkou
 
 The optional `bootstrap_registry` passes through the pinned installer's existing `imageRegistry` parameter; the example selects `lfoqa.azurecr.io`. Omit it to retain that installer's default. Use an existing compatible registry without changing pull credentials or grants. This selects bootstrap references and does not pin their mutable tags. Capture their actual runtime artifact evidence separately; a later operator-staged task digest does not prove which bootstrap image ran.
 
+After baseline initialization and fresh replay, the paused harness records the updater's actual image reference, private artifact-store URL, managed identity and terminal execution records, along with the initialization script and its actual identity principal. It rejects configuration/identity drift and incomplete execution evidence without saving unrelated environment values or secrets. This is metadata observation: a mutable image reference does not prove the pulled digest, and a failed execution does not prove an expected artifact-read 403.
+
 The pinned installer creates a forwarding resource group with the control-plane group name in each monitored subscription. The validation tool records those exact targets and rejects pre-existing groups. It does not adopt shared QA resources, register providers, add artifact-reader grants, or change the user's Azure defaults.
 
 Use the unmodified integrations-management checkout for the selected mode:

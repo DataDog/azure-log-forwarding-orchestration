@@ -1626,6 +1626,7 @@ class Lab:
         self.evidence("bootstrap-deployer-executions", self.job_executions(deployer_id))
         self.pause()
         self.capture_grants("baseline")
+        self.capture_bootstrap_artifacts("baseline")
         self.stage_tasks("baseline")
         self.resume_periodic()
 
@@ -1685,6 +1686,92 @@ class Lab:
                 "identity": expected,
                 "executed_sha256": expected_hash,
                 "status": detail["properties"]["provisioningState"],
+            },
+        )
+
+    def capture_bootstrap_artifacts(self, phase: str) -> None:
+        if not self.state.get("paused"):
+            raise ValidationError("Bootstrap observation requires paused writers and updater")
+        self.wait_for_quiescence()
+        self.evidence("bootstrap-artifacts-" + phase, {"observation_complete": False})
+        task_id = self.state["tasks"]["deployer_task"]
+        expected_id = (
+            self.rg(self.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.App/jobs/deployer-task-"
+            + self.state["control_plane_id"]
+        )
+        if task_id.lower() != expected_id.lower():
+            raise ValidationError("Bootstrap updater is outside its expected owned identity")
+        job = self.az(["resource", "show", "--ids", task_id])
+        principals = {key.lower(): value for key, value in self.state["runtime_principals"].items()}
+        principal = (job.get("identity") or {}).get("principalId")
+        if (
+            job.get("id", "").lower() != task_id.lower()
+            or not isinstance(principal, str)
+            or principal.lower() != str(principals.get(task_id.lower(), "")).lower()
+        ):
+            raise ValidationError("Bootstrap updater managed identity changed")
+        containers = job.get("properties", {}).get("template", {}).get("containers", [])
+        if len(containers) != 1:
+            raise ValidationError("Bootstrap updater has an unexpected container inventory")
+        image = self.config.get("bootstrap_registry", "ddazurelfo.azurecr.io") + (
+            "/deployer:latest" if self.config["mode"] == "fa" else "/deployer-caj:latest"
+        )
+        if containers[0].get("image") != image:
+            raise ValidationError("Bootstrap updater image differs from the pinned installer input")
+        artifact_store = (
+            "https://"
+            + self.state["staging_account"].rsplit("/", 1)[1]
+            + ".blob."
+            + self.cloud["suffixes"]["storageEndpoint"]
+        )
+        stores = [item for item in containers[0].get("env", []) if item.get("name") == "STORAGE_ACCOUNT_URL"]
+        if len(stores) != 1 or stores[0].get("value") != artifact_store:
+            raise ValidationError("Bootstrap updater artifact store differs from its private staging account")
+        initial = self.state["evidence"]["initial-script-" + phase]
+        if initial["status"] != "Succeeded":
+            raise ValidationError("Bootstrap initial script did not succeed")
+        identity = self.az(["resource", "show", "--ids", initial["identity"]])
+        initial_principal = identity.get("properties", {}).get("principalId")
+        if (
+            identity.get("id", "").lower() != initial["identity"].lower()
+            or not isinstance(initial_principal, str)
+            or initial_principal.lower() != str(principals.get(initial["identity"].lower(), "")).lower()
+        ):
+            raise ValidationError("Bootstrap initial-run managed identity changed")
+        executions = self.job_executions(task_id)
+        if (
+            not executions
+            or any(
+                not isinstance(item.get("name"), str)
+                or not item["name"].lower().startswith(task_id.rsplit("/", 1)[1].lower() + "-")
+                or item.get("properties", {}).get("status") not in TERMINAL
+                for item in executions
+            )
+            or len({item["name"] for item in executions}) != len(executions)
+        ):
+            raise ValidationError("Bootstrap updater execution inventory is absent or active")
+        self.evidence(
+            "bootstrap-artifacts-" + phase,
+            {
+                "observation_complete": True,
+                "observed_at": datetime.now(UTC).isoformat(),
+                "updater_id": task_id,
+                "updater_principal_id": principal,
+                "requested_image": image,
+                "artifact_store": artifact_store,
+                "initial_script": initial,
+                "initial_principal_id": initial_principal,
+                "executions": [
+                    {
+                        "name": item["name"],
+                        **{key: item["properties"].get(key) for key in ("status", "startTime", "endTime")},
+                    }
+                    for item in executions
+                ],
+                "runtime_pull_digest_proven": False,
+                "updater_failure_cause": "unproved; terminal status alone does not establish an artifact-read 403",
+                "scope": "actual bootstrap configuration and identities; not a successful updater or native candidate-distribution claim",
             },
         )
 
@@ -4992,6 +5079,7 @@ class Lab:
                 self.evidence("fresh-deployer-execution", new_deployer)
                 self.pause()
                 self.verify_staged_tasks("candidate")
+                self.capture_bootstrap_artifacts("candidate")
                 records: dict[str, list[dict[str, str]]] = {}
 
                 def runtime_trace() -> bool:
