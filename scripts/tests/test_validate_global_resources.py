@@ -3,6 +3,7 @@
 
 import contextlib
 import copy
+import io
 import json
 import os
 import signal
@@ -38,7 +39,10 @@ class FakeAzure:
         if args[:2] == ["cloud", "show"]:
             return {
                 "name": self.cloud,
-                "endpoints": {"resourceManager": "https://management.azure.com/"},
+                "endpoints": {
+                    "resourceManager": "https://management.azure.com/",
+                    "appServiceResourceId": "https://appservice.azure.com",
+                },
                 "suffixes": {"storageEndpoint": "core.windows.net"},
             }
         if args[:2] == ["account", "show"]:
@@ -1291,6 +1295,115 @@ class TestLab(unittest.TestCase):
     def test_cannot_stage_with_active_writers(self):
         with self.assertRaisesRegex(validation.ValidationError, "Pause all writers"):
             self.lab.stage_tasks("candidate")
+
+    def test_paused_function_upload_uses_code_deployment_without_remote_build_settings(self):
+        self.lab.config["mode"] = "fa"
+        self.lab.state.update(paused=True, tasks={task: "/owned/" + task for task in validation.TASKS})
+        self.lab.wait_for_quiescence = Mock()
+        self.lab.quiescent_snapshot = Mock(return_value={"all": "Stopped"})
+        self.lab.artifact = Mock(return_value=self.root / "sealed.zip")
+        events = []
+        mode = {"state": "Stopped"}
+
+        def az(args):
+            if args[:4] == ["webapp", "deployment", "source", "config-zip"]:
+                self.assertEqual(args[args.index("--track-status") + 1], "false")
+                self.assertNotIn("--build-remote", args)
+                events.append(("upload", args[args.index("--name") + 1]))
+                return {"status": 4}
+            self.assertEqual(args[:2], ["resource", "show"])
+            return {"properties": {"state": mode["state"]}}
+
+        self.lab.az = az
+        self.lab.verify_function_bytes = Mock(side_effect=lambda target, task, path: events.append(("verify", task)))
+        self.lab.stage_tasks("candidate")
+        expected = [
+            entry
+            for task in ("scaling_task", "diagnostic_settings_task", "resources_task")
+            for entry in (("upload", task), ("verify", task))
+        ]
+        self.assertEqual(events, expected)
+        self.assertTrue(self.lab.state["paused"])
+        mode["state"] = "Running"
+        events.clear()
+        self.lab.verify_function_bytes.reset_mock()
+        with self.assertRaisesRegex(validation.ValidationError, "reactivated"):
+            self.lab.stage_tasks("candidate")
+        self.assertFalse(self.lab.state["paused"])
+        self.assertEqual(events, [("upload", "scaling_task")])
+        self.lab.verify_function_bytes.assert_not_called()
+
+    def test_function_byte_observer_uses_private_aad_token_and_verifies_actual_bytes(self):
+        self.lab.context()
+        self.lab.config["mode"] = "fa"
+        self.lab.state.update(control_plane_id="123456abcdef", paused=True)
+        target = (
+            self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.Web/sites/scaling-task-123456abcdef"
+        )
+        package = self.root / "scaling_task.zip"
+        contents = b"VERSION = 'candidate'\n"
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("scaling_task/task.py", contents)
+        self.lab.az = Mock(return_value={"accessToken": "SCM_TOKEN_CANARY"})
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+
+        def open_request(request, *, timeout):
+            self.assertEqual(
+                request.full_url,
+                "https://scaling-task-123456abcdef.scm.azurewebsites.net/api/vfs/site/wwwroot/scaling_task/task.py",
+            )
+            self.assertEqual(request.get_header("Authorization"), "Bearer SCM_TOKEN_CANARY")
+            self.assertEqual(timeout, 30)
+            return contextlib.nullcontext(io.BytesIO(contents))
+
+        with patch.object(validation.urllib.request, "urlopen", side_effect=open_request):
+            self.lab.verify_function_bytes(target, "scaling_task", package)
+        self.lab.az.assert_called_once_with(
+            [
+                "account",
+                "get-access-token",
+                "--resource",
+                "https://appservice.azure.com",
+                "--subscription",
+                self.lab.sub_b,
+            ]
+        )
+        self.assertNotIn("SCM_TOKEN_CANARY", self.lab.path.read_text())
+        self.assertNotIn("SCM_TOKEN_CANARY", str(self.lab.az.call_args_list))
+        proof = next(value for key, value in self.lab.state["evidence"].items() if key.startswith("installed-"))
+        self.assertEqual(proof["task_py_sha256"], validation.hashlib.sha256(contents).hexdigest())
+        self.assertIn("observed_at", proof)
+        self.assertEqual(self.lab.state.get("operations", []), [])
+
+    def test_function_byte_observer_refuses_unowned_targets_and_permission_failure(self):
+        self.lab.context()
+        self.lab.state.update(control_plane_id="123456abcdef", paused=True)
+        self.lab.az = Mock(return_value={"accessToken": "SCM_TOKEN_CANARY"})
+        package = self.root / "task.zip"
+        with self.assertRaisesRegex(validation.ValidationError, "expected owned"):
+            self.lab.verify_function_bytes("/foreign/sites/scaling-task-123456abcdef", "scaling_task", package)
+        self.lab.az.assert_not_called()
+        target = (
+            self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.Web/sites/scaling-task-123456abcdef"
+        )
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("scaling_task/task.py", "candidate")
+        for status in (401, 403):
+            with (
+                self.subTest(status=status),
+                patch.object(
+                    validation.urllib.request,
+                    "urlopen",
+                    side_effect=urllib.error.HTTPError(
+                        "https://owned.scm.azurewebsites.net", status, "withheld", Message(), None
+                    ),
+                ),
+                self.assertRaisesRegex(validation.ValidationError, "Cannot verify paused"),
+            ):
+                self.lab.verify_function_bytes(target, "scaling_task", package)
+        self.assertNotIn("SCM_TOKEN_CANARY", self.lab.path.read_text())
 
     def test_lab_setting_update_and_restore_do_not_persist_unrelated_secrets(self):
         self.lab.config["mode"] = "fa"

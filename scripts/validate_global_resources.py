@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import base64
 import contextlib
 import fcntl
 import hashlib
@@ -2310,7 +2309,7 @@ class Lab:
                     f"stage {phase} {task}",
                     task_id,
                     [
-                        "functionapp",
+                        "webapp",
                         "deployment",
                         "source",
                         "config-zip",
@@ -2322,13 +2321,16 @@ class Lab:
                         task_id.split("/")[-1],
                         "--src",
                         str(path),
-                        "--build-remote",
-                        "true",
+                        "--track-status",
+                        "false",
                     ],
                 )
                 if self.az(["resource", "show", "--ids", task_id])["properties"]["state"] != "Stopped":
+                    self.state["paused"] = False
+                    self.save()
                     raise ValidationError("Function App reactivated during paused upload")
                 self.verify_function_bytes(task_id, task, path)
+        self.wait_for_quiescence()
         self.evidence(
             "staged-" + phase,
             {
@@ -2339,26 +2341,41 @@ class Lab:
         )
 
     def verify_function_bytes(self, task_id: str, task: str, package_path: Path) -> None:
-        credentials = self.az(
+        expected_id = (
+            self.rg(self.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.Web/sites/"
+            + task.replace("_", "-")
+            + "-"
+            + self.state["control_plane_id"]
+        )
+        if task not in TASKS or task_id.lower() != expected_id.lower():
+            raise ValidationError("SCM byte observation requires the expected owned Function App")
+        if not self.state.get("paused"):
+            raise ValidationError("SCM byte observation requires paused writers")
+        if (
+            self.config["cloud"] != "AzureCloud"
+            or self.cloud["endpoints"].get("appServiceResourceId") != "https://appservice.azure.com"
+        ):
+            raise ValidationError("SCM byte observation requires the existing AzureCloud App Service endpoint")
+        hostname = task_id.rsplit("/", 1)[1] + ".scm.azurewebsites.net"
+        token_response = self.az(
             [
-                "functionapp",
-                "deployment",
-                "list-publishing-credentials",
-                "--ids",
-                task_id,
+                "account",
+                "get-access-token",
+                "--resource",
+                self.cloud["endpoints"]["appServiceResourceId"],
+                "--subscription",
+                self.sub_b,
             ]
         )
-        hostname = urllib.parse.urlsplit(credentials["scmUri"]).hostname
-        if hostname != task_id.split("/")[-1] + ".scm.azurewebsites.net":
-            raise ValidationError("SCM hostname differs from the owned Function App")
-        encoded = base64.b64encode(
-            (credentials["publishingUserName"] + ":" + credentials["publishingPassword"]).encode()
-        ).decode()
+        token = token_response.get("accessToken")
+        if not isinstance(token, str) or not token:
+            raise ValidationError("Existing operator could not obtain an App Service read token")
         with zipfile.ZipFile(package_path) as package:
             expected = hashlib.sha256(package.read(task + "/task.py")).hexdigest()
         request = urllib.request.Request(
             "https://" + hostname + "/api/vfs/site/wwwroot/" + task + "/task.py",
-            headers={"Authorization": "Basic " + encoded},
+            headers={"Authorization": "Bearer " + token},
         )
 
         def installed() -> bool:
@@ -2378,6 +2395,7 @@ class Lab:
                 "package_sha256": file_digest(package_path),
                 "task_py_sha256": expected,
                 "paused": True,
+                "observed_at": datetime.now(UTC).isoformat(),
             },
         )
 
