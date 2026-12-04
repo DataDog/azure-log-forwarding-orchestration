@@ -2435,12 +2435,131 @@ class Lab:
             payload["page"]["cursor"] = cursor
         raise ValidationError("Runtime telemetry inventory did not complete")
 
-    def run_task_once(self, task: str, label: str) -> None:
+    @staticmethod
+    def bound_job_container(template: Any, image: str) -> str:
+        if (
+            not isinstance(template, dict)
+            or template.get("initContainers") not in (None, [])
+            or template.get("volumes") not in (None, [])
+        ):
+            raise ValidationError("Task artifact has an unexpected execution template")
+        containers = template.get("containers")
+        if not isinstance(containers, list) or len(containers) != 1 or not isinstance(containers[0], dict):
+            raise ValidationError("Task artifact requires exactly one container")
+        container = containers[0]
+        name = container.get("name")
+        if (
+            container.get("image") != image
+            or container.get("command")
+            or container.get("args")
+            or container.get("volumeMounts")
+            or container.get("workingDir")
+            or not isinstance(name, str)
+            or not re.fullmatch(r"[a-z0-9-]+", name)
+        ):
+            raise ValidationError("Task runtime image or entrypoint differs from the staged artifact")
+        return name
+
+    def controlled_task_artifact(self, task: str, phase: str) -> dict[str, Any]:
+        task_id = self.state["tasks"][task]
+        control_plane_id = self.state.get("control_plane_id", "")
+        if not re.fullmatch(r"[a-f0-9]{12}", control_plane_id):
+            raise ValidationError("Controlled task requires the installed control-plane identity")
+        prefix = (
+            "diag-settings-task"
+            if task == "diagnostic_settings_task" and self.config["mode"] == "caj"
+            else task.replace("_", "-")
+        )
+        namespace = "Microsoft.App/jobs" if self.config["mode"] == "caj" else "Microsoft.Web/sites"
+        expected = (
+            self.rg(self.sub_b, self.config["control_plane_group"])
+            + "/providers/"
+            + namespace
+            + "/"
+            + prefix
+            + "-"
+            + control_plane_id
+        )
+        principals = {key.lower(): value for key, value in self.state.get("runtime_principals", {}).items()}
+        principal = principals.get(expected.lower())
+        if task_id.lower() != expected.lower() or not isinstance(principal, str) or not principal:
+            raise ValidationError("Controlled task is outside its recorded installed identity")
+        resource = self.az(["resource", "show", "--ids", task_id])
+        identity = resource.get("identity") or {}
+        if (
+            resource.get("id", "").lower() != expected.lower()
+            or str(identity.get("principalId", "")).lower() != principal.lower()
+            or str(identity.get("type", "")).lower() != "systemassigned"
+        ):
+            raise ValidationError("Controlled task managed identity changed")
+        artifact = {
+            "task": task,
+            "phase": phase,
+            "source_revision": self.config[phase]["revision"],
+            "id": expected.lower(),
+            "principal_id": principal.lower(),
+            "mode": self.config["mode"],
+        }
+        if self.config["mode"] == "caj":
+            properties = resource.get("properties") or {}
+            if (
+                properties.get("configuration", {}).get("triggerType") != "Manual"
+                or properties.get("provisioningState") != "Succeeded"
+            ):
+                raise ValidationError("Controlled task is not a ready paused job")
+            image = self.config[phase]["images"][task]
+            artifact.update(image=image, container_name=self.bound_job_container(properties.get("template"), image))
+        elif resource.get("properties", {}).get("state") != "Stopped":
+            raise ValidationError("Controlled Function App is not stopped")
+        return artifact
+
+    @classmethod
+    def controlled_execution_artifact(cls, execution: dict[str, Any], artifact: dict[str, Any]) -> dict[str, Any]:
+        name = execution.get("name")
+        task_name = artifact["id"].rsplit("/", 1)[1]
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9-]+", name) or not name.startswith(task_name + "-"):
+            raise ValidationError("Controlled execution name differs from its task")
+        expected_id = artifact["id"] + "/executions/" + name
+        if str(execution.get("id", "")).lower() != expected_id.lower():
+            raise ValidationError("Controlled execution is outside its expected task scope")
+        properties = execution.get("properties") or {}
+        if properties.get("status") != "Succeeded":
+            raise ValidationError("Controlled execution has no successful terminal evidence")
+        container = cls.bound_job_container(properties.get("template"), artifact["image"])
+        if container != artifact["container_name"]:
+            raise ValidationError("Controlled execution container differs from its staged task")
+        return {
+            "id": execution["id"],
+            "name": name,
+            "status": properties["status"],
+            "image": artifact["image"],
+            "container_name": container,
+        }
+
+    def run_task_once(self, task: str, label: str, *, phase: str) -> None:
         if task not in TASKS or not self.state.get("paused"):
             raise ValidationError("Controlled execution requires paused periodic writers and updater")
+        if (
+            phase not in {"baseline", "candidate", "recovery"}
+            or phase not in self.config
+            or self.state["evidence"].get("staged-" + phase, {}).get("artifacts") != self.config[phase]
+        ):
+            raise ValidationError("Controlled execution requires the intended phase's complete staging receipt")
         self.wait_for_quiescence()
+        artifact = self.controlled_task_artifact(task, phase)
+        installed_before = (
+            self.verify_function_bytes(self.state["tasks"][task], task, self.artifact(phase, "zips", task))
+            if self.config["mode"] == "fa"
+            else None
+        )
+        if (
+            installed_before is not None
+            and installed_before["package_sha256"] != self.config[phase]["zips"][task]["sha256"]
+        ):
+            raise ValidationError("Controlled Function App package differs from the intended phase")
         task_id = self.state["tasks"][task]
         since = datetime.now(UTC).isoformat()
+        execution_artifact: dict[str, Any] = {}
         self.state["paused"] = False
         self.save()
         if self.config["mode"] == "caj":
@@ -2459,16 +2578,28 @@ class Lab:
                     self.sub_b,
                 ],
             )
-            execution = result["name"]
+            execution = result.get("name")
+            task_name = task_id.rsplit("/", 1)[1]
+            if (
+                not isinstance(execution, str)
+                or not re.fullmatch(r"[a-z0-9-]+", execution)
+                or not execution.startswith(task_name + "-")
+            ):
+                raise ValidationError("Controlled start returned an unexpected execution identity")
 
             def complete() -> bool:
                 matches = [item for item in self.job_executions(task_id) if item["name"] == execution]
-                if len(matches) != 1:
+                if len(matches) > 1:
+                    raise ValidationError("Controlled execution inventory is ambiguous")
+                if not matches:
                     return False
                 status = matches[0]["properties"]["status"]
                 if status in TERMINAL and status != "Succeeded":
                     raise ValidationError("Controlled job did not succeed: " + task + "/" + status)
-                return status == "Succeeded"
+                if status == "Succeeded":
+                    execution_artifact.update(self.controlled_execution_artifact(matches[0], artifact))
+                    return True
+                return False
 
             self.wait(complete, self.config["deadlines"]["provision"])
         else:
@@ -2490,6 +2621,18 @@ class Lab:
         self.wait_for_quiescence()
         self.state["paused"] = True
         self.save()
+        if self.controlled_task_artifact(task, phase) != artifact:
+            raise ValidationError("Controlled task artifact changed during execution")
+        installed_after = (
+            self.verify_function_bytes(task_id, task, self.artifact(phase, "zips", task))
+            if self.config["mode"] == "fa"
+            else None
+        )
+        if (
+            installed_after is not None
+            and installed_after["package_sha256"] != self.config[phase]["zips"][task]["sha256"]
+        ):
+            raise ValidationError("Controlled Function App package changed during execution")
         records = self.task_telemetry(task, since)
         if not records:
             raise ValidationError("Controlled task has no runtime telemetry evidence: " + task)
@@ -2502,6 +2645,10 @@ class Lab:
                 "since": since,
                 "completed_at": datetime.now(UTC).isoformat(),
                 "runtime_records": records,
+                "runtime_artifact": artifact,
+                "execution_artifact": execution_artifact,
+                "installed_before": installed_before,
+                "installed_after": installed_after,
             },
         )
 
@@ -2722,7 +2869,7 @@ class Lab:
             },
         )
 
-    def verify_function_bytes(self, task_id: str, task: str, package_path: Path) -> None:
+    def verify_function_bytes(self, task_id: str, task: str, package_path: Path) -> dict[str, Any]:
         expected_id = (
             self.rg(self.sub_b, self.config["control_plane_group"])
             + "/providers/Microsoft.Web/sites/"
@@ -2770,16 +2917,15 @@ class Lab:
                 raise ValidationError("Cannot verify paused Function App content through SCM") from None
 
         self.wait(installed, self.config["deadlines"]["provision"])
-        self.evidence(
-            "installed-" + digest(task_id + expected)[:12],
-            {
-                "id": task_id,
-                "package_sha256": file_digest(package_path),
-                "task_py_sha256": expected,
-                "paused": True,
-                "observed_at": datetime.now(UTC).isoformat(),
-            },
-        )
+        proof = {
+            "id": task_id,
+            "package_sha256": file_digest(package_path),
+            "task_py_sha256": expected,
+            "paused": True,
+            "observed_at": datetime.now(UTC).isoformat(),
+        }
+        self.evidence("installed-" + digest(task_id + expected)[:12], proof)
+        return proof
 
     def resume_periodic(self) -> None:
         self.state["paused"] = False
@@ -3067,12 +3213,12 @@ class Lab:
                 {"logs_enabled_default": True, "providers": [{"namespace": "Microsoft.Cdn", "logs_enabled": False}]}
             ),
         )
-        self.run_task_once("resources_task", "provider-filter-discovery")
-        self.run_task_once("diagnostic_settings_task", "provider-filter-removal")
+        self.run_task_once("resources_task", "provider-filter-discovery", phase="candidate")
+        self.run_task_once("diagnostic_settings_task", "provider-filter-removal", phase="candidate")
         self.check_filter_effects(provider_excluded, "provider-excluded")
         self.set_task_setting("resources_task", "RESOURCE_PROVIDER_CONFIGS", original_provider)
-        self.run_task_once("resources_task", "provider-reincluded-discovery")
-        self.run_task_once("diagnostic_settings_task", "provider-reincluded-exports")
+        self.run_task_once("resources_task", "provider-reincluded-discovery", phase="candidate")
+        self.run_task_once("diagnostic_settings_task", "provider-reincluded-exports", phase="candidate")
         self.check_filter_effects(set(), "provider-reincluded")
 
         originals = {task: self.task_setting(task, "CONTROL_PLANE_REGION") for task in TASKS}
@@ -3094,10 +3240,10 @@ class Lab:
         before_env = self.az(["resource", "show", "--ids", shared_env])
         if before_env.get("properties", {}).get("provisioningState") != "Succeeded":
             raise ValidationError("Shared environment is not healthy before the mixed-case rehearsal")
-        self.run_task_once("resources_task", "mixed-case-tag-discovery")
-        self.run_task_once("diagnostic_settings_task", "mixed-case-tag-export-removal")
-        self.run_task_once("scaling_task", "mixed-case-filter-scaling-first")
-        self.run_task_once("scaling_task", "mixed-case-filter-scaling-second")
+        self.run_task_once("resources_task", "mixed-case-tag-discovery", phase="candidate")
+        self.run_task_once("diagnostic_settings_task", "mixed-case-tag-export-removal", phase="candidate")
+        self.run_task_once("scaling_task", "mixed-case-filter-scaling-first", phase="candidate")
+        self.run_task_once("scaling_task", "mixed-case-filter-scaling-second", phase="candidate")
         self.check_filter_effects(global_sources, "mixed-case-tag-excluded")
         after_env = self.az(["resource", "show", "--ids", shared_env])
         if (
@@ -3117,9 +3263,9 @@ class Lab:
             self.tag(source, True)
         for task, value in originals.items():
             self.set_task_setting(task, "CONTROL_PLANE_REGION", value)
-        self.run_task_once("resources_task", "mixed-case-reincluded-discovery")
-        self.run_task_once("scaling_task", "mixed-case-reincluded-scaling")
-        self.run_task_once("diagnostic_settings_task", "mixed-case-reincluded-exports")
+        self.run_task_once("resources_task", "mixed-case-reincluded-discovery", phase="candidate")
+        self.run_task_once("scaling_task", "mixed-case-reincluded-scaling", phase="candidate")
+        self.run_task_once("diagnostic_settings_task", "mixed-case-reincluded-exports", phase="candidate")
         self.check_filter_effects(set(), "mixed-case-reincluded")
         self.resume_periodic()
         self.delivery("filters-reincluded", globals_expected=True)
@@ -3819,7 +3965,7 @@ class Lab:
         else:
             self.stage_tasks("candidate")
         self.capture_grants("candidate")
-        self.run_task_once("resources_task", "candidate-discovery")
+        self.run_task_once("resources_task", "candidate-discovery", phase="candidate")
         placed = self.cache("resources.json")
         if any(region.lower() == "global" for regions in placed.values() for region in regions):
             raise ValidationError("Controlled discovery published a global bucket")
@@ -3829,8 +3975,8 @@ class Lab:
             for source, info in self.state["sources"].items()
         ):
             raise ValidationError("Controlled discovery did not publish the expected sources")
-        self.run_task_once("scaling_task", "candidate-scaling-first")
-        self.run_task_once("scaling_task", "candidate-scaling-second")
+        self.run_task_once("scaling_task", "candidate-scaling-first", phase="candidate")
+        self.run_task_once("scaling_task", "candidate-scaling-second", phase="candidate")
         assignments = self.cache("assignments.json")
         if not all(
             assignments.get(info["subscription"], {})
@@ -3840,7 +3986,7 @@ class Lab:
             for source, info in self.state["sources"].items()
         ):
             raise ValidationError("Controlled scaling did not assign the expected sources")
-        self.run_task_once("diagnostic_settings_task", "candidate-diagnostics")
+        self.run_task_once("diagnostic_settings_task", "candidate-diagnostics", phase="candidate")
         if not self.routes_ready(globals_expected=True):
             raise ValidationError("Controlled diagnostics did not install the expected exports")
         self.resume_periodic()
@@ -5640,7 +5786,7 @@ class Lab:
                 self.evidence("recovery-" + name, cache)
                 return cache
 
-            self.run_task_once("resources_task", "recovery-discovery")
+            self.run_task_once("resources_task", "recovery-discovery", phase="recovery")
             resources = cache_has_no_globals("resources.json")
             if any(
                 resources.get(sub, {}).get(self.config["region"], {}).get(source, {}).get("include") is not True
@@ -5662,8 +5808,8 @@ class Lab:
             ):
                 raise ValidationError("Regional control is unhealthy before recovery scaling")
             self.require_retained_drain(drain)
-            self.run_task_once("scaling_task", "recovery-scaling-first")
-            self.run_task_once("scaling_task", "recovery-scaling-second")
+            self.run_task_once("scaling_task", "recovery-scaling-first", phase="recovery")
+            self.run_task_once("scaling_task", "recovery-scaling-second", phase="recovery")
             assignments = cache_has_no_globals("assignments.json")
             if any(
                 assignments.get(sub, {}).get(self.config["region"], {}).get("resources", {}).get(source) != config_id
@@ -5672,7 +5818,7 @@ class Lab:
                 raise ValidationError("Recovery changed an existing regional assignment")
             # Diagnostics defaults a missing resource-cache entry to included. Both cache barriers
             # must pass before its first post-recovery execution.
-            self.run_task_once("diagnostic_settings_task", "recovery-diagnostics")
+            self.run_task_once("diagnostic_settings_task", "recovery-diagnostics", phase="recovery")
             self.delivery("recovery", globals_expected=False)
             self.capture_grants("recovery-after")
             self.evidence(

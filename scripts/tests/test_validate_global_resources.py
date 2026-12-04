@@ -1146,19 +1146,66 @@ class TestLab(unittest.TestCase):
             with self.subTest(task=task, text=text, details=details):
                 self.assertIsNone(self.lab.known_environment_issue(task, text, details))
 
-    def test_controlled_job_waits_for_the_exact_execution_to_succeed(self):
+    def controlled_job_fixture(self):
         target = (
             self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
-            + "/providers/Microsoft.App/jobs/resources-task"
+            + "/providers/Microsoft.App/jobs/resources-task-123456abcdef"
         )
-        self.lab.state.update(tasks={"resources_task": target}, paused=True)
-        self.lab.az = Mock(return_value={"name": "owned-execution"})
+        self.lab.state.update(
+            tasks={"resources_task": target},
+            paused=True,
+            control_plane_id="123456abcdef",
+            runtime_principals={target: "recorded-principal"},
+        )
+        self.lab.state["evidence"]["staged-candidate"] = {"artifacts": copy.deepcopy(self.lab.config["candidate"])}
+        resource = {
+            "id": target,
+            "identity": {"type": "SystemAssigned", "principalId": "recorded-principal"},
+            "properties": {
+                "configuration": {"triggerType": "Manual"},
+                "provisioningState": "Succeeded",
+                "template": {
+                    "containers": [
+                        {
+                            "name": "resources-task",
+                            "image": self.lab.config["candidate"]["images"]["resources_task"],
+                            "env": [{"name": "DD_API_KEY", "value": "RUNTIME_SECRET_CANARY"}],
+                        }
+                    ]
+                },
+            },
+        }
+        name = target.rsplit("/", 1)[1] + "-owned"
+        execution = {
+            "id": target + "/executions/" + name,
+            "name": name,
+            "properties": {"status": "Succeeded", "template": copy.deepcopy(resource["properties"]["template"])},
+        }
+        calls = []
+
+        def az(args):
+            calls.append(args)
+            if args[:2] == ["resource", "show"]:
+                self.assertEqual(args[-1], target)
+                return copy.deepcopy(resource)
+            self.assertEqual(args[:3], ["containerapp", "job", "start"])
+            return {"id": execution["id"], "name": execution["name"]}
+
+        self.lab.az = az
+        self.lab.wait_for_quiescence = Mock()
+        self.lab.task_telemetry = Mock(return_value=[{"execution_id": "runtime-id", "event_id": "event"}])
+        return resource, execution, calls
+
+    def test_controlled_job_waits_for_the_exact_execution_to_succeed(self):
+        _, execution, _ = self.controlled_job_fixture()
+        running = copy.deepcopy(execution)
+        running["properties"]["status"] = "Running"
         executions = [
             [
                 {"name": "other-execution", "properties": {"status": "Succeeded"}},
-                {"name": "owned-execution", "properties": {"status": "Running"}},
+                running,
             ],
-            [{"name": "owned-execution", "properties": {"status": "Succeeded"}}],
+            [execution],
         ]
         outcomes = []
 
@@ -1176,10 +1223,183 @@ class TestLab(unittest.TestCase):
             ),
             patch.object(self.lab, "wait", side_effect=wait),
         ):
-            self.lab.run_task_once("resources_task", "candidate-discovery")
+            self.lab.run_task_once("resources_task", "candidate-discovery", phase="candidate")
         self.assertEqual(outcomes, [False, True])
         self.assertTrue(self.lab.state["paused"])
         self.assertTrue(any(key.startswith("task-barrier-") for key in self.lab.state["evidence"]))
+        receipt = next(value for key, value in self.lab.state["evidence"].items() if key.startswith("task-barrier-"))
+        self.assertEqual(receipt["runtime_artifact"]["phase"], "candidate")
+        self.assertEqual(receipt["runtime_artifact"]["principal_id"], "recorded-principal")
+        self.assertEqual(
+            receipt["execution_artifact"]["image"], self.lab.config["candidate"]["images"]["resources_task"]
+        )
+        self.assertEqual(receipt["execution_artifact"]["id"], execution["id"])
+        self.assertNotIn("RUNTIME_SECRET_CANARY", self.lab.path.read_text())
+
+    def test_controlled_job_requires_the_intended_phase_staging_before_start(self):
+        _, _, calls = self.controlled_job_fixture()
+        self.lab.state["evidence"].pop("staged-candidate")
+        with self.assertRaisesRegex(validation.ValidationError, "phase's complete staging"):
+            self.lab.run_task_once("resources_task", "candidate-discovery", phase="candidate")
+        self.assertEqual(calls, [])
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def test_controlled_job_rejects_definition_drift_before_any_start(self):
+        for fault in ("image", "principal", "identity-type", "command", "init-container", "schedule", "scope"):
+            with self.subTest(fault=fault):
+                resource, _, calls = self.controlled_job_fixture()
+                self.lab.state["operations"] = []
+                if fault == "image":
+                    resource["properties"]["template"]["containers"][0]["image"] = (
+                        "foreign.azurecr.io/task@sha256:" + "f" * 64
+                    )
+                elif fault == "principal":
+                    resource["identity"]["principalId"] = "foreign-principal"
+                elif fault == "identity-type":
+                    resource["identity"]["type"] = "SystemAssigned,UserAssigned"
+                elif fault == "command":
+                    resource["properties"]["template"]["containers"][0]["command"] = [
+                        "sh",
+                        "-c",
+                        "COMMAND_SECRET_CANARY",
+                    ]
+                elif fault == "init-container":
+                    resource["properties"]["template"]["initContainers"] = [{"name": "foreign"}]
+                elif fault == "schedule":
+                    resource["properties"]["configuration"]["triggerType"] = "Schedule"
+                else:
+                    resource["id"] = "/foreign/task"
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.run_task_once("resources_task", "candidate-discovery", phase="candidate")
+                self.assertFalse(any(args[:3] == ["containerapp", "job", "start"] for args in calls))
+                self.assertEqual(self.lab.state["operations"], [])
+                self.assertNotIn("COMMAND_SECRET_CANARY", self.lab.path.read_text())
+
+    def test_successful_controlled_execution_must_match_the_staged_image_and_scope(self):
+        for fault in ("image", "template", "scope", "container", "entrypoint", "mount", "working-dir", "duplicate"):
+            with self.subTest(fault=fault):
+                _, execution, _ = self.controlled_job_fixture()
+                if fault == "image":
+                    execution["properties"]["template"]["containers"][0]["image"] = (
+                        "foreign.azurecr.io/task@sha256:" + "e" * 64
+                    )
+                elif fault == "template":
+                    execution["properties"].pop("template")
+                elif fault == "scope":
+                    execution["id"] = "/foreign/executions/" + execution["name"]
+                elif fault == "container":
+                    execution["properties"]["template"]["containers"][0]["name"] = "foreign-container"
+                elif fault == "entrypoint":
+                    execution["properties"]["template"]["containers"][0]["args"] = ["UNEXPECTED_SECRET_CANARY"]
+                elif fault == "mount":
+                    execution["properties"]["template"]["containers"][0]["volumeMounts"] = [
+                        {"name": "override", "mountPath": "/app/tasks"}
+                    ]
+                elif fault == "working-dir":
+                    execution["properties"]["template"]["containers"][0]["workingDir"] = "/foreign/code"
+                observed = [execution, copy.deepcopy(execution)] if fault == "duplicate" else [execution]
+                self.lab.job_executions = Mock(return_value=observed)
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.run_task_once("resources_task", "candidate-discovery", phase="candidate")
+                self.assertFalse(any(key.startswith("task-barrier-") for key in self.lab.state["evidence"]))
+                self.assertNotIn("UNEXPECTED_SECRET_CANARY", self.lab.path.read_text())
+
+    def test_controlled_job_rechecks_its_definition_after_completion(self):
+        resource, execution, _ = self.controlled_job_fixture()
+        self.lab.job_executions = Mock(return_value=[execution])
+
+        def wait(probe, seconds):
+            self.assertTrue(probe())
+            resource["identity"]["principalId"] = "changed-after-execution"
+
+        self.lab.wait = wait
+        with self.assertRaisesRegex(validation.ValidationError, "managed identity changed"):
+            self.lab.run_task_once("resources_task", "candidate-discovery", phase="candidate")
+        self.assertFalse(any(key.startswith("task-barrier-") for key in self.lab.state["evidence"]))
+
+    def controlled_function_fixture(self):
+        self.lab.config["mode"] = "fa"
+        self.lab.config["candidate"]["zips"] = {"resources_task": {"sha256": "a" * 64}}
+        target = (
+            self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.Web/sites/resources-task-123456abcdef"
+        )
+        self.lab.state.update(
+            control_plane_id="123456abcdef",
+            tasks={"resources_task": target},
+            runtime_principals={target: "fa-principal"},
+            paused=True,
+        )
+        self.lab.state["evidence"]["staged-candidate"] = {"artifacts": copy.deepcopy(self.lab.config["candidate"])}
+        resource = {
+            "id": target,
+            "identity": {"type": "SystemAssigned", "principalId": "fa-principal"},
+            "properties": {"state": "Stopped"},
+        }
+        events = []
+
+        def az(args):
+            if args[:2] == ["resource", "show"]:
+                return copy.deepcopy(resource)
+            self.assertEqual(args[0], "functionapp")
+            self.assertIn(args[1], ("start", "stop"))
+            resource["properties"]["state"] = "Running" if args[1] == "start" else "Stopped"
+            events.append(args[1])
+            return {}
+
+        self.lab.az = az
+        self.lab.wait_for_quiescence = Mock()
+        self.lab.task_telemetry = Mock(return_value=[{"execution_id": "actual-fa-runtime", "event_id": "fa-event"}])
+        self.lab.drain_function = Mock(side_effect=lambda task: events.append("drain"))
+        self.lab.artifact = Mock(return_value=self.root / "observed.zip")
+
+        def observe(task_id, task, package):
+            self.assertEqual(task_id, target)
+            self.assertEqual(task, "resources_task")
+            self.assertEqual(resource["properties"]["state"], "Stopped")
+            self.assertTrue(self.lab.state["paused"])
+            events.append("bytes")
+            return {
+                "id": task_id,
+                "package_sha256": self.lab.config["candidate"]["zips"][task]["sha256"],
+                "task_py_sha256": "a" * 64,
+                "paused": True,
+            }
+
+        self.lab.verify_function_bytes = Mock(side_effect=observe)
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        return events
+
+    def test_controlled_function_binds_bytes_and_identity_before_start_and_after_drain(self):
+        events = self.controlled_function_fixture()
+        self.lab.run_task_once("resources_task", "candidate-discovery", phase="candidate")
+        self.assertEqual(events, ["bytes", "start", "drain", "stop", "bytes"])
+        receipt = next(value for key, value in self.lab.state["evidence"].items() if key.startswith("task-barrier-"))
+        self.assertEqual(receipt["runtime_artifact"]["principal_id"], "fa-principal")
+        self.assertEqual(receipt["installed_before"]["package_sha256"], receipt["installed_after"]["package_sha256"])
+        self.assertTrue(self.lab.state["paused"])
+
+    def test_controlled_function_cannot_accept_package_drift_before_or_after_execution(self):
+        for fail_on in (1, 2):
+            with self.subTest(fail_on=fail_on):
+                events = self.controlled_function_fixture()
+                original = self.lab.verify_function_bytes
+                observed = 0
+
+                def changed(task_id, task, package, reader=original, failure_at=fail_on):
+                    nonlocal observed
+                    observed += 1
+                    proof = reader(task_id, task, package)
+                    if observed == failure_at:
+                        proof["package_sha256"] = "f" * 64
+                    return proof
+
+                self.lab.verify_function_bytes = Mock(side_effect=changed)
+                with self.assertRaisesRegex(validation.ValidationError, "package"):
+                    self.lab.run_task_once("resources_task", "candidate-discovery", phase="candidate")
+                self.assertFalse(any(key.startswith("task-barrier-") for key in self.lab.state["evidence"]))
+                if fail_on == 1:
+                    self.assertNotIn("start", events)
 
     def test_constraint_preflight_checks_relevant_capacity_not_unrelated_zero_skus(
         self,
@@ -1271,7 +1491,7 @@ class TestLab(unittest.TestCase):
             self.assertRaisesRegex(validation.ValidationError, "Controlled discovery did not publish"),
         ):
             self.lab.verify()
-        run_task.assert_called_once_with("resources_task", "candidate-discovery")
+        run_task.assert_called_once_with("resources_task", "candidate-discovery", phase="candidate")
         resume.assert_not_called()
         self.assertEqual(self.lab.state["phase"], "candidate-transition")
 
@@ -2858,7 +3078,8 @@ class TestLab(unittest.TestCase):
         events = []
         discovered, scaled = False, False
 
-        def run(task, label):
+        def run(task, label, *, phase):
+            self.assertEqual(phase, "recovery")
             nonlocal discovered, scaled
             events.append(label)
             if task == "resources_task":
