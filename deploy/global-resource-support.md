@@ -26,6 +26,8 @@ After baseline initialization and fresh replay, the paused harness records the u
 
 The harness also attempts a bounded console read for those exact updater executions through the existing Container Apps log API. It keeps the authorization token in memory and records hashes, error-code markers and manifest-read stack-frame markers rather than raw messages. Only a failed execution with both the matching manifest-read frame and `AuthorizationPermissionMismatch` supports the private-artifact denial observation. Missing logs, an operator-side 403 and unrelated runtime errors leave that proof incomplete. Fresh replay selects its newly observed executions; an older bootstrap failure cannot satisfy the replay gate. This observer has local coverage and still needs native proof.
 
+AzureCloud advertises its log endpoint under `azurecontainerapps.dev`, separate from application domains, as described in [Container Apps networking](https://learn.microsoft.com/en-us/azure/container-apps/networking#portal-dependencies). If the live replica list is empty, the observer can try exact replica names recorded in the same execution's `detailedStatus`. Completed pods may already be unavailable: a live read of both recorded run07 replicas returned 404. This leaves their failure cause unproved.
+
 The pinned installer creates a forwarding resource group with the control-plane group name in each monitored subscription. The validation tool records those exact targets and rejects pre-existing groups. It does not adopt shared QA resources, register providers, add artifact-reader grants, or change the user's Azure defaults.
 
 Use the unmodified integrations-management checkout for the selected mode:

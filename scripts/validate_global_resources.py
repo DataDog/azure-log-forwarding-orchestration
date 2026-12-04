@@ -1805,7 +1805,7 @@ class Lab:
         if (
             self.config["cloud"] != "AzureCloud"
             or endpoint.scheme != "https"
-            or not hostname.endswith(".azurecontainerapps.io")
+            or not hostname.endswith(".azurecontainerapps.dev")
             or endpoint.netloc.lower() not in {hostname, hostname + ":443"}
             or endpoint.query
             or endpoint.fragment
@@ -1848,8 +1848,13 @@ class Lab:
                 if not isinstance(replica_page, dict):
                     return unavailable("unavailable_replica_inventory")
                 replicas = replica_page.get("value")
-                if not isinstance(replicas, list) or not replicas or replica_page.get("nextLink"):
+                if not isinstance(replicas, list) or replica_page.get("nextLink"):
                     return unavailable("unavailable_or_incomplete_replica_inventory")
+                if not replicas:
+                    details = execution["properties"].get("detailedStatus")
+                    replicas = details.get("replicas", []) if isinstance(details, dict) else []
+                    if not isinstance(replicas, list) or not replicas:
+                        return unavailable("unavailable_or_incomplete_replica_inventory")
                 for replica in replicas:
                     name = replica.get("name") if isinstance(replica, dict) else None
                     if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9-]+", name):

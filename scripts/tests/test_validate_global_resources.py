@@ -427,7 +427,7 @@ class TestLab(unittest.TestCase):
         del self.lab.capture_bootstrap_console
         job = details[updater]
         job["properties"]["eventStreamEndpoint"] = (
-            "https://owned.eastus.azurecontainerapps.io/subscriptions/owned/eventstream"
+            "https://eastus.azurecontainerapps.dev/subscriptions/owned/eventstream"
         )
         job["properties"]["template"]["containers"][0]["name"] = updater.rsplit("/", 1)[1]
         mode: dict[str, str | None] = {"fault": None}
@@ -461,7 +461,7 @@ class TestLab(unittest.TestCase):
 
         def open_request(request, *, timeout):
             parsed = validation.urllib.parse.urlsplit(request.full_url)
-            self.assertEqual(parsed.hostname, "owned.eastus.azurecontainerapps.io")
+            self.assertEqual(parsed.hostname, "eastus.azurecontainerapps.dev")
             self.assertIn(
                 "/jobs/deployer-task-123456abcdef/executions/" + executions[0]["name"] + "/replicas/", parsed.path
             )
@@ -491,7 +491,7 @@ class TestLab(unittest.TestCase):
             validation.urllib.request,
             "urlopen",
             side_effect=urllib.error.HTTPError(
-                "https://owned.eastus.azurecontainerapps.io", 403, "withheld", Message(), None
+                "https://eastus.azurecontainerapps.dev", 403, "withheld", Message(), None
             ),
         ):
             self.lab.capture_bootstrap_console("baseline", job, executions)
@@ -535,6 +535,63 @@ class TestLab(unittest.TestCase):
                 proof = self.lab.state["evidence"]["bootstrap-console-baseline"]
                 self.assertTrue(proof["available"])
                 self.assertFalse(proof["artifact_permission_denial_observed"])
+
+    def test_bootstrap_console_uses_recorded_completed_replicas_without_treating_missing_logs_as_denial(self):
+        job, executions, mode, _ = self.bootstrap_console_fixture()
+        mode["fault"] = "replicas"
+        replica = executions[0]["name"] + "-retained"
+        executions[0]["properties"]["detailedStatus"] = {"replicas": [{"name": replica}]}
+        payload = json.dumps(
+            {
+                "Log": "/app/tasks/container_app_jobs_deployer_task.py in get_public_manifests AuthorizationPermissionMismatch"
+            }
+        ).encode()
+
+        def open_request(request, *, timeout):
+            self.assertIn("/replicas/" + replica + "/containers/", request.full_url)
+            return contextlib.nullcontext(io.BytesIO(payload))
+
+        with patch.object(validation.urllib.request, "urlopen", side_effect=open_request):
+            self.lab.capture_bootstrap_console("baseline", job, executions)
+        self.assertTrue(self.lab.state["evidence"]["bootstrap-console-baseline"]["artifact_permission_denial_observed"])
+        with patch.object(
+            validation.urllib.request,
+            "urlopen",
+            side_effect=urllib.error.HTTPError(
+                "https://eastus.azurecontainerapps.dev", 404, "withheld", Message(), None
+            ),
+        ):
+            self.lab.capture_bootstrap_console("baseline", job, executions)
+        proof = self.lab.state["evidence"]["bootstrap-console-baseline"]
+        self.assertFalse(proof["available"])
+        self.assertFalse(proof["artifact_permission_denial_observed"])
+        self.assertEqual(proof["reason"], "operator_log_http_404")
+
+    def test_bootstrap_console_rejects_application_domains_and_lookalike_log_endpoints_before_authorization(self):
+        job, executions, _, calls = self.bootstrap_console_fixture()
+        for endpoint in (
+            "https://eastus.azurecontainerapps.io/eventstream",
+            "https://eastus.azurecontainerapps.dev.foreign.test/eventstream",
+            "http://eastus.azurecontainerapps.dev/eventstream",
+            "https://user:SECRET_CANARY@eastus.azurecontainerapps.dev/eventstream",
+            "https://eastus.azurecontainerapps.dev/eventstream?token=SECRET_CANARY",
+        ):
+            with self.subTest(endpoint=endpoint):
+                calls.clear()
+                job["properties"]["eventStreamEndpoint"] = endpoint
+                self.lab.capture_bootstrap_console("baseline", job, executions)
+                self.assertEqual(calls, [])
+                self.assertFalse(self.lab.state["evidence"]["bootstrap-console-baseline"]["available"])
+                self.assertNotIn("SECRET_CANARY", self.lab.path.read_text())
+
+    def test_bootstrap_console_handles_absent_or_incomplete_completed_replica_details(self):
+        job, executions, mode, _ = self.bootstrap_console_fixture()
+        mode["fault"] = "replicas"
+        for details in (None, "invalid", {"replicas": None}, {"replicas": []}):
+            with self.subTest(details=details):
+                executions[0]["properties"]["detailedStatus"] = details
+                self.lab.capture_bootstrap_console("baseline", job, executions)
+                self.assertFalse(self.lab.state["evidence"]["bootstrap-console-baseline"]["available"])
 
     def test_fresh_bootstrap_observation_selects_the_new_execution_and_rejects_missing_replay_history(self):
         _, _, _, executions, _ = self.bootstrap_observation_fixture()
