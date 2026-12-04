@@ -7,16 +7,24 @@
       "version": "f090893c7f50-candidate",
       "artifacts": {
         "diagnostic_settings_task.zip": {
-          "sha256": "6cd65df17ec055094eb30e98879df52a79b6e88889c07ee388ee17f3f1da391a"
+          "sha256": "6cd65df17ec055094eb30e98879df52a79b6e88889c07ee388ee17f3f1da391a",
+          "qa_url": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-candidate/diagnostic_settings_task.zip",
+          "qa_etag": "\"0x8DF5222561D5CEB\""
         },
         "initial_run.sh": {
-          "sha256": "20c3287eb0b78e128297f2fc3ca239ef854a208b8be9d9ee37348e838538923f"
+          "sha256": "20c3287eb0b78e128297f2fc3ca239ef854a208b8be9d9ee37348e838538923f",
+          "qa_url": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-candidate/initial_run.sh",
+          "qa_etag": "\"0x8DF522257F976F9\""
         },
         "resources_task.zip": {
-          "sha256": "bf205fe4bbce40242dbfe6b347ca6bfc9bdd71fbc3c02b321e1ca61045d4132d"
+          "sha256": "bf205fe4bbce40242dbfe6b347ca6bfc9bdd71fbc3c02b321e1ca61045d4132d",
+          "qa_url": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-candidate/resources_task.zip",
+          "qa_etag": "\"0x8DF522259F3794C\""
         },
         "scaling_task.zip": {
-          "sha256": "75b63ce4732b1fa606331f833ed29bc7632f65c43427666494524cb38c04ceb8"
+          "sha256": "75b63ce4732b1fa606331f833ed29bc7632f65c43427666494524cb38c04ceb8",
+          "qa_url": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-candidate/scaling_task.zip",
+          "qa_etag": "\"0x8DF52225BE68356\""
         }
       },
       "images": {
@@ -38,7 +46,7 @@
             "behavior_passed": true,
             "version": "f090893c7f50-candidate"
           },
-          "registry_digest": null,
+          "registry_digest": "sha256:4ed05ad3672caa14e6e34e7f9d48448a2af4aca2a79dae6482b513e3df718356",
           "selected_platform_descriptor": {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": "sha256:678ecd68d32ff91fb731609ef7949d3c9115ef2bafa24ac5bc5bfbac9019aca2",
@@ -68,7 +76,7 @@
             "behavior_passed": true,
             "version": "f090893c7f50-candidate"
           },
-          "registry_digest": null,
+          "registry_digest": "sha256:33a558e83424e60a8ff6acced0d582b02b12484d6369862b1199af0c9fb5cf00",
           "selected_platform_descriptor": {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": "sha256:939513d21a2f3ac2d2569343c548824f2a2773d284b5c0dc2811919c96252a5a",
@@ -98,7 +106,7 @@
             "behavior_passed": true,
             "version": "f090893c7f50-candidate"
           },
-          "registry_digest": null,
+          "registry_digest": "sha256:7f22cf4f693ae3569952b24f5c5c4284a7bbb266719707ae41f30461bbccff80",
           "selected_platform_descriptor": {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": "sha256:110063f10638e7d6997728ec5f6c7b916c7cb000699eaf94753ab9daf5cada43",
@@ -111,8 +119,8 @@
           "selected_platform_image_id": "sha256:110063f10638e7d6997728ec5f6c7b916c7cb000699eaf94753ab9daf5cada43"
         }
       },
-      "qa_artifact_id": null,
-      "qa_download_digest_verification": false,
+      "qa_artifact_id": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-candidate/",
+      "qa_download_digest_verification": true,
       "local_verification": "focused behavior, admission probe, and all packaged Python syntax passed; see verify-candidate.log",
       "full_stamped_suite": "not used: existing status fixtures hardcode unknown version; see verify-candidate-stamped-suite.log",
       "full_source_suite": "408 passed before version stamping, aligned with CI"
@@ -121,16 +129,24 @@
       "version": "f090893c7f50-recovery",
       "artifacts": {
         "diagnostic_settings_task.zip": {
-          "sha256": "a793fd49ba6e422cc2b455eb37e1620d6e9eed914b83d25934323183f6d1eace"
+          "sha256": "a793fd49ba6e422cc2b455eb37e1620d6e9eed914b83d25934323183f6d1eace",
+          "qa_url": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-recovery/diagnostic_settings_task.zip",
+          "qa_etag": "\"0x8DF52225DD9C0FD\""
         },
         "initial_run.sh": {
-          "sha256": "18a1bfd1e87d0374579269e1cd4678dc536a3ed67952fc97b9353f2a9e399e98"
+          "sha256": "18a1bfd1e87d0374579269e1cd4678dc536a3ed67952fc97b9353f2a9e399e98",
+          "qa_url": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-recovery/initial_run.sh",
+          "qa_etag": "\"0x8DF52225FBB0770\""
         },
         "resources_task.zip": {
-          "sha256": "3e7df153b4a769c11a305479c79e4ee52cc7cc54a951c2a1390ce18f7c0a9d27"
+          "sha256": "3e7df153b4a769c11a305479c79e4ee52cc7cc54a951c2a1390ce18f7c0a9d27",
+          "qa_url": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-recovery/resources_task.zip",
+          "qa_etag": "\"0x8DF5222617EB0F6\""
         },
         "scaling_task.zip": {
-          "sha256": "484b37654ac2ffa2713065ebe94a384d0439b63c744da646d498e3199f6ec50c"
+          "sha256": "484b37654ac2ffa2713065ebe94a384d0439b63c744da646d498e3199f6ec50c",
+          "qa_url": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-recovery/scaling_task.zip",
+          "qa_etag": "\"0x8DF522263293296\""
         }
       },
       "images": {
@@ -152,7 +168,7 @@
             "behavior_passed": true,
             "version": "f090893c7f50-recovery"
           },
-          "registry_digest": null,
+          "registry_digest": "sha256:c7dd9862c2a92061b0d72ceb9d81c555e0c72cfaba1bcfcc4e81801c45815f67",
           "selected_platform_descriptor": {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": "sha256:7c05457b50253a6771f3aeb664a4205cca67f651f30d8da96f8560af0536da6c",
@@ -182,7 +198,7 @@
             "behavior_passed": true,
             "version": "f090893c7f50-recovery"
           },
-          "registry_digest": null,
+          "registry_digest": "sha256:7162f223dd62b0a610d9850bf8dc6087a985d77225d62d4e89070aaaa019b2a3",
           "selected_platform_descriptor": {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": "sha256:53cf96ee1e2caca362b7eafc0098a823d8f3362a8cb281c8fa759af1b8cdceab",
@@ -212,7 +228,7 @@
             "behavior_passed": true,
             "version": "f090893c7f50-recovery"
           },
-          "registry_digest": null,
+          "registry_digest": "sha256:1b4b0ccc7f5f93dbb8101abbea73f6ae8758a1463a5ed02e58406e4aeae13520",
           "selected_platform_descriptor": {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": "sha256:7a1d27eda7c73625c77b6c438da9fd490ff0ce403ae31f327100ac3dfefb543b",
@@ -225,8 +241,8 @@
           "selected_platform_image_id": "sha256:7a1d27eda7c73625c77b6c438da9fd490ff0ce403ae31f327100ac3dfefb543b"
         }
       },
-      "qa_artifact_id": null,
-      "qa_download_digest_verification": false,
+      "qa_artifact_id": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-recovery/",
+      "qa_download_digest_verification": true,
       "local_verification": "Actual digest-matched recovery resources_task.zip rejects every supported global type/case; explicit mixed-case shared-environment cleanup test passed. See verify-recovery-rejection-explicit.log and verify-recovery-cleanup-explicit.log. Original 114-test run excluded only four initial_run tests.",
       "full_stamped_suite": "not used: existing status fixtures hardcode unknown version; see verify-candidate-stamped-suite.log",
       "full_source_suite": "408 passed before version stamping, aligned with CI"
@@ -240,5 +256,5 @@
     "updated_at": "2026-12-04T09:02:17.841082+00:00"
   },
   "recovery_patch_sha256": "61687c0f1fd28a89032284cb63f48d6f65b057e9d56142a1a5bf81670ccbeedf",
-  "status": "Locally built and verified as linux/amd64; live acceptance and QA publication incomplete"
+  "status": "Scoped QA publication and ETag/SHA-256/registry digest equality verified; functional native acceptance and recovery rehearsal incomplete"
 }
