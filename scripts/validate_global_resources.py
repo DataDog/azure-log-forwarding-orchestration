@@ -1611,7 +1611,7 @@ class Lab:
                 "execution",
                 "list",
                 "--subscription",
-                self.sub_b,
+                job_id.split("/")[2],
                 "--resource-group",
                 self.config["control_plane_group"],
                 "--name",
@@ -3654,6 +3654,126 @@ class Lab:
             }
             self.evidence("exports-" + label, snapshot)
         return snapshot
+
+    def stop_feature_exports(self) -> dict[str, Any]:
+        """Stop only reconciled global exports; retain destinations until a separate drain gate."""
+        if not self.state.get("paused"):
+            raise ValidationError("Stopping exports requires quiescent writers and updater")
+        self.state.setdefault("cleanup_holds", {})["export-drain"] = {
+            "since": datetime.now(UTC).isoformat(),
+            "reason": "Stopped exports require delayed-write and forwarding drain proof",
+        }
+        self.save()
+        with self.cleanup_hold("export-stop", "Global export reconciliation has not completed"):
+            self.wait_for_quiescence()
+            snapshot = self.capture_exports("pre-stop")
+            if snapshot.get("complete") is not True:
+                raise ValidationError("A complete post-quiescence export inventory is required")
+            plan = self.state.get("export_stop")
+            if plan is None:
+                plan = {"snapshot": snapshot, "changes": [], "complete": False}
+                for item in snapshot["sources"]:
+                    if item["location"].lower() != "global" or item["current"] == item["before"]:
+                        continue
+                    if not item["controlled"]:
+                        raise ValidationError("Cannot change an export outside the owned fixture inventory")
+                    for setting in (item["current"], item["before"]):
+                        if setting is not None and setting["name"].lower() != self.state["setting_name"]:
+                            raise ValidationError("Export name differs from the deployment's exact owned name")
+                    plan["changes"].append(
+                        {
+                            "source_id": item["source_id"],
+                            "expected": item["current"],
+                            "restore": item["before"],
+                        }
+                    )
+                # Persist the complete intended change set before the first export mutation.
+                self.state["export_stop"] = plan
+                self.save()
+            else:
+                prior_sources = {item["source_id"] for item in plan["snapshot"]["sources"]}
+                if prior_sources - {item["source_id"] for item in snapshot["sources"]}:
+                    raise ValidationError("A previously inventoried source disappeared; retain destinations")
+                for item in snapshot["sources"]:
+                    if item["source_id"] not in prior_sources and item["current"] is not None:
+                        raise ValidationError("A newly observed owned export requires reconciliation")
+            for sub, group in zip((self.sub_a, self.sub_b), self.config["fixture_groups"], strict=True):
+                target = self.rg(sub, group)
+                record = self.state["groups"].get(target)
+                if record is None or not self.group_owned(target, record):
+                    raise ValidationError("Fixture ownership changed before stopping exports: " + target)
+            for change in plan["changes"]:
+                source = change["source_id"]
+                actual = self.owned_setting(source)
+                if actual == change["restore"]:
+                    continue  # A previous attempt may have committed before its response was lost.
+                if actual != change["expected"]:
+                    raise ValidationError("Export changed after inventory; retain destinations: " + source)
+                selected = actual if actual is not None else change["restore"]
+                if selected is None:
+                    raise ValidationError("Export change lacks a setting name")
+                name = selected["name"]
+                setting_id = source + "/providers/Microsoft.Insights/diagnosticSettings/" + name
+                if change["restore"] is None:
+                    self.mutate(
+                        "stop inventoried feature export",
+                        setting_id,
+                        [
+                            "monitor",
+                            "diagnostic-settings",
+                            "delete",
+                            "--resource",
+                            source,
+                            "--subscription",
+                            source.split("/")[2],
+                            "--name",
+                            name,
+                        ],
+                    )
+                else:
+                    # These are the writable properties of the pinned Monitor API. Reject unknown fields
+                    # rather than silently dropping part of a saved customer setting during restoration.
+                    writable = {
+                        "storageAccountId",
+                        "serviceBusRuleId",
+                        "workspaceId",
+                        "eventHubAuthorizationRuleId",
+                        "eventHubName",
+                        "metrics",
+                        "logs",
+                        "logAnalyticsDestinationType",
+                        "marketplacePartnerId",
+                    }
+                    saved = change["restore"]
+                    if saved.keys() - writable - {"id", "name", "type", "systemData"}:
+                        raise ValidationError("Saved export contains unrecognized properties; retain destinations")
+                    payload = {"properties": {key: value for key, value in saved.items() if key in writable}}
+                    with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                        path = Path(directory) / "restore.json"
+                        atomic_json(path, payload)
+                        self.mutate(
+                            "restore inventoried owned export",
+                            setting_id,
+                            [
+                                "rest",
+                                "--method",
+                                "put",
+                                "--url",
+                                self.rest_url(setting_id, "2021-05-01-preview"),
+                                "--body",
+                                "@" + str(path),
+                            ],
+                        )
+                if self.owned_setting(source) != change["restore"]:
+                    raise ValidationError("Stopped/restored export readback differs; retain destinations: " + source)
+            changed = {item["source_id"] for item in plan["changes"]}
+            for item in plan["snapshot"]["sources"]:
+                if item["source_id"] not in changed and self.owned_setting(item["source_id"]) != item["current"]:
+                    raise ValidationError("An untouched export changed during recovery; retain destinations")
+            plan.update(complete=True, stopped_at=datetime.now(UTC).isoformat())
+            self.save()
+            self.evidence("exports-stopped", plan)
+        return plan
 
     def audit_residuals(self) -> list[dict[str, str]]:
         if not self.state.get("root_deployment"):

@@ -12,6 +12,7 @@ import unittest
 import urllib.error
 from email.message import Message
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 from scripts import validate_global_resources as validation
@@ -1076,6 +1077,125 @@ class TestLab(unittest.TestCase):
             self.lab.capture_exports("deleted")
         self.assertIn("export-inventory", json.loads(self.lab.path.read_text())["cleanup_holds"])
         self.assertEqual(self.lab.state["operations"], [])
+
+    def export_stop_fixture(self):
+        self.lab.state.update(paused=True, setting_name="datadog_log_forwarding_abc")
+        self.lab.context()
+        sources = [
+            self.lab.rg(self.lab.sub_a, self.config["fixture_groups"][0]) + "/providers/Microsoft.Web/sites/control",
+            self.lab.rg(self.lab.sub_b, self.config["fixture_groups"][1])
+            + "/providers/Microsoft.Network/trafficManagerProfiles/late",
+        ]
+        settings: dict[str, Any] = {
+            source: {
+                "name": self.lab.state["setting_name"],
+                "storageAccountId": "/owned/destination",
+                "logs": [],
+            }
+            for source in sources
+        }
+        snapshot = {
+            "complete": True,
+            "sources": [
+                {
+                    "source_id": source,
+                    "location": location,
+                    "controlled": True,
+                    "before": copy.deepcopy(settings[source]) if location != "global" else None,
+                    "current": copy.deepcopy(settings[source]),
+                }
+                for source, location in zip(sources, (self.config["region"], "global"), strict=True)
+            ],
+        }
+        for target in self.lab.group_ids():
+            self.lab.state["groups"][target] = {
+                "absent_before": True,
+                "confirmed": True,
+            }
+        self.lab.group_owned = Mock(return_value=True)
+        self.lab.wait_for_quiescence = Mock()
+        self.lab.capture_exports = Mock(return_value=snapshot)
+        self.lab.owned_setting = Mock(side_effect=lambda source: copy.deepcopy(settings[source]))
+        return sources, settings, snapshot
+
+    def test_forwarder_execution_reads_stay_in_the_destination_subscription(self):
+        calls = Mock(return_value=[])
+        self.lab.az = calls
+        for sub in self.config["subscriptions"]:
+            job = self.lab.rg(sub, self.config["control_plane_group"]) + "/providers/Microsoft.App/jobs/forwarder"
+            self.assertEqual(self.lab.job_executions(job), [])
+            args = calls.call_args.args[0]
+            self.assertEqual(args[args.index("--subscription") + 1], sub)
+
+    def test_export_stop_preserves_regional_route_and_retains_drain_hold_after_lost_response(
+        self,
+    ):
+        (regional, global_source), settings, _ = self.export_stop_fixture()
+        original_regional = copy.deepcopy(settings[regional])
+
+        def deleted_before_timeout(args):
+            self.assertEqual(args[:3], ["monitor", "diagnostic-settings", "delete"])
+            self.assertEqual(args[args.index("--resource") + 1], global_source)
+            self.assertEqual(args[args.index("--name") + 1], self.lab.state["setting_name"])
+            settings[global_source] = None
+            raise validation.CLIError("timeout")
+
+        self.lab.az = deleted_before_timeout
+        with self.assertRaises(validation.CLIError):
+            self.lab.stop_feature_exports()
+        self.assertEqual(self.lab.state["operations"][-1]["status"], "uncertain")
+        self.assertIn("export-stop", self.lab.state["cleanup_holds"])
+        plan = self.lab.stop_feature_exports()
+        self.assertTrue(plan["complete"])
+        capture = self.lab.capture_exports
+        assert isinstance(capture, Mock)
+        self.assertEqual(capture.call_count, 2)
+        capture.assert_called_with("pre-stop")
+        self.assertEqual(settings[regional], original_regional)
+        self.assertEqual(len(self.lab.state["operations"]), 1)
+        persisted = json.loads(self.lab.path.read_text())
+        self.assertEqual(set(persisted["cleanup_holds"]), {"export-drain"})
+        self.assertTrue(persisted["export_stop"]["complete"])
+
+    def test_export_stop_rejects_drift_or_incomplete_inventory_before_mutation(self):
+        (_, global_source), settings, snapshot = self.export_stop_fixture()
+        snapshot["complete"] = False
+        with self.assertRaisesRegex(validation.ValidationError, "complete post-quiescence"):
+            self.lab.stop_feature_exports()
+        snapshot["complete"] = True
+        settings[global_source]["storageAccountId"] = "/someone-else/destination"
+        with self.assertRaisesRegex(validation.ValidationError, "changed after inventory"):
+            self.lab.stop_feature_exports()
+        self.assertEqual(self.lab.state["operations"], [])
+        self.assertIn("export-drain", self.lab.state["cleanup_holds"])
+
+    def test_export_stop_restores_saved_owned_payload_without_modifying_other_settings(
+        self,
+    ):
+        (_, global_source), settings, snapshot = self.export_stop_fixture()
+        saved = {
+            **settings[global_source],
+            "storageAccountId": "/prior/destination",
+            "logs": [{"category": "ProbeHealthStatusEvents", "enabled": True}],
+        }
+        snapshot["sources"][1]["before"] = copy.deepcopy(saved)
+
+        def restore(args):
+            self.assertEqual(args[:3], ["rest", "--method", "put"])
+            payload_path = Path(args[args.index("--body") + 1][1:])
+            self.assertEqual(payload_path.stat().st_mode & 0o777, 0o600)
+            payload = json.loads(payload_path.read_text())
+            self.assertEqual(
+                payload,
+                {"properties": {key: value for key, value in saved.items() if key != "name"}},
+            )
+            settings[global_source] = copy.deepcopy(saved)
+
+        self.lab.az = restore
+        self.assertTrue(self.lab.stop_feature_exports()["complete"])
+        self.assertEqual(settings[global_source], saved)
+        self.assertEqual(self.lab.state["operations"][0]["label"], "restore inventoried owned export")
+        self.assertIn("export-drain", self.lab.state["cleanup_holds"])
 
     def test_unresolved_export_hold_prevents_scope_and_grant_deletion(self):
         self.lab.state.update(
