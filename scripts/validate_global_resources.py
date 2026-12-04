@@ -2229,6 +2229,166 @@ class Lab:
                 "Runtime identities, assigned/inherited grants or referenced role definitions changed after baseline"
             )
 
+    def task_setting(self, task: str, key: str) -> str | None:
+        if task not in TASKS or key not in {"CONTROL_PLANE_REGION", "RESOURCE_PROVIDER_CONFIGS"}:
+            raise ValidationError("Unsupported lab task setting")
+        target = self.state["tasks"][task]
+        if self.config["mode"] == "fa":
+            entries = self.az(["functionapp", "config", "appsettings", "list", "--ids", target])
+        else:
+            job = self.az(["resource", "show", "--ids", target])
+            entries = job["properties"]["template"]["containers"][0]["env"]
+        matches = [item for item in entries if item["name"] == key]
+        if len(matches) > 1 or (matches and not isinstance(matches[0].get("value"), str)):
+            raise ValidationError("Lab setting cannot be read as an unambiguous nonsecret value")
+        return matches[0]["value"] if matches else None
+
+    def set_task_setting(self, task: str, key: str, value: str | None) -> None:
+        if not self.state.get("paused"):
+            raise ValidationError("Pause all writers before changing a lab setting")
+        before = self.task_setting(task, key)
+        self.wait_for_quiescence()
+        target = self.state["tasks"][task]
+        args = (
+            ["functionapp", "config", "appsettings", "set" if value is not None else "delete", "--ids", target]
+            if self.config["mode"] == "fa"
+            else ["containerapp", "job", "update", "--ids", target]
+        )
+        fd, name = tempfile.mkstemp(dir=self.root, prefix=".parameters-setting-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w") as handle:
+                json.dump({key: value}, handle)
+            if self.config["mode"] == "fa":
+                args += ["--settings", "@" + name] if value is not None else ["--setting-names", key]
+            else:
+                args += ["--set-env-vars", key + "=" + value] if value is not None else ["--remove-env-vars", key]
+            self.mutate("update lab setting " + task + "/" + key, target, args)
+        finally:
+            Path(name).unlink(missing_ok=True)
+        if self.task_setting(task, key) != value:
+            raise ValidationError("Updated lab setting did not match readback")
+        self.wait_for_quiescence()
+        self.evidence(
+            "setting-change-" + digest([task, key, datetime.now(UTC).isoformat()])[:12],
+            {"task": task, "name": key, "before": before, "after": value},
+        )
+
+    def owned_setting(self, source: str) -> dict[str, Any] | None:
+        settings = self.az(
+            ["monitor", "diagnostic-settings", "list", "--resource", source, "--subscription", source.split("/")[2]]
+        )
+        settings = settings.get("value", []) if isinstance(settings, dict) else settings
+        matches = [item for item in settings if item["name"].lower() == self.state["setting_name"]]
+        if len(matches) > 1:
+            raise ValidationError("Diagnostic setting ownership is ambiguous")
+        return matches[0] if matches else None
+
+    def check_filter_effects(self, excluded: set[str], label: str) -> None:
+        resources = self.cache("resources.json")
+        assignments = self.cache("assignments.json")
+        if any(region.lower() == "global" for regions in resources.values() for region in regions):
+            raise ValidationError("Filter discovery published a global bucket")
+        for source, info in self.state["sources"].items():
+            sub, region = info["subscription"], self.config["region"]
+            included = source not in excluded
+            if resources.get(sub, {}).get(region, {}).get(source.lower(), {}).get("include") is not included:
+                raise ValidationError("Filter metadata differs from the expected inclusion: " + source)
+            setting = self.owned_setting(source)
+            if not included:
+                if setting is not None:
+                    raise ValidationError("Filtered source retains an owned export: " + source)
+            else:
+                config_id = assignments.get(sub, {}).get(region, {}).get("resources", {}).get(source.lower())
+                expected = (
+                    self.rg(sub, self.config["control_plane_group"])
+                    + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage"
+                    + str(config_id)
+                )
+                if not config_id or setting is None or setting.get("storageAccountId", "").lower() != expected.lower():
+                    raise ValidationError("Included source lost its exact owned route: " + source)
+        self.evidence("filter-resources-" + label, resources)
+        self.evidence("filter-assignments-" + label, assignments)
+        self.evidence("filter-result-" + label, {"excluded": sorted(excluded), "completed": True})
+
+    def exercise_filters(self) -> None:
+        self.pause()
+        regional = {
+            source: self.owned_setting(source)
+            for source, info in self.state["sources"].items()
+            if info["kind"] == "regional"
+        }
+        if not regional or any(setting is None for setting in regional.values()):
+            raise ValidationError("Filter rehearsal requires an established regional control route")
+        original_provider = self.task_setting("resources_task", "RESOURCE_PROVIDER_CONFIGS")
+        provider_excluded = {
+            source for source in self.state["sources"] if "/providers/microsoft.cdn/" in source.lower()
+        }
+        if not provider_excluded:
+            raise ValidationError("Provider filter rehearsal requires a discovered CDN fixture")
+        self.set_task_setting(
+            "resources_task",
+            "RESOURCE_PROVIDER_CONFIGS",
+            json.dumps(
+                {"logs_enabled_default": True, "providers": [{"namespace": "Microsoft.Cdn", "logs_enabled": False}]}
+            ),
+        )
+        self.run_task_once("resources_task", "provider-filter-discovery")
+        self.run_task_once("diagnostic_settings_task", "provider-filter-removal")
+        self.check_filter_effects(provider_excluded, "provider-excluded")
+        self.set_task_setting("resources_task", "RESOURCE_PROVIDER_CONFIGS", original_provider)
+        self.run_task_once("resources_task", "provider-reincluded-discovery")
+        self.run_task_once("diagnostic_settings_task", "provider-reincluded-exports")
+        self.check_filter_effects(set(), "provider-reincluded")
+
+        originals = {task: self.task_setting(task, "CONTROL_PLANE_REGION") for task in TASKS}
+        if any(value is None or value.lower() != self.config["region"] for value in originals.values()):
+            raise ValidationError("Existing task region differs from the installed physical region")
+        # These consumers have already been staged and verified before this rehearsal.
+        for task in TASKS:
+            self.set_task_setting(task, "CONTROL_PLANE_REGION", self.config["region"].upper())
+        global_sources = {source for source, info in self.state["sources"].items() if info["kind"] != "regional"}
+        for source in sorted(global_sources):
+            self.tag(source, False)
+        shared_env = (
+            self.rg(self.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.App/managedEnvironments/dd-log-forwarder-env-"
+            + self.state["control_plane_id"]
+            + "-"
+            + self.config["region"]
+        )
+        before_env = self.az(["resource", "show", "--ids", shared_env])
+        if before_env.get("properties", {}).get("provisioningState") != "Succeeded":
+            raise ValidationError("Shared environment is not healthy before the mixed-case rehearsal")
+        self.run_task_once("resources_task", "mixed-case-tag-discovery")
+        self.run_task_once("diagnostic_settings_task", "mixed-case-tag-export-removal")
+        self.run_task_once("scaling_task", "mixed-case-filter-scaling-first")
+        self.run_task_once("scaling_task", "mixed-case-filter-scaling-second")
+        self.check_filter_effects(global_sources, "mixed-case-tag-excluded")
+        after_env = self.az(["resource", "show", "--ids", shared_env])
+        if (
+            after_env["id"].lower() != before_env["id"].lower()
+            or after_env["properties"].get("provisioningState") != "Succeeded"
+        ):
+            raise ValidationError("Shared environment did not survive mixed-case filter reconciliation")
+        for source, setting in regional.items():
+            if self.owned_setting(source) != setting:
+                raise ValidationError("Regional diagnostic setting changed during filter reconciliation")
+        self.capture_grants("mixed-case-filters")
+        self.evidence(
+            "mixed-case-environment",
+            {"id": after_env["id"], "state": "Succeeded", "live_delete_region_branch_claimed": False},
+        )
+        for source in sorted(global_sources):
+            self.tag(source, True)
+        for task, value in originals.items():
+            self.set_task_setting(task, "CONTROL_PLANE_REGION", value)
+        self.run_task_once("resources_task", "mixed-case-reincluded-discovery")
+        self.run_task_once("scaling_task", "mixed-case-reincluded-scaling")
+        self.run_task_once("diagnostic_settings_task", "mixed-case-reincluded-exports")
+        self.check_filter_effects(set(), "mixed-case-reincluded")
+        self.resume_periodic()
+        self.delivery("filters-reincluded", globals_expected=True)
+
     def cache(self, name: str) -> dict[str, Any]:
         account = self.state["cache_account"]
         with (
@@ -2693,12 +2853,13 @@ class Lab:
         self.traffic_manager(self.sub_b, self.config["fixture_groups"][1], regional["host"], "late")
         self.wait(discovered, self.config["deadlines"]["export"])
         self.delivery("late", globals_expected=True)
+        self.exercise_filters()
         self.capture_grants("final")
         # A successful delivery is necessary but insufficient for the full release matrix.
         self.state["phase"] = "delivery-observed"
         self.save()
         raise ValidationError(
-            "Delivery observed; fresh-state replay, filter/mixed-case cleanup, recovery drain, and artifact/runtime identity proofs still require the release runbook. Full acceptance remains gated."
+            "Delivery observed; fresh-state replay, recovery drain, and artifact/runtime identity proofs still require the release runbook. Full acceptance remains gated."
         )
 
     def rest_url(self, resource_id: str, api_version: str) -> str:
@@ -3054,22 +3215,11 @@ class Lab:
                     target,
                     ["role", "assignment", "delete", "--ids", target],
                 )
-            try:
-                self.az(
-                    [
-                        "rest",
-                        "--method",
-                        "get",
-                        "--url",
-                        self.rest_url(target, "2022-04-01"),
-                    ]
-                )
-            except CLIError as exc:
-                if exc.category == "not-found":
-                    self.resolve_absent_grant(target)
-                    continue
-                raise
-            raise ValidationError("Deleted grant/role is still present")
+            self.wait(
+                lambda target=target: self.rest_absent(self.rest_url(target, "2022-04-01")),
+                self.config["deadlines"]["delete"],
+            )
+            self.resolve_absent_grant(target)
 
     def audit_residuals(self) -> list[dict[str, str]]:
         if not self.state.get("root_deployment"):

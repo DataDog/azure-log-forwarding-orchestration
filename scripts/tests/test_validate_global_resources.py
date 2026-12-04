@@ -807,6 +807,33 @@ class TestLab(unittest.TestCase):
             self.lab.delete_grants()
         self.lab.az.assert_not_called()
 
+    def test_grant_cleanup_waits_for_authoritative_absence(self):
+        self.lab.context()
+        target = f"/subscriptions/{self.lab.sub_a}/providers/Microsoft.Authorization/roleAssignments/owned"
+        self.lab.state.update(
+            control_plane_id="abc",
+            deployment_targets=[target],
+            runtime_principals={"task": "expected-principal"},
+        )
+        record = {
+            "properties": {
+                "description": "ddlfoabc",
+                "principalId": "expected-principal",
+                "scope": "/subscriptions/" + self.lab.sub_a,
+            }
+        }
+        self.lab.az = Mock(side_effect=[record, None, record, validation.CLIError("not-found")])
+        outcomes = []
+
+        def wait(probe, seconds):
+            outcomes.extend([probe(), probe()])
+            self.assertTrue(outcomes[-1])
+
+        self.lab.wait = wait
+        self.lab.delete_grants()
+        self.assertEqual(outcomes, [False, True])
+        self.assertEqual(self.lab.state["operations"][-1]["status"], "complete")
+
     def test_changed_assignment_principal_blocks_deletion(self):
         self.lab.context()
         target = f"/subscriptions/{self.lab.sub_a}/providers/Microsoft.Authorization/roleAssignments/owned"
@@ -840,6 +867,58 @@ class TestLab(unittest.TestCase):
     def test_cannot_stage_with_active_writers(self):
         with self.assertRaisesRegex(validation.ValidationError, "Pause all writers"):
             self.lab.stage_tasks("candidate")
+
+    def test_lab_setting_update_and_restore_do_not_persist_unrelated_secrets(self):
+        self.lab.config["mode"] = "fa"
+        self.lab.state.update(paused=True, tasks={"resources_task": "/owned/task"})
+        self.lab.wait_for_quiescence = Mock()
+        current = {}
+
+        def az(args):
+            if args[:4] == ["functionapp", "config", "appsettings", "list"]:
+                return [
+                    {"name": "DD_API_KEY", "value": "SECRET_CANARY"},
+                    *({"name": key, "value": value} for key, value in current.items()),
+                ]
+            if args[:4] == ["functionapp", "config", "appsettings", "set"]:
+                path = Path(args[args.index("--settings") + 1][1:])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                current.update(json.loads(path.read_text()))
+                return None
+            if args[:4] == ["functionapp", "config", "appsettings", "delete"]:
+                del current[args[args.index("--setting-names") + 1]]
+                return None
+            self.fail(str(args))
+
+        self.lab.az = Mock(side_effect=az)
+        self.lab.set_task_setting("resources_task", "RESOURCE_PROVIDER_CONFIGS", '{"logs_enabled_default":true}')
+        self.lab.set_task_setting("resources_task", "RESOURCE_PROVIDER_CONFIGS", None)
+        self.assertEqual(current, {})
+        self.assertNotIn("SECRET_CANARY", self.lab.path.read_text())
+        self.assertEqual(list(self.root.glob(".parameters-setting-*")), [])
+        self.lab.az.reset_mock()
+        with self.assertRaisesRegex(validation.ValidationError, "Unsupported lab task setting"):
+            self.lab.set_task_setting("resources_task", "DD_API_KEY", "bad")
+        self.lab.az.assert_not_called()
+
+    def test_filter_proof_requires_metadata_and_actual_export_removal(self):
+        source = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.Cdn/profiles/fixture"
+        self.lab.state.update(setting_name="owned-setting", sources={source: {"subscription": self.lab.sub_a}})
+        self.lab.cache = Mock(
+            side_effect=lambda name: {self.lab.sub_a: {self.config["region"]: {source.lower(): {"include": False}}}}
+            if name == "resources.json"
+            else {}
+        )
+        self.lab.owned_setting = Mock(return_value=None)
+        self.lab.check_filter_effects({source}, "removed")
+        self.lab.owned_setting.return_value = {"name": "owned-setting"}
+        with self.assertRaisesRegex(validation.ValidationError, "retains an owned export"):
+            self.lab.check_filter_effects({source}, "stale")
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_a: {self.config["region"]: {source.lower(): {"include": True}}}}
+        )
+        with self.assertRaisesRegex(validation.ValidationError, "Filter metadata differs"):
+            self.lab.check_filter_effects({source}, "wrong-metadata")
         self.assertEqual(self.lab.state["operations"], [])
 
     def test_staged_initial_script_reports_its_actual_digest(self):
