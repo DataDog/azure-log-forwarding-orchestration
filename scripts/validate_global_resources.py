@@ -3253,6 +3253,7 @@ class Lab:
         deployment_id: str,
         visited: set[str] | None = None,
         incomplete: list[str] | None = None,
+        disposed_deployments: set[str] | None = None,
     ) -> None:
         root_walk = incomplete is None
         incomplete = [] if incomplete is None else incomplete
@@ -3263,6 +3264,7 @@ class Lab:
         deployments = self.state.setdefault("deployments", [])
         targets = self.state.setdefault("deployment_targets", [])
         if deployment_id not in deployments:
+            self.state["deployment_reconciled"] = False
             deployments.append(deployment_id)
             self.save()
         try:
@@ -3281,7 +3283,9 @@ class Lab:
                 if correlation not in correlations:
                     correlations.append(correlation)
                     self.save()
-        except CLIError:
+        except CLIError as exc:
+            if exc.category == "not-found" and deployment_id.lower() in (disposed_deployments or set()):
+                return
             incomplete.append(deployment_id)
         url = self.rest_url(deployment_id + "/operations", "2022-09-01")
         while url:
@@ -3311,7 +3315,7 @@ class Lab:
                     targets.append(resource_id)
                     self.save()
                 if target.get("resourceType", "").lower() == "microsoft.resources/deployments":
-                    self.deployment_tree(resource_id, visited, incomplete)
+                    self.deployment_tree(resource_id, visited, incomplete, disposed_deployments)
             url = page.get("nextLink")
         if root_walk and incomplete:
             raise ValidationError("Incomplete deployment provenance: " + ", ".join(sorted(set(incomplete))))
@@ -3424,6 +3428,7 @@ class Lab:
         if not root:
             return
         reconciled_before = bool(self.state.get("deployment_reconciled"))
+        reconciled_deployments_before = {value.lower() for value in self.state.get("deployments", [])}
         correlations_before = {value.lower() for value in self.state.get("deployment_correlations", [])}
         disposed_scopes = []
         if reconciled_before and correlations_before:
@@ -3441,14 +3446,13 @@ class Lab:
                     and operation["status"] in {"intent", "uncertain", "complete"}
                     for operation in self.state["operations"]
                 )
-                if not created or not deleted or self.exists(group):
-                    disposed_scopes = []
-                    break
-                disposed_scopes.append(group.lower())
+                if created and deleted and not self.exists(group):
+                    disposed_scopes.append(group.lower())
         deadline = time.monotonic() + self.config["deadlines"]["delete"]
         previous: set[str] | None = None
         while time.monotonic() < deadline:
             same_history = reconciled_before and bool(correlations_before)
+            disposed_deployments = set()
             # Cancel the root before expanding it, then recursively stop child work.
             deployments = list(dict.fromkeys([root, *self.state.get("deployments", [])]))
             for deployment in deployments:
@@ -3463,7 +3467,12 @@ class Lab:
                             and operation["label"] == "delete owned deployment record"
                             for operation in self.state["operations"]
                         )
-                        same_history = same_history and (scope_deleted or metadata_deleted)
+                        retired = deployment.lower() in reconciled_deployments_before and (
+                            scope_deleted or metadata_deleted
+                        )
+                        same_history = same_history and retired
+                        if reconciled_before and correlations_before and retired:
+                            disposed_deployments.add(deployment.lower())
                         continue
                     raise
                 correlation = result["properties"].get("correlationId")
@@ -3478,6 +3487,7 @@ class Lab:
                     reconciled_before = False
                     same_history = False
                     disposed_scopes = []
+                    disposed_deployments = set()
                     self.mutate(
                         "cancel owned deployment",
                         deployment,
@@ -3496,7 +3506,7 @@ class Lab:
                         in TERMINAL,
                         max(1, int(deadline - time.monotonic())),
                     )
-            if same_history and disposed_scopes:
+            if same_history and len(disposed_scopes) == len(self.group_ids()):
                 self.evidence(
                     "disposed-deployment-scopes",
                     {
@@ -3510,9 +3520,15 @@ class Lab:
                 return
             incomplete = None
             try:
-                self.deployment_tree(root)
+                if disposed_deployments and reconciled_before:
+                    self.deployment_tree(root, disposed_deployments=disposed_deployments)
+                else:
+                    self.deployment_tree(root)
             except ValidationError as exc:
                 incomplete = str(exc)
+            if reconciled_before and not self.state.get("deployment_reconciled"):
+                reconciled_before = False
+                disposed_scopes = []
             current = set(self.state.get("deployments", []))
             if current == previous:
                 if incomplete:

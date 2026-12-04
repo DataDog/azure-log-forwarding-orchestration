@@ -2378,6 +2378,81 @@ class TestLab(unittest.TestCase):
         with self.assertRaisesRegex(validation.ValidationError, "Incomplete deployment provenance"):
             self.lab.cancel_deployments()
 
+    def test_partial_scope_disposal_rechecks_live_deployment_siblings(self):
+        self.lab.context()
+        root = "/providers/Microsoft.Management/managementGroups/lab/providers/Microsoft.Resources/deployments/root"
+        gone_group, live_group = self.lab.group_ids()[:2]
+        gone = gone_group + "/providers/Microsoft.Resources/deployments/gone"
+        live = live_group + "/providers/Microsoft.Resources/deployments/live"
+        self.lab.state.update(
+            root_deployment=root,
+            deployments=[root, gone, live],
+            deployment_reconciled=True,
+            deployment_correlations=["known"],
+        )
+        self.lab.state["groups"][gone_group] = {"absent_before": True, "confirmed": True}
+        self.lab.state["operations"].append({"target": gone_group, "label": "delete owned group", "status": "complete"})
+        self.lab.exists = Mock(side_effect=lambda target: target != gone_group)
+        live_status = "Succeeded"
+        live_correlation = "known"
+        gone_error = "not-found"
+        unknown = gone_group + "/providers/Microsoft.Resources/deployments/unknown"
+        children = [gone, live]
+        seen = []
+
+        def az(args):
+            url = args[args.index("--url") + 1].split("?")[0].removeprefix("https://management.azure.com")
+            seen.append(url)
+            if url in {gone, gone + "/operations", unknown, unknown + "/operations"}:
+                raise validation.CLIError(gone_error)
+            if url == live + "/cancel":
+                return None
+            if url.endswith("/operations"):
+                listed = children if url == root + "/operations" else []
+                return {
+                    "value": [
+                        {
+                            "properties": {
+                                "targetResource": {"id": child, "resourceType": "Microsoft.Resources/deployments"}
+                            }
+                        }
+                        for child in listed
+                    ]
+                }
+            return {
+                "properties": {
+                    "provisioningState": live_status if url == live else "Succeeded",
+                    "correlationId": live_correlation if url == live else "known",
+                }
+            }
+
+        self.lab.az = az
+        self.lab.cancel_deployments()
+        self.assertIn(live + "/operations", seen)
+        self.assertTrue(self.lab.state["deployment_reconciled"])
+        self.assertFalse(self.lab.state["operations"][-1]["label"].startswith("cancel"))
+        gone_error = "forbidden"
+        with self.assertRaises(validation.ValidationError):
+            self.lab.cancel_deployments()
+        gone_error = "not-found"
+        live_correlation = "replacement"
+        with self.assertRaisesRegex(validation.ValidationError, "changed correlation"):
+            self.lab.cancel_deployments()
+        live_correlation = "known"
+        live_status = "Running"
+        self.lab.wait = lambda probe, seconds: None
+        with self.assertRaisesRegex(validation.ValidationError, "Incomplete deployment provenance"):
+            self.lab.cancel_deployments()
+        self.assertIn(live + "/cancel", seen)
+        self.assertFalse(self.lab.state["deployment_reconciled"])
+        live_status = "Succeeded"
+        self.lab.state["deployment_reconciled"] = True
+        children.append(unknown)
+        for _ in range(2):
+            with self.assertRaisesRegex(validation.ValidationError, "Incomplete deployment provenance"):
+                self.lab.cancel_deployments()
+            self.assertFalse(json.loads(self.lab.path.read_text())["deployment_reconciled"])
+
     def test_independent_residual_scan_finds_unrecorded_grant_and_nested_setting(self):
         self.lab.context()
         sub = self.lab.sub_a
