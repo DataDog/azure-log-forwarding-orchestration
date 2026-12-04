@@ -3375,6 +3375,160 @@ class Lab:
         )
         return catalog
 
+    def forwarder_definition(
+        self, job: dict[str, Any], subscription: str, config_id: str, storage_region: str
+    ) -> dict[str, Any]:
+        group = self.rg(subscription, self.config["control_plane_group"])
+        expected_id = group + "/providers/Microsoft.App/jobs/dd-log-forwarder-" + config_id
+        identity = job.get("identity")
+        if identity is None:
+            identity = {}
+        if not isinstance(identity, dict):
+            raise ValidationError("Forwarder identity has an unexpected provider response")
+        properties = job.get("properties") or {}
+        configuration = properties.get("configuration") or {}
+        if (
+            str(job.get("id", "")).lower() != expected_id.lower()
+            or str(job.get("type", "")).lower() != "microsoft.app/jobs"
+            or str(identity.get("type", "None")).lower() != "none"
+            or identity.get("principalId")
+            or identity.get("userAssignedIdentities")
+            or properties.get("provisioningState") != "Succeeded"
+            or configuration.get("triggerType") != "Schedule"
+        ):
+            raise ValidationError("Forwarder identity or configuration differs from the existing source contract")
+        environment = str(properties.get("environmentId", "")).lower()
+        expected_environment = (
+            group.lower()
+            + "/providers/microsoft.app/managedenvironments/dd-log-forwarder-env-"
+            + self.state["control_plane_id"]
+            + "-"
+        )
+        if not environment.startswith(expected_environment) or not re.fullmatch(
+            r"[a-z0-9-]+", environment.removeprefix(expected_environment)
+        ):
+            raise ValidationError("Forwarder environment is outside its installed control-plane scope")
+        image = self.config.get("bootstrap_registry", DEFAULT_BOOTSTRAP_REGISTRY) + "/forwarder:latest"
+        template = properties.get("template") or {}
+        container_name = self.bound_job_container(template, image)
+        if container_name != "forwarder":
+            raise ValidationError("Unexpected forwarder container name")
+        env = template["containers"][0].get("env", [])
+        secret_names = [item.get("name") for item in configuration.get("secrets", [])]
+        if any(not isinstance(name, str) for name in secret_names) or sorted(secret_names) != [
+            "connection-string",
+            "dd-api-key",
+        ]:
+            raise ValidationError("Forwarder secret inventory differs from the existing source contract")
+        expected = {
+            "AzureWebJobsStorage": ("secretRef", "connection-string"),
+            "DD_API_KEY": ("secretRef", "dd-api-key"),
+            "DD_SITE": ("value", self.config["datadog_site"]),
+            "CONTROL_PLANE_ID": ("value", self.state["control_plane_id"]),
+            "CONFIG_ID": ("value", config_id),
+        }
+        for name, (field, value) in expected.items():
+            matches = [item for item in env if item.get("name") == name]
+            if (
+                len(matches) != 1
+                or matches[0].get(field) != value
+                or (field == "secretRef" and matches[0].get("value"))
+            ):
+                raise ValidationError("Forwarder settings differ from the installed source and secret references")
+        return {
+            "id": expected_id.lower(),
+            "storage_id": (group + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage" + config_id).lower(),
+            "storage_region": storage_region,
+            "environment_id": environment,
+            "job_location": job.get("location"),
+            "identity_type": "None",
+            "image": image,
+            "container_name": container_name,
+            "reference_names": ["connection-string", "dd-api-key"],
+            "authentication": "existing connection-string and Datadog API-key secret references; no managed identity",
+        }
+
+    def capture_forwarder_artifacts(self, phase: str) -> None:
+        key = "forwarder-artifacts-" + phase
+        self.evidence(key, {"complete": False})
+        delivery = self.state["evidence"].get("delivery-" + phase, {})
+        if (
+            not self.state.get("paused")
+            or delivery.get("complete") is not True
+            or delivery.get("phase") != phase
+            or delivery.get("run_id") != self.run_id
+            or delivery.get("config_digest") != self.state["config_digest"]
+        ):
+            raise ValidationError("Forwarder observation requires paused writers and this phase's completed delivery")
+        since = datetime.fromisoformat(delivery["started_at"])
+        catalog = self.forwarder_catalog("artifacts-" + phase)
+        observations = []
+        for sub, regions in catalog.items():
+            for region, assignment in regions.items():
+                for config_id in assignment["configurations"]:
+                    job_id = (
+                        self.rg(sub, self.config["control_plane_group"])
+                        + "/providers/Microsoft.App/jobs/dd-log-forwarder-"
+                        + config_id
+                    )
+                    before = self.forwarder_definition(
+                        self.az(["resource", "show", "--ids", job_id]), sub, config_id, region
+                    )
+                    completed: dict[str, Any] = {}
+
+                    def succeeded(job_id=job_id, before=before, completed=completed) -> bool:
+                        for execution in self.job_executions(job_id):
+                            properties = execution.get("properties") or {}
+                            try:
+                                started = datetime.fromisoformat(properties["startTime"].replace("Z", "+00:00"))
+                            except (KeyError, ValueError, AttributeError):
+                                continue
+                            if started.tzinfo is None or started < since:
+                                continue
+                            status = properties.get("status")
+                            if status in TERMINAL and status != "Succeeded":
+                                self.evidence(
+                                    "forwarder-failure-" + digest([phase, job_id, execution.get("name")])[:12],
+                                    {
+                                        "job_id": job_id,
+                                        "execution_name": execution.get("name"),
+                                        "status": status,
+                                        "started_at": properties["startTime"],
+                                    },
+                                )
+                                raise ValidationError("Forwarder execution failed during the delivery phase")
+                            if status != "Succeeded":
+                                continue
+                            observed = self.controlled_execution_artifact(execution, before)
+                            if not completed:
+                                completed.update(observed, started_at=properties["startTime"])
+                        return bool(completed)
+
+                    self.wait(succeeded, self.config["deadlines"]["provision"])
+                    after = self.forwarder_definition(
+                        self.az(["resource", "show", "--ids", job_id]), sub, config_id, region
+                    )
+                    if before != after:
+                        raise ValidationError("Forwarder definition changed during runtime observation")
+                    observations.append({"definition": before, "execution": completed})
+        if not observations:
+            raise ValidationError("No owned forwarder runtime artifacts were observed")
+        self.wait_for_quiescence()
+        self.evidence(
+            key,
+            {
+                "complete": True,
+                "phase": phase,
+                "run_id": self.run_id,
+                "config_digest": self.state["config_digest"],
+                "collector_sha256": HARNESS_SHA256,
+                "delivery_sha256": digest(delivery),
+                "observations": observations,
+                "runtime_pull_digest_proven": False,
+                "scope": "Owned forwarder configuration/identity and exact completed execution templates; mutable-tag resolution is not pulled-image proof",
+            },
+        )
+
     def observe_buffers(self, label: str, *, catalog: dict[str, Any] | None = None) -> dict[str, Any]:
         """Observe all forwarder input bytes and persisted acknowledgements, without deleting anything."""
         constants = (Path(__file__).resolve().parents[1] / "forwarder/internal/storage/constants.go").read_text()
@@ -4005,6 +4159,7 @@ class Lab:
             self.state["phase"] = "candidate-transition"
             self.save()
             self.pause()
+            self.capture_forwarder_artifacts("baseline")
             self.capture_exports("baseline")
         else:
             self.state["phase"] = "fresh-transition"
@@ -4056,12 +4211,15 @@ class Lab:
         self.delivery("late", globals_expected=True)
         self.observe_buffers("candidate-before-filters")
         self.exercise_filters()
+        self.pause()
+        self.capture_forwarder_artifacts("filters-reincluded")
         self.capture_grants("final")
         # A successful delivery is necessary but insufficient for the full release matrix.
         self.state["phase"] = "delivery-observed"
         self.save()
         if self.config["scenario"] == "recovery":
             self.recover()
+            self.capture_forwarder_artifacts("recovery")
         self.qa()
         raise ValidationError(
             "Scenario observations recorded; full artifact/runtime identity, QA and release-matrix acceptance remain gated."

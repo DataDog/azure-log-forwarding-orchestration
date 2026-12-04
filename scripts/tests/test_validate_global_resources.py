@@ -1485,6 +1485,7 @@ class TestLab(unittest.TestCase):
             patch.object(self.lab, "stage_tasks"),
             patch.object(self.lab, "capture_exports"),
             patch.object(self.lab, "capture_grants"),
+            patch.object(self.lab, "capture_forwarder_artifacts"),
             patch.object(self.lab, "run_task_once") as run_task,
             patch.object(self.lab, "cache", return_value={}),
             patch.object(self.lab, "resume_periodic") as resume,
@@ -1501,6 +1502,7 @@ class TestLab(unittest.TestCase):
             patch.object(self.lab, "delivery") as delivery,
             patch.object(self.lab, "pause"),
             patch.object(self.lab, "capture_exports"),
+            patch.object(self.lab, "capture_forwarder_artifacts"),
             patch.object(
                 self.lab,
                 "stage_tasks",
@@ -3607,6 +3609,182 @@ class TestLab(unittest.TestCase):
             validation.probe_records(forwarded, source, "unique-endpoint", window),
             [{"status": "Up", "time": recovery["time"]}],
         )
+
+    def forwarder_artifact_fixture(self):
+        sub = self.lab.sub_a
+        config_id = "123456abcdef"
+        control_id = "abcdef123456"
+        group = self.lab.rg(sub, self.config["control_plane_group"])
+        job_id = group + "/providers/Microsoft.App/jobs/dd-log-forwarder-" + config_id
+        image = self.lab.config.get("bootstrap_registry", validation.DEFAULT_BOOTSTRAP_REGISTRY) + "/forwarder:latest"
+        self.lab.state.update(paused=True, control_plane_id=control_id)
+        self.lab.state["evidence"]["delivery-candidate"] = {
+            "complete": True,
+            "phase": "candidate",
+            "run_id": self.lab.run_id,
+            "config_digest": self.lab.state["config_digest"],
+            "started_at": "2026-12-04T00:01:00+00:00",
+        }
+        job = {
+            "id": job_id,
+            "type": "Microsoft.App/jobs",
+            "location": "East US",
+            "identity": {"type": "None", "principalId": None, "userAssignedIdentities": None},
+            "properties": {
+                "provisioningState": "Succeeded",
+                "environmentId": group
+                + "/providers/Microsoft.App/managedEnvironments/dd-log-forwarder-env-"
+                + control_id
+                + "-eastus",
+                "configuration": {
+                    "triggerType": "Schedule",
+                    "secrets": [
+                        {"name": "dd-api-key", "value": "SECRET_VALUE_CANARY"},
+                        {"name": "connection-string", "value": "SECRET_VALUE_CANARY"},
+                    ],
+                },
+                "template": {
+                    "containers": [
+                        {
+                            "name": "forwarder",
+                            "image": image,
+                            "env": [
+                                {"name": "AzureWebJobsStorage", "secretRef": "connection-string"},
+                                {"name": "DD_API_KEY", "secretRef": "dd-api-key"},
+                                {"name": "DD_SITE", "value": self.config["datadog_site"]},
+                                {"name": "CONTROL_PLANE_ID", "value": control_id},
+                                {"name": "CONFIG_ID", "value": config_id},
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+        name = job_id.rsplit("/", 1)[1] + "-actual"
+        execution = {
+            "id": job_id + "/executions/" + name,
+            "name": name,
+            "properties": {
+                "status": "Succeeded",
+                "startTime": "2026-12-04T00:02:00Z",
+                "template": copy.deepcopy(job["properties"]["template"]),
+            },
+        }
+        self.lab.forwarder_catalog = Mock(
+            return_value={sub: {self.config["region"]: {"configurations": {config_id: "storageaccount"}}}}
+        )
+        self.lab.az = Mock(side_effect=lambda args: copy.deepcopy(job))
+        self.lab.job_executions = Mock(return_value=[execution])
+        self.lab.wait_for_quiescence = Mock()
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        return job, execution, sub, config_id
+
+    def test_forwarder_observation_records_existing_authentication_without_secret_values(self):
+        job, execution, _, _ = self.forwarder_artifact_fixture()
+        self.lab.capture_forwarder_artifacts("candidate")
+        proof = self.lab.state["evidence"]["forwarder-artifacts-candidate"]
+        self.assertTrue(proof["complete"])
+        observed = proof["observations"][0]
+        self.assertEqual(observed["definition"]["id"], job["id"].lower())
+        self.assertEqual(observed["definition"]["identity_type"], "None")
+        self.assertEqual(observed["definition"]["reference_names"], ["connection-string", "dd-api-key"])
+        self.assertEqual(observed["execution"]["id"], execution["id"])
+        self.assertFalse(proof["runtime_pull_digest_proven"])
+        self.assertNotIn("SECRET_VALUE_CANARY", self.lab.path.read_text())
+
+    def test_forwarder_observation_rejects_definition_or_authentication_drift_before_runtime_read(self):
+        for fault in ("identity", "principal", "environment", "image", "command", "secret", "site", "config"):
+            with self.subTest(fault=fault):
+                job, _, _, _ = self.forwarder_artifact_fixture()
+                properties = job["properties"]
+                container = properties["template"]["containers"][0]
+                if fault == "identity":
+                    job["identity"]["type"] = "SystemAssigned"
+                elif fault == "principal":
+                    job["identity"]["principalId"] = "unexpected-principal"
+                elif fault == "environment":
+                    properties["environmentId"] = "/foreign/environment"
+                elif fault == "image":
+                    container["image"] = "other.invalid/forwarder:latest"
+                elif fault == "command":
+                    container["command"] = ["unexpected"]
+                elif fault == "secret":
+                    container["env"][0]["secretRef"] = "other-secret"
+                elif fault == "site":
+                    container["env"][2]["value"] = "other.datadoghq.com"
+                else:
+                    container["env"][4]["value"] = "other-config"
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.capture_forwarder_artifacts("candidate")
+                executions = self.lab.job_executions
+                assert isinstance(executions, Mock)
+                executions.assert_not_called()
+                self.assertFalse(self.lab.state["evidence"]["forwarder-artifacts-candidate"]["complete"])
+
+    def test_forwarder_observation_waits_for_a_new_successful_matching_execution(self):
+        _, execution, _, _ = self.forwarder_artifact_fixture()
+        old = copy.deepcopy(execution)
+        old["properties"]["startTime"] = "2026-12-04T00:00:00Z"
+        old["properties"]["status"] = "Failed"
+        self.lab.job_executions = Mock(side_effect=[[old], [old, execution]])
+        observations = []
+
+        def wait(probe, seconds):
+            observations.extend([probe(), probe()])
+
+        self.lab.wait = wait
+        self.lab.capture_forwarder_artifacts("candidate")
+        self.assertEqual(observations, [False, True])
+
+    def test_forwarder_observation_rejects_foreign_execution_or_changed_definition(self):
+        for fault in (
+            "execution_scope",
+            "execution_image",
+            "failed_execution",
+            "failed_after_success",
+            "identity_after",
+        ):
+            with self.subTest(fault=fault):
+                job, execution, _, _ = self.forwarder_artifact_fixture()
+                if fault == "execution_scope":
+                    execution["id"] = "/foreign/execution"
+                elif fault == "execution_image":
+                    execution["properties"]["template"]["containers"][0]["image"] = "other.invalid/forwarder:latest"
+                elif fault == "failed_execution":
+                    execution["properties"]["status"] = "Failed"
+                elif fault == "failed_after_success":
+                    failed = copy.deepcopy(execution)
+                    failed["properties"]["status"] = "Failed"
+                    self.lab.job_executions = Mock(return_value=[execution, failed])
+                else:
+                    changed = copy.deepcopy(job)
+                    changed["identity"]["type"] = "SystemAssigned"
+                    self.lab.az = Mock(side_effect=[job, changed])
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.capture_forwarder_artifacts("candidate")
+                self.assertFalse(self.lab.state["evidence"]["forwarder-artifacts-candidate"]["complete"])
+
+    def test_forwarder_observation_requires_this_delivery_and_paused_writers(self):
+        for fault in ("paused", "delivery", "phase", "run", "config"):
+            with self.subTest(fault=fault):
+                self.forwarder_artifact_fixture()
+                delivery = self.lab.state["evidence"]["delivery-candidate"]
+                if fault == "paused":
+                    self.lab.state["paused"] = False
+                elif fault == "delivery":
+                    delivery["complete"] = False
+                elif fault == "phase":
+                    delivery["phase"] = "other-phase"
+                elif fault == "run":
+                    delivery["run_id"] = "other-run"
+                else:
+                    delivery["config_digest"] = "other-config"
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.capture_forwarder_artifacts("candidate")
+                catalog, reader = self.lab.forwarder_catalog, self.lab.az
+                assert isinstance(catalog, Mock) and isinstance(reader, Mock)
+                catalog.assert_not_called()
+                reader.assert_not_called()
 
     def delivery_fixture(self, *, globals_expected=True):
         region = self.lab.config["region"]
