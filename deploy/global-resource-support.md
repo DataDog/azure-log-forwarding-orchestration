@@ -161,6 +161,8 @@ Build in an isolated source copy of the exact feature revision. Restore the orig
 
 Use `ci/scripts/control_plane/build_tasks.sh`, `ci/scripts/control_plane/build_initial_run.py`, and the existing task Dockerfiles. Set a distinct version with `ci/scripts/control_plane/set_version.sh`. Verify rejection of global sources and the retained mixed-case consumer behavior. Feature-admission tests intentionally do not pass against recovery discovery.
 
+Build every task image with `--platform linux/amd64`, matching CI. Inspect the resulting platform and run its source, version and behavior checks before publication. For OCI indexes, record both the index descriptor and the selected AMD64 manifest descriptor. The index identifies the configured artifact; the platform descriptor identifies its selected image. Keep these digest types distinct when recording runtime pull evidence.
+
 The [local build manifest](global-resource-support-builds.json) records the source revision, recovery patch hash, zip SHA-256 values, and built image IDs. These are local candidates, with no registry digests or QA publication. Under existing QA authority, publish versioned artifacts to the established `lfoqa` path and record immutable download identifiers. Require the QA download zip hashes and private staging hashes to equal the exact rehearsed bytes. Require equality of the published, pulled, and staged image digest. Until that evidence and the live rehearsal exist, the recovery candidate is untested in QA and AC6 remains unmet.
 
 Public zip and image-manifest promotion uses the existing manual `publish-tasks` and `publish-task-images` jobs. This implementation does not authorize those jobs.

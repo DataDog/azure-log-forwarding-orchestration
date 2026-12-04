@@ -21,34 +21,94 @@
       },
       "images": {
         "resources": {
-          "local_image_id": "sha256:fee03f09eab36d8777af50d6699d455924c7319e4fecfb6b05c4a86aad990f6c",
-          "registry_digest": null,
+          "local_tag": "lfo-global-validation/resources-task:f090893c7f50-candidate-amd64",
+          "status": "verified",
+          "local_image_id": "sha256:4ed05ad3672caa14e6e34e7f9d48448a2af4aca2a79dae6482b513e3df718356",
           "local_descriptor": {
             "mediaType": "application/vnd.oci.image.index.v1+json",
-            "digest": "sha256:fee03f09eab36d8777af50d6699d455924c7319e4fecfb6b05c4a86aad990f6c",
+            "digest": "sha256:4ed05ad3672caa14e6e34e7f9d48448a2af4aca2a79dae6482b513e3df718356",
             "size": 856
           },
-          "offline_smoke": "passed"
+          "architecture": "amd64",
+          "os": "linux",
+          "offline_smoke": "passed",
+          "behavior": {
+            "source_files": 29,
+            "source_match": true,
+            "behavior_passed": true,
+            "version": "f090893c7f50-candidate"
+          },
+          "registry_digest": null,
+          "selected_platform_descriptor": {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": "sha256:678ecd68d32ff91fb731609ef7949d3c9115ef2bafa24ac5bc5bfbac9019aca2",
+            "size": 2575,
+            "platform": {
+              "architecture": "amd64",
+              "os": "linux"
+            }
+          },
+          "selected_platform_image_id": "sha256:678ecd68d32ff91fb731609ef7949d3c9115ef2bafa24ac5bc5bfbac9019aca2"
         },
         "scaling": {
-          "local_image_id": "sha256:b90bdfa5a06627df89c38c618d8193be5a09a8b87c212557a646a15bf885b8b7",
-          "registry_digest": null,
+          "local_tag": "lfo-global-validation/scaling-task:f090893c7f50-candidate-amd64",
+          "status": "verified",
+          "local_image_id": "sha256:33a558e83424e60a8ff6acced0d582b02b12484d6369862b1199af0c9fb5cf00",
           "local_descriptor": {
             "mediaType": "application/vnd.oci.image.index.v1+json",
-            "digest": "sha256:b90bdfa5a06627df89c38c618d8193be5a09a8b87c212557a646a15bf885b8b7",
+            "digest": "sha256:33a558e83424e60a8ff6acced0d582b02b12484d6369862b1199af0c9fb5cf00",
             "size": 856
           },
-          "offline_smoke": "passed"
+          "architecture": "amd64",
+          "os": "linux",
+          "offline_smoke": "passed",
+          "behavior": {
+            "source_files": 29,
+            "source_match": true,
+            "behavior_passed": true,
+            "version": "f090893c7f50-candidate"
+          },
+          "registry_digest": null,
+          "selected_platform_descriptor": {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": "sha256:939513d21a2f3ac2d2569343c548824f2a2773d284b5c0dc2811919c96252a5a",
+            "size": 2574,
+            "platform": {
+              "architecture": "amd64",
+              "os": "linux"
+            }
+          },
+          "selected_platform_image_id": "sha256:939513d21a2f3ac2d2569343c548824f2a2773d284b5c0dc2811919c96252a5a"
         },
         "diagnostic-settings": {
-          "local_image_id": "sha256:9e88eef7302c73eb2e207fb3d48612433eb504ab3a3b6a17a3da8de799312112",
-          "registry_digest": null,
+          "local_tag": "lfo-global-validation/diagnostic-settings-task:f090893c7f50-candidate-amd64",
+          "status": "verified",
+          "local_image_id": "sha256:7f22cf4f693ae3569952b24f5c5c4284a7bbb266719707ae41f30461bbccff80",
           "local_descriptor": {
             "mediaType": "application/vnd.oci.image.index.v1+json",
-            "digest": "sha256:9e88eef7302c73eb2e207fb3d48612433eb504ab3a3b6a17a3da8de799312112",
+            "digest": "sha256:7f22cf4f693ae3569952b24f5c5c4284a7bbb266719707ae41f30461bbccff80",
             "size": 856
           },
-          "offline_smoke": "passed"
+          "architecture": "amd64",
+          "os": "linux",
+          "offline_smoke": "passed",
+          "behavior": {
+            "source_files": 29,
+            "source_match": true,
+            "behavior_passed": true,
+            "version": "f090893c7f50-candidate"
+          },
+          "registry_digest": null,
+          "selected_platform_descriptor": {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": "sha256:110063f10638e7d6997728ec5f6c7b916c7cb000699eaf94753ab9daf5cada43",
+            "size": 2574,
+            "platform": {
+              "architecture": "amd64",
+              "os": "linux"
+            }
+          },
+          "selected_platform_image_id": "sha256:110063f10638e7d6997728ec5f6c7b916c7cb000699eaf94753ab9daf5cada43"
         }
       },
       "qa_artifact_id": null,
@@ -75,34 +135,94 @@
       },
       "images": {
         "resources": {
-          "local_image_id": "sha256:b1aa1c9146618a5e2e9f1a00cded01f66a84207fab59168d2c2cef689b515eec",
-          "registry_digest": null,
+          "local_tag": "lfo-global-validation/resources-task:f090893c7f50-recovery-amd64",
+          "status": "verified",
+          "local_image_id": "sha256:c7dd9862c2a92061b0d72ceb9d81c555e0c72cfaba1bcfcc4e81801c45815f67",
           "local_descriptor": {
             "mediaType": "application/vnd.oci.image.index.v1+json",
-            "digest": "sha256:b1aa1c9146618a5e2e9f1a00cded01f66a84207fab59168d2c2cef689b515eec",
+            "digest": "sha256:c7dd9862c2a92061b0d72ceb9d81c555e0c72cfaba1bcfcc4e81801c45815f67",
             "size": 856
           },
-          "offline_smoke": "passed"
+          "architecture": "amd64",
+          "os": "linux",
+          "offline_smoke": "passed",
+          "behavior": {
+            "source_files": 29,
+            "source_match": true,
+            "behavior_passed": true,
+            "version": "f090893c7f50-recovery"
+          },
+          "registry_digest": null,
+          "selected_platform_descriptor": {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": "sha256:7c05457b50253a6771f3aeb664a4205cca67f651f30d8da96f8560af0536da6c",
+            "size": 2575,
+            "platform": {
+              "architecture": "amd64",
+              "os": "linux"
+            }
+          },
+          "selected_platform_image_id": "sha256:7c05457b50253a6771f3aeb664a4205cca67f651f30d8da96f8560af0536da6c"
         },
         "scaling": {
-          "local_image_id": "sha256:984811ac13b964c3e118ff7dc75afe61eab375f4e8bb142c1889c42a027a8b6b",
-          "registry_digest": null,
+          "local_tag": "lfo-global-validation/scaling-task:f090893c7f50-recovery-amd64",
+          "status": "verified",
+          "local_image_id": "sha256:7162f223dd62b0a610d9850bf8dc6087a985d77225d62d4e89070aaaa019b2a3",
           "local_descriptor": {
             "mediaType": "application/vnd.oci.image.index.v1+json",
-            "digest": "sha256:984811ac13b964c3e118ff7dc75afe61eab375f4e8bb142c1889c42a027a8b6b",
+            "digest": "sha256:7162f223dd62b0a610d9850bf8dc6087a985d77225d62d4e89070aaaa019b2a3",
             "size": 856
           },
-          "offline_smoke": "passed"
+          "architecture": "amd64",
+          "os": "linux",
+          "offline_smoke": "passed",
+          "behavior": {
+            "source_files": 29,
+            "source_match": true,
+            "behavior_passed": true,
+            "version": "f090893c7f50-recovery"
+          },
+          "registry_digest": null,
+          "selected_platform_descriptor": {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": "sha256:53cf96ee1e2caca362b7eafc0098a823d8f3362a8cb281c8fa759af1b8cdceab",
+            "size": 2574,
+            "platform": {
+              "architecture": "amd64",
+              "os": "linux"
+            }
+          },
+          "selected_platform_image_id": "sha256:53cf96ee1e2caca362b7eafc0098a823d8f3362a8cb281c8fa759af1b8cdceab"
         },
         "diagnostic-settings": {
-          "local_image_id": "sha256:57925bb7b0e88ab6d3d428d37276e0f120ed07706d13daa39a874590a5ff6008",
-          "registry_digest": null,
+          "local_tag": "lfo-global-validation/diagnostic-settings-task:f090893c7f50-recovery-amd64",
+          "status": "verified",
+          "local_image_id": "sha256:1b4b0ccc7f5f93dbb8101abbea73f6ae8758a1463a5ed02e58406e4aeae13520",
           "local_descriptor": {
             "mediaType": "application/vnd.oci.image.index.v1+json",
-            "digest": "sha256:57925bb7b0e88ab6d3d428d37276e0f120ed07706d13daa39a874590a5ff6008",
+            "digest": "sha256:1b4b0ccc7f5f93dbb8101abbea73f6ae8758a1463a5ed02e58406e4aeae13520",
             "size": 856
           },
-          "offline_smoke": "passed"
+          "architecture": "amd64",
+          "os": "linux",
+          "offline_smoke": "passed",
+          "behavior": {
+            "source_files": 29,
+            "source_match": true,
+            "behavior_passed": true,
+            "version": "f090893c7f50-recovery"
+          },
+          "registry_digest": null,
+          "selected_platform_descriptor": {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": "sha256:7a1d27eda7c73625c77b6c438da9fd490ff0ce403ae31f327100ac3dfefb543b",
+            "size": 2574,
+            "platform": {
+              "architecture": "amd64",
+              "os": "linux"
+            }
+          },
+          "selected_platform_image_id": "sha256:7a1d27eda7c73625c77b6c438da9fd490ff0ce403ae31f327100ac3dfefb543b"
         }
       },
       "qa_artifact_id": null,
@@ -112,6 +232,13 @@
       "full_source_suite": "408 passed before version stamping, aligned with CI"
     }
   },
+  "platform_validation": {
+    "status": "verified-linux-amd64",
+    "current_image_descriptors_publishable": true,
+    "historical_manifest": "build-manifest.arm64-historical.json",
+    "proof": "image-rebuild-amd64-state.json",
+    "updated_at": "2026-12-04T09:02:17.841082+00:00"
+  },
   "recovery_patch_sha256": "61687c0f1fd28a89032284cb63f48d6f65b057e9d56142a1a5bf81670ccbeedf",
-  "status": "Locally built and smoke tested; live acceptance and QA publication incomplete"
+  "status": "Locally built and verified as linux/amd64; live acceptance and QA publication incomplete"
 }
