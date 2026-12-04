@@ -66,6 +66,70 @@ def file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def registry_manifest_digest(reference: str) -> str:
+    host, repository = reference.split("/", 1)
+    repository, tag = repository.rsplit(":", 1)
+    request = urllib.request.Request(
+        "https://" + host + "/v2/" + repository + "/manifests/" + tag,
+        headers={
+            "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+        },
+    )
+    try:
+        try:
+            response = urllib.request.urlopen(request, timeout=30)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                raise
+            challenge = (exc.headers or {}).get("WWW-Authenticate", "")
+            params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+            scope = "repository:" + repository + ":pull"
+            if (
+                not challenge.lower().startswith("bearer ")
+                or params.get("realm") != "https://" + host + "/oauth2/token"
+                or params.get("service", host) != host
+                or params.get("scope", scope) != scope
+            ):
+                raise ValidationError("Untrusted anonymous registry challenge") from None
+            url = params["realm"] + "?" + urllib.parse.urlencode({"service": host, "scope": scope})
+            with urllib.request.urlopen(urllib.request.Request(url), timeout=30) as authorization:
+                encoded = authorization.read(65537)
+            if len(encoded) > 65536:
+                raise ValidationError("Anonymous registry authorization response exceeds its bound") from None
+            authorization_data = json.loads(encoded)
+            token = (
+                authorization_data.get("token") or authorization_data.get("access_token")
+                if isinstance(authorization_data, dict)
+                else None
+            )
+            if not isinstance(token, str) or not token or "\r" in token or "\n" in token:
+                raise ValidationError("Anonymous registry authorization response lacks a valid token") from None
+            request.add_unredirected_header("Authorization", "Bearer " + token)
+            response = urllib.request.urlopen(request, timeout=30)
+        with response:
+            payload = response.read(8 * 1024 * 1024 + 1)
+            expected = response.headers.get("Docker-Content-Digest")
+    except (urllib.error.URLError, OSError):
+        raise ValidationError("Cannot resolve bootstrap registry manifest with existing anonymous access") from None
+    observed = "sha256:" + hashlib.sha256(payload).hexdigest()
+    manifest = json.loads(payload)
+    if (
+        len(payload) > 8 * 1024 * 1024
+        or expected != observed
+        or not isinstance(manifest, dict)
+        or manifest.get("schemaVersion") != 2
+        or manifest.get("mediaType")
+        not in {
+            "application/vnd.oci.image.index.v1+json",
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+        }
+    ):
+        raise ValidationError("Bootstrap manifest content does not match its registry digest")
+    return observed
+
+
 def buffer_source_id(name: str) -> str:
     # Match the hourly path consumed by forwarder/internal/storage/blobs.go.
     return (
@@ -4160,38 +4224,7 @@ class Lab:
         images = []
         for component in (updater, "forwarder", "resources-task", "scaling-task", "diagnostic-settings-task"):
             reference = registry + "/" + component + ":latest"
-            host, repository = reference.split("/", 1)
-            repository, tag = repository.rsplit(":", 1)
-            request = urllib.request.Request(
-                "https://" + host + "/v2/" + repository + "/manifests/" + tag,
-                headers={
-                    "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
-                },
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    payload = response.read(8 * 1024 * 1024 + 1)
-                    expected = response.headers.get("Docker-Content-Digest")
-            except (urllib.error.URLError, OSError):
-                raise ValidationError(
-                    "Cannot resolve bootstrap registry manifest with existing anonymous access"
-                ) from None
-            observed = "sha256:" + hashlib.sha256(payload).hexdigest()
-            manifest = json.loads(payload)
-            if (
-                len(payload) > 8 * 1024 * 1024
-                or expected != observed
-                or not isinstance(manifest, dict)
-                or manifest.get("schemaVersion") != 2
-                or manifest.get("mediaType")
-                not in {
-                    "application/vnd.oci.image.index.v1+json",
-                    "application/vnd.oci.image.manifest.v1+json",
-                    "application/vnd.docker.distribution.manifest.list.v2+json",
-                    "application/vnd.docker.distribution.manifest.v2+json",
-                }
-            ):
-                raise ValidationError("Bootstrap manifest content does not match its registry digest")
+            observed = registry_manifest_digest(reference)
             task = component.replace("-", "_")
             if task in TASKS and self.config["mode"] == "caj":
                 baseline = self.config["baseline"]["images"][task]

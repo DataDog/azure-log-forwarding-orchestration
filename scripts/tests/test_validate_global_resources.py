@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import zipfile
 from email.message import Message
 from pathlib import Path
@@ -1714,6 +1715,93 @@ class TestLab(unittest.TestCase):
         references = [row["reference"] for row in self.lab.state["evidence"]["bootstrap-registry-resolution"]["images"]]
         self.assertTrue(any(reference.endswith("/deployer:latest") for reference in references))
         self.assertFalse(any(reference.endswith("/deployer-caj:latest") for reference in references))
+
+    def test_bootstrap_registry_handles_anonymous_bearer_challenges_without_persisting_or_redirecting_tokens(self):
+        read, _ = self.bootstrap_registry_fixture()
+        registry = self.lab.config.get("bootstrap_registry", validation.DEFAULT_BOOTSTRAP_REGISTRY)
+        host = registry.split("/", 1)[0]
+        tokens = []
+
+        def fetch(request, *, timeout):
+            if "/oauth2/token?" in request.full_url:
+                self.assertIsNone(request.get_header("Authorization"))
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(request.full_url).query)
+                self.assertEqual(query["service"], [host])
+                self.assertTrue(query["scope"][0].startswith("repository:"))
+                self.assertTrue(query["scope"][0].endswith(":pull"))
+                response = Mock()
+                response.__enter__ = Mock(return_value=response)
+                response.__exit__ = Mock(return_value=None)
+                response.read.return_value = b'{"access_token":"ANONYMOUS_BEARER_CANARY"}'
+                return response
+            if request.get_header("Authorization") is None:
+                repository = request.full_url.split("/v2/", 1)[1].rsplit("/manifests/", 1)[0]
+                headers = Message()
+                headers["WWW-Authenticate"] = (
+                    f'Bearer realm="https://{host}/oauth2/token",service="{host}",scope="repository:{repository}:pull"'
+                )
+                raise urllib.error.HTTPError(request.full_url, 401, "challenge", headers, None)
+            tokens.append(request.get_header("Authorization"))
+            self.assertNotIn("Authorization", request.headers)
+            self.assertEqual(request.unredirected_hdrs["Authorization"], "Bearer ANONYMOUS_BEARER_CANARY")
+            return read(request, timeout=timeout)
+
+        with patch("urllib.request.urlopen", side_effect=fetch) as fetched:
+            self.lab.capture_bootstrap_registry()
+        self.assertEqual(fetched.call_count, 15)
+        self.assertEqual(len(tokens), 5)
+        self.assertTrue(self.lab.state["evidence"]["bootstrap-registry-resolution"]["complete"])
+        self.assertNotIn("ANONYMOUS_BEARER_CANARY", self.lab.path.read_text())
+
+    def test_bootstrap_registry_rejects_untrusted_realms_services_and_scopes_before_requesting_a_token(self):
+        registry = self.lab.config.get("bootstrap_registry", validation.DEFAULT_BOOTSTRAP_REGISTRY)
+        host, _, prefix = registry.partition("/")
+        scope = "repository:" + (prefix + "/" if prefix else "") + "deployer-caj:pull"
+        for fault in ("realm", "service", "scope", "basic"):
+            with self.subTest(fault=fault):
+                self.bootstrap_registry_fixture()
+                realm = (
+                    "https://foreign.example/oauth2/token" if fault == "realm" else "https://" + host + "/oauth2/token"
+                )
+                service = "foreign.example" if fault == "service" else host
+                requested = "repository:foreign:push,pull" if fault == "scope" else scope
+                kind = "Basic" if fault == "basic" else "Bearer"
+                headers = Message()
+                headers["WWW-Authenticate"] = f'{kind} realm="{realm}",service="{service}",scope="{requested}"'
+                error = urllib.error.HTTPError("https://" + host, 401, "challenge", headers, None)
+                with (
+                    patch("urllib.request.urlopen", side_effect=error) as fetched,
+                    self.assertRaisesRegex(validation.ValidationError, "Untrusted anonymous registry challenge"),
+                ):
+                    self.lab.capture_bootstrap_registry()
+                fetched.assert_called_once()
+                self.assertFalse(self.lab.state["evidence"]["bootstrap-registry-resolution"]["complete"])
+
+    def test_bootstrap_registry_rejects_missing_malformed_and_oversized_anonymous_tokens(self):
+        registry = self.lab.config.get("bootstrap_registry", validation.DEFAULT_BOOTSTRAP_REGISTRY)
+        host = registry.split("/", 1)[0]
+        headers = Message()
+        headers["WWW-Authenticate"] = f'Bearer realm="https://{host}/oauth2/token",service="{host}"'
+        for payload in (b"{}", b"[]", b'{"token":"bad\\r\\nvalue"}', b"x" * 65537):
+            with self.subTest(size=len(payload)):
+                self.bootstrap_registry_fixture()
+                response = Mock()
+                response.__enter__ = Mock(return_value=response)
+                response.__exit__ = Mock(return_value=None)
+                response.read.return_value = payload
+                with (
+                    patch(
+                        "urllib.request.urlopen",
+                        side_effect=[
+                            urllib.error.HTTPError("https://" + host, 401, "challenge", headers, None),
+                            response,
+                        ],
+                    ) as fetched,
+                    self.assertRaises(validation.ValidationError),
+                ):
+                    self.lab.capture_bootstrap_registry()
+                self.assertEqual(fetched.call_count, 2)
+                self.assertFalse(self.lab.state["evidence"]["bootstrap-registry-resolution"]["complete"])
 
     def periodic_artifact_fixture(self):
         resource, execution, _ = self.controlled_job_fixture()
