@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -98,7 +99,11 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 			if err.Error() == "unexpected end of JSON input" {
 				return nil, ErrIncompleteLogFile
 			}
-			return nil, err
+			// Azure occasionally emits a line that is not valid JSON, for example an unquoted base64
+			// `properties` value. Returning the error would end the run at this line and drop it, so
+			// forward the line as-is with whatever metadata can be salvaged from it.
+			log.WithError(err).WithField("blob", blob.Name).Warn("Unable to parse log as JSON; forwarding it unparsed")
+			currLog = salvageAzureLog(logBytes)
 		}
 	}
 
@@ -115,6 +120,35 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 	currLog.Blob = blob.Name
 
 	return currLog.ToLog(scrubber)
+}
+
+var salvageKeyPatterns = map[string]*regexp.Regexp{
+	"time":       salvageKeyPattern("time"),
+	"resourceId": salvageKeyPattern("resourceId"),
+	"category":   salvageKeyPattern("category"),
+}
+
+func salvageKeyPattern(key string) *regexp.Regexp {
+	return regexp.MustCompile(`"` + key + `"\s*:\s*"([^"\\]*)"`)
+}
+
+// salvageAzureLog reads the top-level string fields we rely on from a line that is not valid JSON.
+// Fields that are missing or unparseable are left empty, and callers fall back to the blob's values.
+func salvageAzureLog(logBytes []byte) azureLog {
+	var salvaged azureLog
+	field := func(key string) string {
+		if match := salvageKeyPatterns[key].FindSubmatch(logBytes); match != nil {
+			return string(match[1])
+		}
+		return ""
+	}
+
+	if parsed, err := parseTime(field("time")); err == nil {
+		salvaged.Time = AzureLogTime(parsed)
+	}
+	salvaged.ResourceIdLower = field("resourceId")
+	salvaged.Category = field("category")
+	return salvaged
 }
 
 // RawLength returns the length of the original Azure log content.

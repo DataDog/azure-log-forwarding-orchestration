@@ -10,8 +10,10 @@ import (
 	_ "embed"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	// 3p
 	"github.com/stretchr/testify/assert"
@@ -532,4 +534,81 @@ func TestParseContainerAppLogs(t *testing.T) {
 	assert.Equal(t, 3, got)
 	// Two console records get per-app resource_id; the system record (no ContainerAppName) gets none.
 	assert.ElementsMatch(t, []string{rundeckResourceId, workerResourceId}, resourceIdTags)
+}
+
+func TestParseUnparseableLogs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		agwResourceId = "/subscriptions/0B62A232-B8DB-4380-9DA6-640F7272ED6D/resourceGroups/RG/providers/Microsoft.Network/applicationGateways/AGW1"
+		agwContainer  = "insights-logs-applicationgatewayaccesslog"
+	)
+	validLog := func(second int, status int) string {
+		return `{"time":"2026-12-02T15:00:0` + strconv.Itoa(second) + `Z","resourceId":"` + agwResourceId + `","category":"ApplicationGatewayAccessLog","properties":{"httpStatus":` + strconv.Itoa(status) + `}}`
+	}
+	// Azure writes properties as an unquoted base64 value when a request has invalid UTF-8.
+	unquotedPropertiesLog := `{"time":"2026-12-02T15:00:05Z","resourceId":"` + agwResourceId + `","category":"ApplicationGatewayAccessLog","properties":eyJodHRwU3RhdHVzIjo1MDB9}`
+	wholeLineBase64 := "eyJ0aW1lIjoiMjAyNi0xMi0wMlQxNTowMDowM1oifQ=="
+
+	t.Run("keeps parsing past lines that are not valid JSON and forwards them", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		lines := []string{validLog(1, 200), unquotedPropertiesLog, validLog(2, 200), wholeLineBase64, validLog(3, 200)}
+		data := []byte(strings.Join(lines, "\n") + "\n")
+
+		// WHEN
+		parsedLogsIter, totalBytes, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), newBlob(agwResourceId, agwContainer), MockScrubber(t, data))
+		require.NoError(t, err)
+
+		var got []*logs.Log
+		for parsedLog := range parsedLogsIter {
+			require.NoError(t, parsedLog.Err)
+			got = append(got, parsedLog.ParsedLog)
+		}
+
+		// THEN
+		require.Len(t, got, len(lines))
+		assert.Equal(t, len(data), *totalBytes)
+		for i, line := range lines {
+			assert.Equal(t, line, string(got[i].Content))
+			assert.Equal(t, int64(len(line)), got[i].RawByteSize)
+			assert.Equal(t, int64(len(line)+1), got[i].ScrubbedByteSize)
+		}
+
+		// Metadata is salvaged from the unparseable line.
+		unquoted := got[1]
+		assert.Equal(t, "ApplicationGatewayAccessLog", unquoted.Category)
+		assert.Equal(t, time.Date(2026, 12, 2, 15, 0, 5, 0, time.UTC), unquoted.Time)
+		assert.Equal(t, strings.ToLower(agwResourceId), strings.ToLower(unquoted.ResourceId))
+		assert.Equal(t, "Informational", unquoted.Level)
+
+		// Nothing can be salvaged from a whole-line base64 record, so it falls back to the blob's resource and time.
+		wholeLine := got[3]
+		assert.Equal(t, "", wholeLine.Category)
+		assert.NotEmpty(t, wholeLine.ResourceId)
+	})
+
+	t.Run("still reports a truncated final line as an incomplete log file", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		data := []byte(validLog(1, 200) + "\n" + `{"time":"2026-12-02T15:00:05Z",`)
+
+		// WHEN
+		parsedLogsIter, _, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), newBlob(agwResourceId, agwContainer), MockScrubber(t, data))
+		require.NoError(t, err)
+
+		var got int
+		var parseErr error
+		for parsedLog := range parsedLogsIter {
+			if parsedLog.Err != nil {
+				parseErr = parsedLog.Err
+				break
+			}
+			got++
+		}
+
+		// THEN
+		assert.Equal(t, 1, got)
+		assert.ErrorIs(t, parseErr, logs.ErrIncompleteLogFile)
+	})
 }
