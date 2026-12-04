@@ -3886,13 +3886,13 @@ class Lab:
         self.evidence("delayed-buffer-rehearsal", proof)
         return proof
 
-    def drain_feature_buffers(self) -> dict[str, Any]:
+    def drain_feature_buffers(self, *, preserve_regional: bool = True) -> dict[str, Any]:
         self.state["evidence"].pop("drain-accepted", None)
         self.save()
         plan = self.state.get("export_stop")
         if not self.state.get("paused") or not plan or plan.get("complete") is not True:
             raise ValidationError("Drain requires completed export stopping and quiescent writers")
-        if set(self.state.get("cleanup_holds", {})) - {"export-drain"}:
+        if set(self.state.get("cleanup_holds", {})) - {"export-drain", "preserved-regional-routes"}:
             raise ValidationError("Resolve incomplete ownership/export observations before drain")
         with self.cleanup_hold("export-drain", "Delayed-write and forwarding drain is incomplete"):
             self.wait_for_quiescence()
@@ -3914,6 +3914,26 @@ class Lab:
             stopped = datetime.fromisoformat(plan["stopped_at"])
             if stopped.tzinfo is None:
                 raise ValidationError("Export stop cutoff lacks a timezone")
+            protected_regional = {
+                item["source_id"].lower(): item["current"]["storageAccountId"].lower()
+                for item in plan["snapshot"]["sources"]
+                if preserve_regional
+                and item["controlled"]
+                and item["location"].lower() != "global"
+                and item["current"] is not None
+                and item["current"].get("storageAccountId")
+            }
+            regional_cutoffs: dict[tuple[str, str, str], int] = {}
+
+            def preserved(key: tuple[str, str, str]) -> bool:
+                storage, _, blob = key
+                source = (
+                    blob[11:-37].lower()
+                    if re.fullmatch(r"resourceId=/.+/y=\d{4}/m=\d{2}/d=\d{2}/h=\d{2}/m=\d{2}/PT1H\.json", blob, re.I)
+                    else ""
+                )
+                return protected_regional.get(source) == storage
+
             quiet_since: float | None = None
             previous = None
             destinations = None
@@ -3931,6 +3951,8 @@ class Lab:
                 current_destinations = sorted(account["storage_id"].lower() for account in accounts)
                 if destinations is not None and destinations != current_destinations:
                     raise ValidationError("Destination inventory changed during drain")
+                if set(protected_regional.values()) - set(current_destinations):
+                    raise ValidationError("A preserved regional destination disappeared during drain")
                 destinations = current_destinations
                 current = {
                     (account["storage_id"].lower(), row["container"], row["blob"]): row
@@ -3944,6 +3966,8 @@ class Lab:
                     if prior and (row["bytes"] < prior["bytes"] or row["cursor"] < prior["cursor"]):
                         raise ValidationError("Buffer length or cursor regressed during drain; retain destinations")
                     seen[key] = {"bytes": row["bytes"], "cursor": row["cursor"]}
+                    if preserved(key) and key not in regional_cutoffs:
+                        regional_cutoffs[key] = row["bytes"] if count == 1 else 0
                 signature = digest(
                     [
                         {
@@ -3951,6 +3975,7 @@ class Lab:
                             "blobs": [
                                 {key: value for key, value in row.items() if key != "cursor"}
                                 for row in account["blobs"]
+                                if not preserved((account["storage_id"].lower(), row["container"], row["blob"]))
                             ],
                         }
                         for account in accounts
@@ -3977,7 +4002,11 @@ class Lab:
                     if (
                         not account["stable_blobs"]
                         or not account["stable_executions"]
-                        or account["pending_bytes"]
+                        or any(
+                            row["cursor"] < regional_cutoffs.get(key, row["bytes"])
+                            for key, row in current.items()
+                            if key[0] == account["storage_id"].lower()
+                        )
                         or account["deadletter_count"]
                         or latest["status"] != "Succeeded"
                         or began < stopped
@@ -4034,7 +4063,16 @@ class Lab:
                     ],
                     "exports_stopped_at": plan["stopped_at"],
                     "delayed_test": delayed,
+                    "preserved_regional_routes": [
+                        {"source": source, "storage_id": storage}
+                        for source, storage in sorted(protected_regional.items())
+                    ],
+                    "regional_cutoff_bytes": [
+                        {"storage_id": key[0], "container": key[1], "blob": key[2], "bytes": size}
+                        for key, size in sorted(regional_cutoffs.items())
+                    ],
                     "scope": "bounded observed drain and delayed-buffer rehearsal; no unbounded export-latency guarantee",
+                    "destination_cleanup_scope": "globals-with-preserved-regional" if preserve_regional else "all",
                 }
                 return True
 
@@ -4045,6 +4083,8 @@ class Lab:
                 for item in snapshot["sources"]
             ):
                 raise ValidationError("A feature export remains after drain; retain destinations")
+            if not preserve_regional and any(item["current"] is not None for item in snapshot["sources"]):
+                raise ValidationError("Full destination drain requires every inventoried owned export to be stopped")
             prior_regional = {
                 item["source_id"]: item["current"]
                 for item in plan["snapshot"]["sources"]
@@ -4060,6 +4100,13 @@ class Lab:
                 raise ValidationError(
                     "Buffers changed during final export inventory; retain destinations and retry drain"
                 )
+            if protected_regional:
+                self.state.setdefault("cleanup_holds", {})["preserved-regional-routes"] = {
+                    "since": datetime.now(UTC).isoformat(),
+                    "reason": "Regional routes remain active; global drain does not authorize deleting their destinations",
+                }
+            elif not preserve_regional:
+                self.state.get("cleanup_holds", {}).pop("preserved-regional-routes", None)
             final["accepted_at"] = datetime.now(UTC).isoformat()
             self.evidence("drain-accepted", final)
         return final

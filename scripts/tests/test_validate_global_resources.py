@@ -1212,6 +1212,13 @@ class TestLab(unittest.TestCase):
             self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
             + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage123456abcdef"
         )
+        regional = (
+            self.lab.rg(self.lab.sub_b, self.config["fixture_groups"][1]) + "/providers/Microsoft.Web/sites/control"
+        )
+        self.lab.state["sources"][regional] = {"kind": "regional", "subscription": self.lab.sub_b}
+        snapshot["sources"][0]["source_id"] = regional
+        snapshot["sources"][0]["current"]["storageAccountId"] = storage
+        self.lab.state["export_stop"]["snapshot"] = copy.deepcopy(snapshot)
         delayed = {"storage_id": storage, "container": "insights-logs-lfovalidation", "blob": "late.json", "bytes": 20}
         self.lab.cache = Mock(
             return_value={self.lab.sub_b: {self.config["region"]: {"resources": {source.lower(): "123456abcdef"}}}}
@@ -1223,7 +1230,14 @@ class TestLab(unittest.TestCase):
             nonlocal reads
             reads += 1
             row = {"container": "insights-logs-real", "blob": "input.json", "bytes": 10, "cursor": 10, "etag": "a"}
-            blobs = [row]
+            regional_row = {
+                "container": "insights-logs-regional",
+                "blob": "resourceId=" + regional.upper() + "/y=2026/m=12/d=04/h=00/m=00/PT1H.json",
+                "bytes": 100 + reads,
+                "cursor": 101,
+                "etag": str(reads),
+            }
+            blobs = [row, regional_row]
             if reads >= 3:
                 blobs.append(
                     {
@@ -1243,7 +1257,7 @@ class TestLab(unittest.TestCase):
                         "config_id": "123456abcdef",
                         "stable_blobs": True,
                         "stable_executions": True,
-                        "pending_bytes": 20 if reads == 3 else 0,
+                        "pending_bytes": sum(row["bytes"] - row["cursor"] for row in blobs),
                         "deadletter_count": 0,
                         "blobs": blobs,
                         "executions": [{"status": "Succeeded", "started_at": "2026-12-04T00:05:00+00:00"}],
@@ -1265,13 +1279,20 @@ class TestLab(unittest.TestCase):
             proof = self.lab.drain_feature_buffers()
         self.assertEqual(results, [False, False, False, True])
         self.assertEqual(proof["quiet_window_seconds"], 121)
-        self.assertNotIn("cleanup_holds", self.lab.state)
+        self.assertEqual(proof["regional_cutoff_bytes"][0]["bytes"], 101)
+        self.assertGreater(proof["observation"]["accounts"][0]["pending_bytes"], 0)
+        self.assertEqual(set(self.lab.state["cleanup_holds"]), {"preserved-regional-routes"})
         self.assertIn("drain-accepted", self.lab.state["evidence"])
 
     def test_drain_never_treats_disappearing_or_regressing_data_as_acknowledged(self):
-        (_, source), _, _ = self.export_stop_fixture()
+        (_, source), _, snapshot = self.export_stop_fixture()
+        snapshot["sources"] = [item for item in snapshot["sources"] if item["location"] == "global"]
         self.lab.state["sources"] = {source: {"kind": "tm"}}
-        self.lab.state["export_stop"] = {"complete": True, "stopped_at": "2026-12-04T00:00:00+00:00"}
+        self.lab.state["export_stop"] = {
+            "complete": True,
+            "stopped_at": "2026-12-04T00:00:00+00:00",
+            "snapshot": snapshot,
+        }
         self.lab.state["evidence"]["blob-global"] = {"source": source, "observed_export_latency_seconds": 60}
         original = {"container": "input", "blob": "data.json", "bytes": 12, "cursor": 5}
 
