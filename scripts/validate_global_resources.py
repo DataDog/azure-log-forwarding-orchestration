@@ -215,6 +215,28 @@ def probe_records(
     ]
 
 
+def delivery_event_matches(
+    item: dict[str, Any], marker: str, required_tags: set[str], origins: set[tuple[str, str]]
+) -> bool:
+    attributes = item.get("attributes", {})
+    if not isinstance(attributes, dict):
+        return False
+    tags = attributes.get("tags", [])
+    fields = attributes.get("attributes", {})
+    if not isinstance(fields, dict):
+        return False
+    container, blob = fields.get("originContainer"), fields.get("originBlob")
+    return (
+        isinstance(tags, list)
+        and all(isinstance(tag, str) for tag in tags)
+        and required_tags <= set(tags)
+        and isinstance(container, str)
+        and isinstance(blob, str)
+        and (container, blob) in origins
+        and marker in json.dumps(attributes)
+    )
+
+
 class Azure:
     def __init__(self, timeout: int):
         self.timeout = timeout
@@ -4097,6 +4119,11 @@ class Lab:
         observed_statuses: set[str] = set()
         blob_proofs: dict[str, dict[str, Any]] = {}
         current_records: list[dict[str, str]] = []
+        required_tags = {
+            "forwarder:lfo",
+            "control_plane_id:" + self.state["control_plane_id"],
+            "config_id:" + account.removeprefix("ddlogstorage"),
+        }
 
         def matches(text: str) -> bool:
             nonlocal current_records
@@ -4207,17 +4234,24 @@ class Lab:
 
         def datadog_arrived() -> bool:
             payload: dict[str, Any] = {
-                "filter": {"from": started_at, "to": "now", "query": f'"{marker}"'},
+                "filter": {
+                    "from": started_at,
+                    "to": "now",
+                    "query": f'"{marker}" ' + " ".join(sorted(required_tags)),
+                },
                 "page": {"limit": 100},
             }
             records = []
             event_ids = []
             visited = set()
+            origins = {(proof["container"], proof["blob"]) for proof in blob_proofs.values()}
             for _ in range(100):
                 result = self.datadog_search(payload)
                 for item in result["data"]:
                     event_id = item.get("id")
-                    if not isinstance(event_id, str) or marker not in json.dumps(item):
+                    if not isinstance(event_id, str) or not delivery_event_matches(
+                        item, marker, required_tags, origins
+                    ):
                         continue
                     if probe:
                         matched = probe_records(item, source, marker, probe_window or {})
@@ -4243,6 +4277,8 @@ class Lab:
                         "source": source,
                         "marker": marker,
                         "event_ids": sorted(set(event_ids)),
+                        "forwarder_tags": sorted(required_tags),
+                        "blob_proofs_sha256": digest(list(blob_proofs.values())),
                         "records": records,
                         "probe_window": probe_window,
                         "observed_at": datetime.now(UTC).isoformat(),

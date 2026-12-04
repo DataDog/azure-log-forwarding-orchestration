@@ -2114,27 +2114,38 @@ class TestLab(unittest.TestCase):
         self.assertEqual(self.lab.state["operations"], [])
         self.assertNotIn("CANARY", self.lab.path.read_text())
 
-    def test_datadog_evidence_never_persists_raw_log_messages(self):
-        calls = 0
+    def datadog_delivery_fixture(self):
+        self.lab.state["control_plane_id"] = "123456abcdef"
+        container = "insights-logs-http"
+        blob = "observed.json"
 
-        def wait(probe, seconds):
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                self.assertTrue(probe())
+        def az(args):
+            if args[:3] == ["storage", "container", "list"]:
+                return [{"name": container}]
+            if args[:3] == ["storage", "blob", "list"]:
+                return [{"name": blob}]
+            Path(args[args.index("--file") + 1]).write_text("marker")
 
-        event = {
+        self.lab.az = az
+        return {
             "id": "correlated-event",
-            "attributes": {"message": "marker AccountKey=CANARY sig=CANARY"},
+            "attributes": {
+                "message": "marker AccountKey=CANARY sig=CANARY",
+                "tags": ["forwarder:lfo", "control_plane_id:123456abcdef", "config_id:123456abcdef"],
+                "attributes": {"originContainer": container, "originBlob": blob},
+            },
         }
+
+    def test_datadog_evidence_never_persists_raw_log_messages(self):
+        event = self.datadog_delivery_fixture()
         with (
-            patch.object(self.lab, "wait", side_effect=wait),
+            patch.object(self.lab, "wait", side_effect=lambda probe, seconds: self.assertTrue(probe())),
             patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
-            patch.object(self.lab, "datadog_search", return_value={"data": [event]}),
+            patch.object(self.lab, "datadog_search", return_value={"data": [event]}) as search,
         ):
             self.lab.observe_blob_and_datadog(
                 "source",
-                "account",
+                "ddlogstorage123456abcdef",
                 self.lab.sub_a,
                 "marker",
                 "2026-12-04T00:00:00+00:00",
@@ -2142,6 +2153,57 @@ class TestLab(unittest.TestCase):
             )
         self.assertNotIn("CANARY", self.lab.path.read_text())
         self.assertIn("correlated-event", self.lab.path.read_text())
+        query = search.call_args.args[0]["filter"]["query"]
+        for tag in event["attributes"]["tags"]:
+            self.assertIn(tag, query)
+
+    def test_delivery_rejects_marker_events_from_another_forwarder(self):
+        event = self.datadog_delivery_fixture()
+        event["attributes"]["tags"][1] = "control_plane_id:000000000000"
+        calls = 0
+
+        def wait(probe, seconds):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.assertTrue(probe())
+            else:
+                self.assertFalse(probe(), "A different LFO installation cannot prove this route")
+
+        with (
+            patch.object(self.lab, "wait", side_effect=wait),
+            patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
+            patch.object(self.lab, "datadog_search", return_value={"data": [event]}),
+        ):
+            self.lab.observe_blob_and_datadog(
+                "source",
+                "ddlogstorage123456abcdef",
+                self.lab.sub_a,
+                "marker",
+                "2026-12-04T00:00:00+00:00",
+                False,
+            )
+        self.assertFalse(any(key.startswith("datadog-") for key in self.lab.state["evidence"]))
+
+    def test_delivery_event_requires_owned_tags_and_observed_export_origin(self):
+        original = self.datadog_delivery_fixture()
+        tags = set(original["attributes"]["tags"])
+        origins = {("insights-logs-http", "observed.json")}
+        self.assertTrue(validation.delivery_event_matches(original, "marker", tags, origins))
+        for fault in ("control_plane", "configuration", "forwarder", "tags", "container", "blob", "marker"):
+            with self.subTest(fault=fault):
+                event = copy.deepcopy(original)
+                if fault in {"control_plane", "configuration", "forwarder"}:
+                    index = {"forwarder": 0, "control_plane": 1, "configuration": 2}[fault]
+                    event["attributes"]["tags"][index] += "-foreign"
+                elif fault == "tags":
+                    event["attributes"]["tags"] = ",".join(tags)
+                elif fault in {"container", "blob"}:
+                    key = "originContainer" if fault == "container" else "originBlob"
+                    event["attributes"]["attributes"][key] += "-foreign"
+                else:
+                    event["attributes"]["message"] = "different stimulus"
+                self.assertFalse(validation.delivery_event_matches(event, "marker", tags, origins))
 
     def test_baseline_rejects_stale_global_assignments_and_exports(self):
         source = "/subscriptions/sub/resourceGroups/group/providers/Microsoft.Network/trafficManagerProfiles/profile"
@@ -4570,10 +4632,18 @@ class TestLab(unittest.TestCase):
             self.fail(f"Unexpected command: {args}")
 
         self.lab.az = az
+        self.lab.state["control_plane_id"] = "123456abcdef"
         events = [
             {
                 "id": record["properties"]["status"],
-                "attributes": {"message": json.dumps(record)},
+                "attributes": {
+                    "message": json.dumps(record),
+                    "tags": ["forwarder:lfo", "control_plane_id:123456abcdef", "config_id:account"],
+                    "attributes": {
+                        "originContainer": "insights-logs-probehealthstatusevents",
+                        "originBlob": record["properties"]["status"].lower() + ".json",
+                    },
+                },
             }
             for record in (down, up)
         ]
