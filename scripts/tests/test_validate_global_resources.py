@@ -356,6 +356,13 @@ class TestLab(unittest.TestCase):
             self.assertRaisesRegex(validation.ValidationError, "Runtime task reported an error"),
         ):
             self.lab.task_telemetry("resources_task", "2026-12-04T00:01:00+00:00")
+        unremapped = event("unremapped-error", "2026-12-04T00:02:00+00:00", "info", "A task operation failed")
+        unremapped["attributes"]["attributes"]["level"] = "ERROR"
+        with (
+            patch.object(self.lab, "datadog_search", return_value={"data": [unremapped]}),
+            self.assertRaisesRegex(validation.ValidationError, "Runtime task reported an error"),
+        ):
+            self.lab.task_telemetry("resources_task", "2026-12-04T00:01:00+00:00")
 
     def test_controlled_job_waits_for_the_exact_execution_to_succeed(self):
         target = (

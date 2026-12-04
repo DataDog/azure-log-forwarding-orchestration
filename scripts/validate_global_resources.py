@@ -1694,8 +1694,8 @@ class Lab:
                         continue
                 except ValueError:
                     continue
-                status = str(attributes.get("status", fields.get("level", ""))).lower()
-                if status in {"error", "critical", "emergency", "alert"} or re.search(
+                levels = {str(attributes.get("status", "")).lower(), str(fields.get("level", "")).lower()}
+                if levels & {"error", "critical", "emergency", "alert"} or re.search(
                     r"AuthorizationFailed|AuthorizationPermissionMismatch|AuthenticationFailed|\(Forbidden\)|(?:HTTP|status(?:.?code)?)[\s:'\"=]+403\b",
                     str(attributes.get("message", "")) + str(fields.get("exc_info", "")),
                     re.I,
