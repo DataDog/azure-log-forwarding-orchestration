@@ -246,6 +246,7 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ValidationError("Subscriptions and fixture groups must be lists")
     if not isinstance(config["extensions"], dict) or any(
         not isinstance(name, str)
+        or SECRET_KEYS.search(name)
         or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name)
         or not isinstance(version, str)
         or not re.fullmatch(r"[0-9][A-Za-z0-9.+-]{0,50}", version)
@@ -312,6 +313,8 @@ def validate_config(config: dict[str, Any]) -> None:
     ):
         artifacts = config[phase]
         fields(artifacts, {"revision", "initial_run"}, {"revision_basis", "zips", "images"})
+        if "revision_basis" in artifacts and not isinstance(artifacts["revision_basis"], str):
+            raise ValidationError("Artifact revision basis must be a nonsecret string")
         if "zips" in artifacts:
             fields(artifacts["zips"], set(TASKS))
         if "images" in artifacts:

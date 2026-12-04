@@ -172,6 +172,18 @@ class TestLab(unittest.TestCase):
                     validation.Lab(Path(tmp), config, self.azure)
                 self.assertFalse((Path(tmp) / "state.json").exists())
 
+    def test_freeform_metadata_cannot_hide_nested_credential_fields(self):
+        for section in ("revision_basis", "extensions"):
+            with self.subTest(section=section), tempfile.TemporaryDirectory() as tmp:
+                config = copy.deepcopy(self.config)
+                if section == "revision_basis":
+                    config["baseline"][section] = {"password": "SYNTHETIC_CANARY"}
+                else:
+                    config[section]["password"] = "1234567890abcdef"
+                with self.assertRaises(validation.ValidationError):
+                    validation.Lab(Path(tmp), config, self.azure)
+                self.assertFalse((Path(tmp) / "state.json").exists())
+
     def test_subscription_and_group_case_aliases_are_rejected(self):
         config = copy.deepcopy(self.config)
         subscription = "abcdefab-cdef-abcd-efab-cdefabcdefab"
