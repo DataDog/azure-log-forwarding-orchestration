@@ -365,6 +365,103 @@ class TestLab(unittest.TestCase):
         ):
             self.lab.task_telemetry("resources_task", "2026-12-04T00:01:00+00:00")
 
+    def test_diagnostic_telemetry_retains_independently_proven_environment_issues(self):
+        self.lab.state["control_plane_id"] = "abc123"
+        source = (self.lab.rg(self.lab.sub_a, "unrelated-deleted") + "/providers/microsoft.web/sites/stale").lower()
+        emitted = "2026-12-04T00:02:00+00:00"
+        event = {
+            "id": "event",
+            "attributes": {
+                "status": "info",
+                "message": "Failed to get diagnostic settings for resource " + source,
+                "attributes": {
+                    "execution_id": "execution",
+                    "time": emitted,
+                    "level": "ERROR",
+                    "exc_info": "(ResourceGroupNotFound) unrelated group is absent",
+                },
+            },
+        }
+        with (
+            patch.object(self.lab, "datadog_search", return_value={"data": [event]}),
+            patch.object(self.lab, "cache", return_value={self.lab.sub_a: {"eastus": {source: {"include": False}}}}),
+            patch.object(self.lab, "exists", return_value=False) as absence,
+        ):
+            records = self.lab.task_telemetry("diagnostic_settings_task", "2026-12-04T00:01:00+00:00")
+        absence.assert_called_once_with(source)
+        self.assertEqual(records[0]["environment_issue"], "independently_absent_excluded_source")
+        proof = next(
+            value for key, value in self.lab.state["evidence"].items() if key.startswith("runtime-environment")
+        )
+        issue = proof["issues"][0]
+        self.assertEqual(issue["resource_id"], source)
+        self.assertEqual(issue["emitted_level"], "ERROR")
+        self.assertEqual(issue["ingestion_status"], "info")
+        self.assertIn("absence_observed_at", issue)
+        self.assertEqual(self.lab.state.get("operations", []), [])
+
+    def test_absent_source_classification_requires_exclusion_independent_absence_and_unowned_scope(self):
+        outside = (self.lab.rg(self.lab.sub_a, "unrelated-deleted") + "/providers/microsoft.web/sites/stale").lower()
+        owned = self.lab.group_ids()[0] + "/providers/microsoft.web/sites/stale"
+        cases = [
+            (owned, {"include": False}, False, False, "(ResourceNotFound)"),
+            (outside, {"include": True}, False, False, "(ResourceNotFound)"),
+            (outside, None, False, False, "(ResourceNotFound)"),
+            (outside, {"include": False}, True, False, "(ResourceNotFound)"),
+            (outside, {"include": False}, False, True, "(ResourceNotFound)"),
+            (outside, {"include": False}, False, False, "(Forbidden) ResourceNotFound"),
+            (outside, {"include": False}, False, False, "AuthorizationFailed ResourceNotFound"),
+            (
+                outside.replace(self.lab.sub_a, "unconfigured-sub"),
+                {"include": False},
+                False,
+                False,
+                "(ResourceNotFound)",
+            ),
+        ]
+        for source, metadata, exists, known, details in cases:
+            with self.subTest(source=source, metadata=metadata, exists=exists, known=known, details=details):
+                self.lab.state["sources"] = {source: {"kind": "global"}} if known else {}
+                resources = {self.lab.sub_a: {"eastus": {source: metadata} if metadata is not None else {}}}
+                with (
+                    patch.object(self.lab, "cache", return_value=resources),
+                    patch.object(self.lab, "exists", return_value=exists),
+                ):
+                    self.assertIsNone(
+                        self.lab.known_environment_issue(
+                            "diagnostic_settings_task",
+                            "Failed to get diagnostic settings for resource " + source,
+                            details,
+                        )
+                    )
+        self.lab.state["sources"] = {}
+        with (
+            patch.object(self.lab, "cache", return_value={self.lab.sub_a: {"eastus": {outside: {"include": False}}}}),
+            patch.object(self.lab, "exists", side_effect=validation.CLIError("forbidden")),
+            self.assertRaises(validation.CLIError),
+        ):
+            self.lab.known_environment_issue(
+                "diagnostic_settings_task",
+                "Failed to get diagnostic settings for resource " + outside,
+                "(ResourceNotFound)",
+            )
+
+    def test_notification_issue_classification_never_accepts_azure_permission_errors(self):
+        message = "Error while sending event to Datadog: HTTP 403 This organization is not enabled for the v1 events API. Submit events with POST /api/v2/events instead."
+        result = self.lab.known_environment_issue("diagnostic_settings_task", message, "None")
+        assert result is not None
+        self.assertEqual(result["kind"], "datadog_notification_v1_api_disabled")
+        for task, text, details in [
+            ("resources_task", message, "None"),
+            ("diagnostic_settings_task", "HTTP 403", "None"),
+            ("diagnostic_settings_task", message, "AuthorizationFailed"),
+            ("diagnostic_settings_task", message + " AuthorizationFailed", "None"),
+            ("diagnostic_settings_task", message, "(Forbidden)"),
+            ("diagnostic_settings_task", message, "status_code: 403"),
+        ]:
+            with self.subTest(task=task, text=text, details=details):
+                self.assertIsNone(self.lab.known_environment_issue(task, text, details))
+
     def test_controlled_job_waits_for_the_exact_execution_to_succeed(self):
         target = (
             self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])

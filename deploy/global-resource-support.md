@@ -77,6 +77,8 @@ Implement and demonstrate the remaining gates against the owned lab:
 
 The existing silent `Resources should be in the same region` response returns false. Inspect the actual setting and export to diagnose it. This feature adds no diagnostic error-policy change.
 
+The evidence collector retains two narrowly identified diagnostic-task environment issues: the Datadog notification API's explicit v1-disabled response, and a failed lookup of an excluded source outside all owned scopes that an independent ARM read confirms is absent. A historically enrolled fixture cannot use this exception. The evidence preserves the original severity, event and execution IDs, and the independent absence observation. Permission failures, included or unreadable sources, and other errors still fail the runtime gate. These classifications establish neither successful notification nor log delivery; the setting, blob, cursor and Datadog receipt gates still apply.
+
 ## Pause and restore controlled deployments
 
 Inventory exact resource IDs first. Keep forwarding jobs active through upgrade and recovery. These commands apply only to deployments operated by an authorized owner with existing access.

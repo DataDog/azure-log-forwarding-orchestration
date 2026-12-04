@@ -1703,6 +1703,55 @@ class Lab:
                 },
             )
 
+    def known_environment_issue(self, task: str, message: str, details: str) -> dict[str, str] | None:
+        if (
+            task != "diagnostic_settings_task"
+            or re.search(
+                r"AuthorizationFailed|AuthorizationPermissionMismatch|AuthenticationFailed", message + details, re.I
+            )
+            or re.search(r"\(Forbidden\)|(?:HTTP|status(?:.?code)?)[\s:'\"=]+403\b", details, re.I)
+        ):
+            return None
+        if (
+            message.startswith("Error while sending event to Datadog:")
+            and "This organization is not enabled for the v1 events API." in message
+            and "Submit events with POST /api/v2/events instead." in message
+        ):
+            return {
+                "kind": "datadog_notification_v1_api_disabled",
+                "scope": "notification compatibility; log delivery still requires direct proof",
+            }
+        match = re.fullmatch(r"Failed to get diagnostic settings for resource (/[^\s]+)", message)
+        if match is None or not re.search(
+            r"(?:\((?:ResourceGroupNotFound|ResourceNotFound)\)|Code: (?:ResourceGroupNotFound|ResourceNotFound)\b)",
+            details,
+        ):
+            return None
+        source = match[1].lower()
+        if not any(source.startswith("/subscriptions/" + sub.lower() + "/") for sub in self.config["subscriptions"]):
+            return None
+        if any(source.startswith(group.lower() + "/") for group in self.group_ids()):
+            return None
+        if any(source == known.lower() for known in self.state.get("sources", {})):
+            return None
+        resources = self.cache("resources.json")
+        metadata = [
+            entries[source]
+            for regions in resources.values()
+            for entries in regions.values()
+            if isinstance(entries, dict) and source in entries
+        ]
+        if not metadata or any(not isinstance(item, dict) or item.get("include") is not False for item in metadata):
+            return None
+        if self.exists(source):
+            return None
+        return {
+            "kind": "independently_absent_excluded_source",
+            "resource_id": source,
+            "absence_observed_at": datetime.now(UTC).isoformat(),
+            "scope": "outside every owned fixture and LFO group",
+        }
+
     def task_telemetry(self, task: str, since: str) -> list[dict[str, str]]:
         query = f"service:lfo @control_plane_id:{self.state['control_plane_id']} @task:{task}"
         payload: dict[str, Any] = {
@@ -1710,6 +1759,7 @@ class Lab:
             "page": {"limit": 100},
         }
         records = []
+        issues = []
         cursors = set()
         for _ in range(100):
             result = self.datadog_search(payload)
@@ -1729,24 +1779,46 @@ class Lab:
                 except ValueError:
                     continue
                 levels = {str(attributes.get("status", "")).lower(), str(fields.get("level", "")).lower()}
-                if levels & {"error", "critical", "emergency", "alert"} or re.search(
+                failure = levels & {"error", "critical", "emergency", "alert"} or re.search(
                     r"AuthorizationFailed|AuthorizationPermissionMismatch|AuthenticationFailed|\(Forbidden\)|(?:HTTP|status(?:.?code)?)[\s:'\"=]+403\b",
                     str(attributes.get("message", "")) + str(fields.get("exc_info", "")),
                     re.I,
-                ):
+                )
+                issue = None
+                if failure:
+                    issue = self.known_environment_issue(
+                        task, str(attributes.get("message", "")), str(fields.get("exc_info", ""))
+                    )
+                if failure and issue is None:
                     raise ValidationError(
                         "Runtime task reported an error; task=" + task + ", execution=" + execution_id
                     )
-                records.append(
-                    {
-                        "event_id": event["id"],
-                        "execution_id": execution_id,
-                        "task": task,
-                        "time": emitted_at,
-                    }
-                )
+                record = {
+                    "event_id": event["id"],
+                    "execution_id": execution_id,
+                    "task": task,
+                    "time": emitted_at,
+                }
+                if issue is not None:
+                    record["environment_issue"] = issue["kind"]
+                    issues.append(
+                        {
+                            **issue,
+                            "event_id": event["id"],
+                            "execution_id": execution_id,
+                            "time": emitted_at,
+                            "emitted_level": str(fields.get("level", "")),
+                            "ingestion_status": str(attributes.get("status", "")),
+                        }
+                    )
+                records.append(record)
             cursor = result.get("meta", {}).get("page", {}).get("after")
             if not cursor:
+                if issues:
+                    self.evidence(
+                        "runtime-environment-issues-" + digest(task + since)[:12],
+                        {"task": task, "since": since, "issues": issues},
+                    )
                 return records
             if cursor in cursors:
                 raise ValidationError("Runtime telemetry pagination repeated a cursor")
