@@ -37,7 +37,7 @@ node --check scripts/global_resource_fixtures/server.js
 python3 scripts/validate_global_resources.py preflight --config "$LFO_VALIDATION_CONFIG" --run-dir "$LFO_VALIDATION_RUN_DIR"
 ```
 
-Keep the run directory private with mode `0700`. The tool seals its nonsecret configuration, checks cloud, tenant, subscriptions, and operator on resumed phases, and writes mutation intent before each Azure command. Private staging and storage observations use the operator's existing account-key read authority. Keys stay in process memory and child environments, outside argv, config, and evidence. Runtime roles remain separate. It records uncertain outcomes for later reconciliation. A 403 or incomplete observation never establishes absence.
+Keep the run directory private with mode `0700`. The tool seals its nonsecret configuration, checks cloud, tenant, subscriptions, and operator on resumed phases, and writes mutation intent before each Azure command. Private staging and storage observations use the operator's existing account-key read authority. Keys stay in process memory and child environments, outside argv, config, and evidence. Runtime roles remain separate. It records uncertain outcomes for later reconciliation. A submitted create that remains invisible has no terminal no-effect proof and stays a residual. Reusing `run` cannot dispose of an existing baseline; use `verify` or explicit `down`. A 403 or incomplete observation never establishes absence.
 
 ## Complete the live gates
 
@@ -80,7 +80,7 @@ az containerapp job stop --ids "$JOB_ID"
 az containerapp job execution list --subscription "$CP_SUBSCRIPTION_ID" --resource-group "$CP_RESOURCE_GROUP" --name "$JOB_NAME"
 ```
 
-Poll until every execution is terminal. Check again after the schedule change to establish a stable boundary. Stop the updater before changing artifacts. A successful PATCH or an empty single observation does not establish quiescence.
+Poll until every execution is terminal. Check again after the schedule change to establish a stable boundary. Stop the updater before changing artifacts. The harness requires Manual readback and two stable observations across the full writer set before staging. A successful PATCH or an empty single observation does not establish quiescence.
 
 Install and verify the lowercase-canonicalized scaler and forwarder before allowing new discovery to run. A shared tag or concurrent task-image updater is insufficient. For controlled upgrades, keep writers paused until the installed consumer versions are verified. Do not resume an updater whose selected manifest can reinstall unsafe consumers.
 
@@ -136,4 +136,4 @@ python3 scripts/validate_global_resources.py down --run-dir "$LFO_VALIDATION_RUN
 
 The journal supports interrupted cleanup. It cancels recorded ARM deployments and descendants, removes only grants with deployment provenance, removes the owned custom start role before its scope, and deletes the control-plane group before destinations and fixtures. Unknown ownership, foreign role references, failed reads, or pending operations retain state and fail cleanup. Retry with the same run directory after resolving `residuals.json`.
 
-Require authoritative absence of every recorded group, staging account, assignment, custom role, deployment, and pending create. Complete the post-delete scan for this deployment's exact owned setting across supported parents and nested sources. An incomplete scan remains a residual. Preserve an unrelated sentinel resource, setting, and grant across repeated cleanup. A successful lab disposal does not turn a failed recovery rehearsal into a passing one.
+Require authoritative absence of every recorded group, staging account, assignment, custom role, deployment, and pending create. The harness independently scans RBAC and derives supported parent/nested source types from the product constants for its exact-name setting scan. It retains unmatched owned objects and fails an incomplete scan. Installer group cleanup also requires the current group's latest successful write to match a recorded deployment correlation. Repeating cleanup after verified disposal never mutates recreated groups. These installer and nested-scan paths still require live acceptance. Preserve an unrelated sentinel resource, setting, and grant across repeated cleanup. A successful lab disposal does not turn a failed recovery rehearsal into a passing one.

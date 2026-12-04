@@ -1,6 +1,7 @@
 # Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2 License.
 # Copyright 2026 Datadog, Inc.
 
+import contextlib
 import copy
 import json
 import os
@@ -8,6 +9,8 @@ import signal
 import subprocess
 import tempfile
 import unittest
+import urllib.error
+from email.message import Message
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -78,7 +81,9 @@ class FakeAzure:
 
 
 def example_config():
-    return json.loads((Path(__file__).parents[1] / "global_resource_fixtures/sandbox.example.json").read_text())
+    config = json.loads((Path(__file__).parents[1] / "global_resource_fixtures/sandbox.example.json").read_text())
+    config["extensions"]["cdn"] = "1.0.0b4"
+    return config
 
 
 class TestLab(unittest.TestCase):
@@ -108,6 +113,207 @@ class TestLab(unittest.TestCase):
         definitions[0]["permissions"][0]["actions"].append("write")
         with self.assertRaisesRegex(validation.ValidationError, "role definitions changed"):
             self.lab.capture_grants("changed")
+
+    def test_recreated_group_after_disposal_is_never_mutated(self):
+        target = self.lab.create_group(self.lab.sub_a, self.config["fixture_groups"][0])
+        self.lab.down()
+        self.azure.resources[target] = {"id": target, "tags": {"owner": "replacement"}}
+        self.azure.calls.clear()
+        with (
+            patch.object(self.lab, "pause") as pause,
+            self.assertRaisesRegex(validation.ValidationError, "replacement resources were not changed"),
+        ):
+            self.lab.down()
+        self.assertIn(target, self.azure.resources)
+        self.assertFalse(any(call[:2] == ["group", "delete"] for call in self.azure.calls))
+        pause.assert_not_called()
+
+    def test_changed_current_group_owner_prevents_pause_and_deletion(self):
+        target = self.lab.create_group(self.lab.sub_b, self.config["control_plane_group"])
+        self.lab.state["tasks"] = {"resources_task": target + "/providers/Microsoft.App/jobs/resources"}
+        self.azure.resources[target]["tags"] = {"owner": "replacement"}
+        with self.assertRaises(validation.ValidationError):
+            self.lab.down()
+        self.assertIn(target, self.azure.resources)
+        self.assertFalse(any(call[:2] in (["group", "delete"], ["containerapp", "job"]) for call in self.azure.calls))
+
+    def test_invisible_uncertain_group_create_remains_pending(self):
+        self.azure.timeout_create = True
+        with self.assertRaises(validation.CLIError):
+            target = self.lab.create_group(self.lab.sub_a, self.config["fixture_groups"][0])
+        target = self.lab.rg(self.lab.sub_a, self.config["fixture_groups"][0])
+        pending = self.azure.resources.pop(target)
+        with self.assertRaises(validation.ValidationError):
+            self.lab.down()
+        self.assertEqual(self.lab.state["operations"][0]["status"], "uncertain")
+        self.assertTrue(
+            any(item["status"] == "pending" for item in json.loads((self.root / "residuals.json").read_text()))
+        )
+        self.azure.resources[target] = pending
+        self.azure.activity = [
+            {
+                "resourceId": target,
+                "operationName": {"value": "Microsoft.Resources/subscriptions/resourceGroups/write"},
+                "status": {"value": "Succeeded"},
+                "caller": self.config["operator"]["name"],
+                "eventDataId": "late-create",
+            }
+        ]
+        self.lab.down()
+        self.assertNotIn(target, self.azure.resources)
+
+    def test_nested_secret_configuration_is_rejected_before_state_creation(self):
+        for phase in ("baseline", "recovery"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                config = copy.deepcopy(self.config)
+                config.setdefault("recovery", copy.deepcopy(config["baseline"]))
+                config[phase]["initial_run"]["password"] = "SYNTHETIC_CANARY"
+                with self.assertRaises(validation.ValidationError):
+                    validation.Lab(Path(tmp), config, self.azure)
+                self.assertFalse((Path(tmp) / "state.json").exists())
+
+    def test_subscription_and_group_case_aliases_are_rejected(self):
+        config = copy.deepcopy(self.config)
+        subscription = "abcdefab-cdef-abcd-efab-cdefabcdefab"
+        config["subscriptions"] = [subscription, subscription.upper()]
+        with self.assertRaisesRegex(validation.ValidationError, "distinct"):
+            validation.validate_config(config)
+        config["subscriptions"] = [subscription.upper()]
+        validation.validate_config(config)
+        self.assertEqual(config["subscriptions"], [subscription])
+        config["fixture_groups"] = ["same-group", "SAME-GROUP"]
+        with self.assertRaisesRegex(validation.ValidationError, "distinct"):
+            validation.validate_config(config)
+
+    def test_interrupted_candidate_switch_cannot_be_retried_as_baseline(self):
+        self.lab.state["phase"] = "baseline"
+        with (
+            patch.object(self.lab, "delivery") as delivery,
+            patch.object(self.lab, "pause"),
+            patch.object(self.lab, "stage_tasks", side_effect=validation.ValidationError("interrupted")),
+        ):
+            with self.assertRaisesRegex(validation.ValidationError, "interrupted"):
+                self.lab.verify()
+            self.assertEqual(self.lab.state["phase"], "candidate-transition")
+            reloaded = validation.Lab(self.root, az=self.azure)
+            with self.assertRaisesRegex(validation.ValidationError, "installed baseline"):
+                reloaded.verify()
+            delivery.assert_called_once_with("baseline", globals_expected=False)
+
+    def test_failed_partial_resume_invalidates_paused_state(self):
+        self.lab.state["paused"] = True
+        self.lab.state["tasks"] = {task: "/owned/" + task for task in validation.TASKS}
+        self.lab.config["mode"] = "fa"
+        self.lab.az = Mock(side_effect=[None, validation.CLIError("timeout")])
+        with self.assertRaises(validation.CLIError):
+            self.lab.resume_periodic()
+        self.assertFalse(json.loads(self.lab.path.read_text())["paused"])
+
+    def test_reused_run_does_not_arm_automatic_cleanup(self):
+        self.lab.state["phase"] = "baseline"
+        config_path = self.root / "config.json"
+        config_path.write_text(json.dumps(self.config))
+        with (
+            patch.object(validation, "Lab", return_value=self.lab),
+            patch.object(self.lab, "up") as up,
+            patch.object(self.lab, "down") as down,
+            patch("sys.stderr"),
+        ):
+            self.assertEqual(validation.main(["run", "--config", str(config_path), "--run-dir", str(self.root)]), 1)
+        up.assert_not_called()
+        down.assert_not_called()
+
+    def test_quiescence_requires_manual_and_two_stable_full_writer_reads(self):
+        self.lab.context()
+        task_id = "/subscriptions/sub/resourceGroups/group/providers/Microsoft.App/jobs/writer"
+        self.lab.state["tasks"] = {"resources_task": task_id}
+        configurations = iter(["Schedule", "Manual", "Manual", "Manual", "Manual"])
+        self.lab.az = Mock(
+            side_effect=lambda args: {
+                "properties": {"configuration": {"triggerType": next(configurations)}, "provisioningState": "Succeeded"}
+            }
+        )
+        executions = [
+            [],
+            [{"name": "late", "properties": {"status": "Running"}}],
+            [{"name": "late", "properties": {"status": "Succeeded"}}],
+            [{"name": "late", "properties": {"status": "Succeeded"}}],
+        ]
+        results = []
+
+        def wait(probe, seconds):
+            for _ in range(5):
+                results.append(probe())
+            self.assertTrue(results[-1])
+
+        with (
+            patch.object(self.lab, "job_executions", side_effect=executions),
+            patch.object(self.lab, "wait", side_effect=wait),
+        ):
+            self.lab.wait_for_quiescence()
+        self.assertEqual(results, [False, False, False, False, True])
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def test_preflight_datadog_denial_prevents_all_mutations(self):
+        self.lab.config["release_owner"] = "Test owner"
+        self.lab.az = Mock(
+            side_effect=[
+                {"azure-cli": self.config["cli_version"]},
+                [{"name": name, "version": version} for name, version in self.config["extensions"].items()],
+                [self.config["node_runtime"]],
+            ]
+        )
+        env = {self.config["datadog_api_key_env"]: "API_CANARY", self.config["datadog_app_key_env"]: "APP_CANARY"}
+        denied = urllib.error.HTTPError("https://api.example/", 403, "forbidden", Message(), None)
+        with (
+            patch.object(self.lab, "context"),
+            patch.object(self.lab, "installer"),
+            patch.object(self.lab, "artifact"),
+            patch.dict(os.environ, env),
+            patch.object(validation.urllib.request, "urlopen", side_effect=denied),
+            self.assertRaisesRegex(validation.ValidationError, "authorization/read failed"),
+        ):
+            self.lab.preflight()
+        self.assertEqual(self.lab.state["operations"], [])
+        self.assertNotIn("CANARY", self.lab.path.read_text())
+
+    def test_datadog_evidence_never_persists_raw_log_messages(self):
+        calls = 0
+
+        def wait(probe, seconds):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.assertTrue(probe())
+
+        event = {"id": "correlated-event", "attributes": {"message": "marker AccountKey=CANARY sig=CANARY"}}
+        with (
+            patch.object(self.lab, "wait", side_effect=wait),
+            patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
+            patch.object(self.lab, "datadog_search", return_value={"data": [event]}),
+        ):
+            self.lab.observe_blob_and_datadog(
+                "source", "account", self.lab.sub_a, "marker", "2026-12-04T00:00:00+00:00", False
+            )
+        self.assertNotIn("CANARY", self.lab.path.read_text())
+        self.assertIn("correlated-event", self.lab.path.read_text())
+
+    def test_baseline_rejects_stale_global_assignments_and_exports(self):
+        source = "/subscriptions/sub/resourceGroups/group/providers/Microsoft.Network/trafficManagerProfiles/profile"
+        sub = self.lab.sub_a
+        self.lab.state.update(sources={source: {"kind": "tm", "subscription": sub}}, setting_name="owned-setting")
+        stale = {sub: {"westus": {"resources": {source.lower(): "configuration"}}}}
+        with (
+            patch.object(self.lab, "cache", side_effect=[{}, stale]),
+            self.assertRaisesRegex(validation.ValidationError, "global assignment"),
+        ):
+            self.lab.routes_ready(False)
+        self.lab.az = Mock(return_value=[{"name": "owned-setting"}])
+        with (
+            patch.object(self.lab, "cache", return_value={}),
+            self.assertRaisesRegex(validation.ValidationError, "global export"),
+        ):
+            self.lab.routes_ready(False)
 
     def test_configuration_changes_and_corruption_are_rejected(self):
         changed = copy.deepcopy(self.config)
@@ -245,6 +451,33 @@ class TestLab(unittest.TestCase):
         self.assertIn(target, self.azure.resources)
         self.assertFalse(any(c[:2] == ["group", "delete"] for c in self.azure.calls))
 
+    def test_absence_reconciles_lost_grant_delete_but_never_a_create(self):
+        target = f"/subscriptions/{self.lab.sub_a}/providers/Microsoft.Authorization/roleAssignments/owned"
+        self.lab.state["deployment_targets"] = [target]
+        self.lab.state["operations"] = [
+            {"target": target, "label": "delete owned assignment", "status": "uncertain"},
+            {"target": target, "label": "unresolved create", "status": "uncertain"},
+        ]
+        self.lab.context()
+        self.lab.az = Mock(side_effect=validation.CLIError("not-found"))
+        self.lab.delete_grants()
+        self.assertEqual(
+            [operation["status"] for operation in self.lab.state["operations"]], ["resolved-by-absence", "uncertain"]
+        )
+
+    def test_preexisting_role_guid_is_protected_across_scope_spellings(self):
+        guid = "00000000-0000-0000-0000-000000000123"
+        canonical = f"/subscriptions/{self.lab.sub_a}/providers/Microsoft.Authorization/roleDefinitions/{guid}"
+        target = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.Authorization/roleDefinitions/" + guid
+        self.lab.state["deployment_targets"] = [target]
+        self.lab.state["evidence"]["preflight"] = {
+            "inventories": {self.lab.sub_a: {"grants": [], "roles": [{"id": canonical}]}}
+        }
+        self.lab.az = Mock()
+        with self.assertRaisesRegex(validation.ValidationError, "predates this lab"):
+            self.lab.delete_grants()
+        self.lab.az.assert_not_called()
+
     def test_changed_assignment_principal_blocks_deletion(self):
         self.lab.context()
         target = f"/subscriptions/{self.lab.sub_a}/providers/Microsoft.Authorization/roleAssignments/owned"
@@ -349,6 +582,174 @@ class TestLab(unittest.TestCase):
         assert name is not None
         self.assertFalse(name.exists())
         self.assertNotIn("never-log-me", self.lab.path.read_text())
+
+    def test_missing_nested_history_does_not_skip_running_sibling(self):
+        root = "/providers/Microsoft.Management/managementGroups/lab/providers/Microsoft.Resources/deployments/root"
+        missing = self.lab.rg(self.lab.sub_a, "missing") + "/providers/Microsoft.Resources/deployments/missing"
+        sibling = self.lab.rg(self.lab.sub_a, "sibling") + "/providers/Microsoft.Resources/deployments/sibling"
+        self.lab.state["root_deployment"] = root
+        states = {root: "Running", sibling: "Running"}
+
+        def az(args):
+            url = args[args.index("--url") + 1].split("?")[0].removeprefix("https://management.azure.com")
+            if url in {missing, missing + "/operations"}:
+                raise validation.CLIError("not-found")
+            if url.endswith("/cancel"):
+                states[url.removesuffix("/cancel")] = "Canceled"
+                return None
+            if url.endswith("/operations"):
+                children = [missing, sibling] if url == root + "/operations" else []
+                return {
+                    "value": [
+                        {
+                            "properties": {
+                                "targetResource": {"id": child, "resourceType": "Microsoft.Resources/deployments"}
+                            }
+                        }
+                        for child in children
+                    ]
+                }
+            return {"properties": {"provisioningState": states[url]}}
+
+        self.lab.context()
+        self.lab.az = az
+        with self.assertRaisesRegex(validation.ValidationError, "Incomplete deployment provenance"):
+            self.lab.cancel_deployments()
+        self.assertEqual(states, {root: "Canceled", sibling: "Canceled"})
+        self.assertFalse(self.lab.state.get("deployment_reconciled", False))
+
+    def test_invisible_root_submission_cannot_resolve_by_empty_group_reads(self):
+        root = "/providers/Microsoft.Management/managementGroups/lab/providers/Microsoft.Resources/deployments/root"
+        self.lab.state["root_deployment"] = root
+        self.lab.state["operations"] = [
+            {
+                "target": root,
+                "status": "uncertain",
+                "label": "install pinned baseline",
+                "started": "2026-12-04T00:00:00+00:00",
+            }
+        ]
+        self.lab.context()
+        self.lab.az = Mock(side_effect=validation.CLIError("not-found"))
+        with self.assertRaisesRegex(validation.ValidationError, "Incomplete deployment provenance"):
+            self.lab.cancel_deployments()
+        self.assertEqual(self.lab.state["operations"][0]["status"], "uncertain")
+
+    def test_independent_residual_scan_finds_unrecorded_grant_and_nested_setting(self):
+        self.lab.context()
+        sub = self.lab.sub_a
+        parent = self.lab.rg(sub, "sentinel") + "/providers/Microsoft.Cdn/profiles/profile"
+        child = parent + "/endpoints/nested"
+        owned_grant = f"/subscriptions/{sub}/providers/Microsoft.Authorization/roleAssignments/owned"
+        sentinel_grant = f"/subscriptions/{sub}/providers/Microsoft.Authorization/roleAssignments/sentinel"
+        self.lab.state.update(
+            root_deployment="/owned-deployment", control_plane_id="abc123", setting_name="datadog_log_forwarding_abc123"
+        )
+        self.lab.state["evidence"]["preflight"] = {
+            "inventories": {subscription: {"grants": [], "roles": []} for subscription in self.config["subscriptions"]}
+        }
+        calls = []
+
+        def az(args):
+            calls.append(args)
+            if args[:3] == ["role", "assignment", "list"]:
+                return (
+                    [
+                        {"id": owned_grant, "description": "ddlfoabc123"},
+                        {"id": sentinel_grant, "description": "sentinel"},
+                    ]
+                    if args[-1] == sub
+                    else []
+                )
+            if args[:3] == ["role", "definition", "list"]:
+                return []
+            if args[:2] == ["resource", "list"]:
+                return (
+                    [{"id": parent, "type": "Microsoft.Cdn/profiles", "sku": {"name": "Standard_Microsoft"}}]
+                    if args[-1] == sub
+                    else []
+                )
+            if args[:2] == ["provider", "show"]:
+                return {"resourceTypes": [{"resourceType": "profiles/endpoints", "apiVersions": ["2025-01-01"]}]}
+            if args[:2] == ["rest", "--method"]:
+                return {"value": [{"id": child}]}
+            if args[:3] == ["monitor", "diagnostic-settings", "list"]:
+                return (
+                    [{"name": "datadog_log_forwarding_abc123"}, {"name": "sentinel-setting"}]
+                    if args[-1] == child
+                    else [{"name": "sentinel-setting"}]
+                )
+            self.fail(f"Unexpected command: {args}")
+
+        self.lab.az = az
+        residuals = self.lab.audit_residuals()
+        self.assertEqual({entry["id"] for entry in residuals}, {owned_grant, child})
+        self.assertTrue(all("delete" not in args for args in calls))
+        self.assertTrue(self.lab.state["evidence"]["independent-residual-scan"]["complete"])
+
+    def test_probe_proof_rejects_initial_up_as_recovery(self):
+        source = "/subscriptions/sub/providers/Microsoft.Network/trafficManagerProfiles/source"
+        window = {"down_requested_at": "2026-12-04T00:01:00+00:00", "up_requested_at": "2026-12-04T00:02:00+00:00"}
+
+        def event(time, status):
+            return {"time": time, "resourceId": source, "properties": {"endpoint": "unique-endpoint", "status": status}}
+
+        initial = event("2026-12-04T00:00:30+00:00", "Up")
+        down = event("2026-12-04T00:01:30+00:00", "Down")
+        recovery = event("2026-12-04T00:02:30+00:00", "Up")
+        proof = validation.probe_records({"records": [initial, down]}, source, "unique-endpoint", window)
+        self.assertEqual([record["status"] for record in proof], ["Down"])
+        forwarded = {"attributes": {"message": json.dumps(recovery)}}
+        self.assertEqual(
+            validation.probe_records(forwarded, source, "unique-endpoint", window),
+            [{"status": "Up", "time": recovery["time"]}],
+        )
+
+    def test_probe_proof_keeps_both_blob_identities_and_ingested_transitions(self):
+        source = "/subscriptions/sub/providers/Microsoft.Network/trafficManagerProfiles/source"
+        marker = "unique-endpoint"
+        window = {"down_requested_at": "2026-12-04T00:01:00+00:00", "up_requested_at": "2026-12-04T00:02:00+00:00"}
+        down = {
+            "time": "2026-12-04T00:01:30+00:00",
+            "resourceId": source,
+            "properties": {"endpoint": marker, "status": "Down"},
+        }
+        up = {
+            "time": "2026-12-04T00:02:30+00:00",
+            "resourceId": source,
+            "properties": {"endpoint": marker, "status": "Up"},
+        }
+
+        def az(args):
+            if args[:3] == ["storage", "container", "list"]:
+                return [{"name": "insights-logs-probehealthstatusevents"}]
+            if args[:3] == ["storage", "blob", "list"]:
+                return [{"name": "down.json"}, {"name": "up.json"}]
+            if args[:3] == ["storage", "blob", "download"]:
+                record = down if args[args.index("--name") + 1] == "down.json" else up
+                Path(args[args.index("--file") + 1]).write_text(json.dumps({"records": [record]}))
+                return None
+            self.fail(f"Unexpected command: {args}")
+
+        self.lab.az = az
+        events = [
+            {"id": record["properties"]["status"], "attributes": {"message": json.dumps(record)}}
+            for record in (down, up)
+        ]
+        with (
+            patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
+            patch.object(self.lab, "datadog_search", return_value={"data": events}),
+            patch.object(self.lab, "wait", side_effect=lambda probe, seconds: self.assertTrue(probe())),
+        ):
+            self.lab.observe_blob_and_datadog(
+                source, "account", self.lab.sub_a, marker, "2026-12-04T00:00:00+00:00", True, window
+            )
+        evidence = self.lab.state["evidence"]
+        blob = next(value for key, value in evidence.items() if key.startswith("blob-"))
+        self.assertEqual({proof["blob"] for proof in blob["proofs"]}, {"down.json", "up.json"})
+        ingested = next(value for key, value in evidence.items() if key.startswith("datadog-"))
+        self.assertEqual(set(ingested["event_ids"]), {"Down", "Up"})
+        self.assertEqual({record["status"] for record in ingested["records"]}, {"Down", "Up"})
 
     def test_nested_arm_cancellation_precedes_resource_deletion(self):
         root = "/providers/Microsoft.Management/managementGroups/lab/providers/Microsoft.Resources/deployments/root"

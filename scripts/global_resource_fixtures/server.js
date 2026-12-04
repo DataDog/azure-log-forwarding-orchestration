@@ -2,7 +2,7 @@
 // Copyright 2026 Datadog, Inc.
 const http = require('node:http');
 http.createServer((request, response) => {
-  const path = new URL(request.url, 'http://localhost').pathname;
+  const path = (request.url || '').split('?')[0];
   const healthy = path === '/health' || /^\/marker\/[a-zA-Z0-9-]+$/.test(path);
   response.writeHead(healthy ? 200 : 404, {'Content-Type': 'text/plain', 'Cache-Control': 'no-store'});
   response.end(`${path}\n`);

@@ -10,6 +10,7 @@ incomplete observations fail validation. This tool never changes runtime grants.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import contextlib
 import fcntl
@@ -96,6 +97,50 @@ def atomic_json(path: Path, data: Any) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+def probe_records(
+    value: Any, source: str, endpoint: str, window: dict[str, str], depth: int = 0
+) -> list[dict[str, str]]:
+    """Select original Azure events after the induced failure/restoration cutoffs."""
+    if depth > 8:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    if isinstance(value, list):
+        return [record for child in value for record in probe_records(child, source, endpoint, window, depth + 1)]
+    if not isinstance(value, dict):
+        return []
+    lowered = {key.lower(): item for key, item in value.items()}
+    timestamp = lowered.get("time")
+    if (
+        str(lowered.get("resourceid", "")).lower() == source.lower()
+        and isinstance(timestamp, str)
+        and endpoint in json.dumps(value)
+    ):
+        try:
+            emitted = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            down = datetime.fromisoformat(window["down_requested_at"])
+            restored = datetime.fromisoformat(window["up_requested_at"])
+            if emitted.tzinfo is None:
+                return []
+        except (ValueError, KeyError):
+            return []
+        payload = json.dumps(value)
+        for status in ("Down", "Up"):
+            valid = down <= emitted < restored if status == "Down" else emitted >= restored
+            if valid and re.search(r'"status"\s*:\s*"' + status + '"', payload, re.I):
+                return [{"status": status, "time": timestamp}]
+        return []
+    return [
+        record
+        for key in ("records", "attributes", "message")
+        if key in lowered
+        for record in probe_records(lowered[key], source, endpoint, window, depth + 1)
+    ]
+
+
 class Azure:
     def __init__(self, timeout: int):
         self.timeout = timeout
@@ -177,13 +222,51 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ValidationError(f"Missing configuration fields: {', '.join(sorted(missing))}")
     if unknown := config.keys() - required - {"recovery"}:
         raise ValidationError(f"Unknown configuration fields: {sorted(unknown)}")
-    for key in ("tenant_id",):
-        uuid.UUID(config[key])
+
+    def fields(value: Any, required_fields: set[str], optional_fields: set[str] | None = None) -> None:
+        if (
+            not isinstance(value, dict)
+            or required_fields - value.keys()
+            or value.keys() - required_fields - (optional_fields or set())
+        ):
+            raise ValidationError("Invalid nested configuration fields")
+
+    for key in required - {
+        "subscriptions",
+        "fixture_groups",
+        "baseline",
+        "candidate",
+        "operator",
+        "extensions",
+        "deadlines",
+    }:
+        if not isinstance(config[key], str) or not config[key]:
+            raise ValidationError("Configuration string fields must be nonempty strings")
+    if not isinstance(config["subscriptions"], list) or not isinstance(config["fixture_groups"], list):
+        raise ValidationError("Subscriptions and fixture groups must be lists")
+    if not isinstance(config["extensions"], dict) or any(
+        not isinstance(name, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name)
+        or not isinstance(version, str)
+        or not re.fullmatch(r"[0-9][A-Za-z0-9.+-]{0,50}", version)
+        for name, version in config["extensions"].items()
+    ):
+        raise ValidationError("Extensions must map installed extension names to version strings")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", config["cli_version"]):
+        raise ValidationError("Provide an exact CLI version")
+    fields(config["operator"], {"type", "name"})
+    if (
+        config["operator"]["type"] not in {"user", "servicePrincipal"}
+        or not isinstance(config["operator"]["name"], str)
+        or not config["operator"]["name"]
+    ):
+        raise ValidationError("Provide the existing Azure CLI operator name and type")
+    fields(config["deadlines"], {"command", "provision", "export", "delete"})
+    config["tenant_id"] = str(uuid.UUID(config["tenant_id"]))
+    config["subscriptions"] = [str(uuid.UUID(sub)) for sub in config["subscriptions"]]
     subscriptions = config["subscriptions"]
     if len(subscriptions) not in {1, 2} or len(set(subscriptions)) != len(subscriptions):
         raise ValidationError("Provide one or two distinct source subscriptions")
-    for sub in subscriptions:
-        uuid.UUID(sub)
     if config["mode"] not in PINS or config["scenario"] not in {
         "upgrade",
         "fresh",
@@ -192,7 +275,7 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ValidationError("Invalid mode or scenario")
     if config["scenario"] == "recovery" and "recovery" not in config:
         raise ValidationError("Recovery scenarios require an immutable recovery artifact")
-    if len(config["fixture_groups"]) != 2 or len(set(config["fixture_groups"])) != 2:
+    if len(config["fixture_groups"]) != 2 or len({name.lower() for name in config["fixture_groups"]}) != 2:
         raise ValidationError("Provide distinct fixture groups for A and B")
     for name in [
         config["management_group"],
@@ -201,7 +284,7 @@ def validate_config(config: dict[str, Any]) -> None:
     ]:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{2,62}", name):
             raise ValidationError("Invalid management group or resource group name")
-    if config["control_plane_group"] in config["fixture_groups"]:
+    if config["control_plane_group"].lower() in {name.lower() for name in config["fixture_groups"]}:
         raise ValidationError("Keep fixture and control-plane resource groups distinct")
     if not re.fullmatch(r"[a-z0-9]+", config["region"]) or config["region"] == "global":
         raise ValidationError("Provide a lowercase physical lab region")
@@ -225,21 +308,28 @@ def validate_config(config: dict[str, Any]) -> None:
     for phase in (
         "baseline",
         "candidate",
-        *(["recovery"] if config["scenario"] == "recovery" else []),
+        *(["recovery"] if "recovery" in config else []),
     ):
         artifacts = config[phase]
+        fields(artifacts, {"revision", "initial_run"}, {"revision_basis", "zips", "images"})
+        if "zips" in artifacts:
+            fields(artifacts["zips"], set(TASKS))
+        if "images" in artifacts:
+            fields(artifacts["images"], set(TASKS))
         if not re.fullmatch(r"[a-f0-9]{40}", artifacts["revision"]):
             raise ValidationError("Artifacts require an exact source revision")
         for item in [artifacts["initial_run"], *artifacts.get("zips", {}).values()]:
+            fields(item, {"path", "sha256"})
+            if not isinstance(item["path"], str) or "://" in item["path"]:
+                raise ValidationError("Artifacts require local paths without embedded credentials")
             if not re.fullmatch(r"[a-f0-9]{64}", item["sha256"]):
                 raise ValidationError("Artifacts require SHA-256 digests")
-        if config["mode"] == "caj":
-            if set(artifacts.get("images", {})) != set(TASKS):
-                raise ValidationError("Supply all three task images")
-            for image in artifacts["images"].values():
-                if not re.fullmatch(r"[a-z0-9./:_-]+@sha256:[a-f0-9]{64}", image):
-                    raise ValidationError("Task images must be pinned by digest")
-        elif set(artifacts.get("zips", {})) != set(TASKS):
+        for image in artifacts.get("images", {}).values():
+            if not isinstance(image, str) or not re.fullmatch(r"[a-z0-9./:_-]+@sha256:[a-f0-9]{64}", image):
+                raise ValidationError("Task images must be pinned by digest")
+        if config["mode"] == "caj" and set(artifacts.get("images", {})) != set(TASKS):
+            raise ValidationError("Supply all three task images")
+        if config["mode"] == "fa" and set(artifacts.get("zips", {})) != set(TASKS):
             raise ValidationError("Supply all three Function App zips")
 
 
@@ -267,6 +357,10 @@ class Lab:
         config: dict[str, Any] | None = None,
         az: Callable[[list[str]], Any] | None = None,
     ):
+        if config is not None:
+            normalized_config: dict[str, Any] = json.loads(json.dumps(config))
+            validate_config(normalized_config)
+            config = normalized_config
         self.root = run_dir
         self.path = run_dir / "state.json"
         if self.path.exists():
@@ -424,6 +518,25 @@ class Lab:
             raise ValidationError("Installer templates must be unmodified")
         return checkout / "azure/logging_install/bicep"
 
+    def datadog_search(self, payload: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"https://api.{self.config['datadog_site']}/api/v2/logs/events/search",
+            data=json.dumps(payload).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "DD-API-KEY": os.environ[self.config["datadog_api_key_env"]],
+                "DD-APPLICATION-KEY": os.environ[self.config["datadog_app_key_env"]],
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                result = json.load(response)
+        except (urllib.error.URLError, OSError):
+            raise ValidationError("Datadog Logs Search authorization/read failed; raw output withheld") from None
+        if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+            raise ValidationError("Invalid Datadog Logs Search response")
+        return result
+
     def preflight(self) -> None:
         self.context()
         if self.state["phase"] not in {"new", "preflight"}:
@@ -468,6 +581,10 @@ class Lab:
         for key in ("datadog_api_key_env", "datadog_app_key_env"):
             if not os.environ.get(self.config[key]):
                 raise ValidationError("Missing existing Datadog credential reference")
+        self.datadog_search(
+            {"filter": {"from": "now-5m", "to": "now", "query": "lfo_preflight_" + self.run_id}, "page": {"limit": 1}}
+        )
+        self.evidence("datadog-preflight", {"logs_search_authorized": True})
         inventories = {}
         for sub in self.config["subscriptions"]:
             inventories[sub] = {
@@ -1311,7 +1428,48 @@ class Lab:
             ]
         )
 
+    def quiescent_snapshot(self) -> dict[str, Any] | None:
+        snapshot = {}
+        for task, task_id in self.state.get("tasks", {}).items():
+            if task == "deployer_task" or self.config["mode"] == "caj":
+                job = self.az(["rest", "--method", "get", "--url", self.rest_url(task_id, "2026-01-01")])
+                if (
+                    job["properties"]["configuration"]["triggerType"] != "Manual"
+                    or job["properties"].get("provisioningState") != "Succeeded"
+                ):
+                    return None
+                executions = self.job_executions(task_id)
+                if any(execution["properties"]["status"] not in TERMINAL for execution in executions):
+                    return None
+                snapshot[task] = sorted(
+                    (execution["name"], execution["properties"]["status"]) for execution in executions
+                )
+            else:
+                if self.az(["resource", "show", "--ids", task_id])["properties"]["state"] != "Stopped":
+                    return None
+                snapshot[task] = "Stopped"
+        return snapshot
+
+    def wait_for_quiescence(self) -> None:
+        previous = None
+
+        def stable() -> bool:
+            nonlocal previous
+            current = self.quiescent_snapshot()
+            ready = current is not None and current == previous
+            previous = current
+            return ready
+
+        self.wait(stable, self.config["deadlines"]["provision"])
+
     def pause(self) -> None:
+        self.state["paused"] = False
+        self.save()
+        if self.state.get("tasks"):
+            group = self.rg(self.sub_b, self.config["control_plane_group"])
+            record = self.state["groups"].get(group)
+            if record is None or not self.group_owned(group, record):
+                raise ValidationError("Control-plane group ownership changed; no writers were touched")
         for task, task_id in self.state.get("tasks", {}).items():
             if task == "deployer_task" or self.config["mode"] == "caj":
                 url = self.cloud["endpoints"]["resourceManager"].rstrip("/") + task_id + "?api-version=2026-01-01"
@@ -1386,14 +1544,21 @@ class Lab:
                     lambda tid=task_id: self.az(["resource", "show", "--ids", tid])["properties"]["state"] == "Stopped",
                     self.config["deadlines"]["provision"],
                 )
+        if self.state.get("tasks"):
+            self.wait_for_quiescence()
         self.state["paused"] = True
         self.save()
 
     def stage_tasks(self, phase: str) -> None:
         if not self.state.get("paused"):
             raise ValidationError("Pause all writers and the updater before staging")
+        self.wait_for_quiescence()
         # Safe consumers must be installed before resources_task can admit globals.
         for task in ("scaling_task", "diagnostic_settings_task", "resources_task"):
+            if self.quiescent_snapshot() is None:
+                self.state["paused"] = False
+                self.save()
+                raise ValidationError("Writer or deployer reactivated before staging")
             task_id = self.state["tasks"][task]
             if self.config["mode"] == "caj":
                 self.mutate(
@@ -1494,6 +1659,8 @@ class Lab:
         )
 
     def resume_periodic(self) -> None:
+        self.state["paused"] = False
+        self.save()
         for task in TASKS:
             task_id = self.state["tasks"][task]
             if self.config["mode"] == "fa":
@@ -1525,8 +1692,28 @@ class Lab:
                     )
                 finally:
                     body.unlink(missing_ok=True)
-        self.state["paused"] = False
-        self.save()
+
+        def restored() -> bool:
+            for task in TASKS:
+                task_id = self.state["tasks"][task]
+                if self.config["mode"] == "fa":
+                    if self.az(["resource", "show", "--ids", task_id])["properties"]["state"] != "Running":
+                        return False
+                else:
+                    job = self.az(["rest", "--method", "get", "--url", self.rest_url(task_id, "2026-01-01")])
+                    configuration = job["properties"]["configuration"]
+                    if any(
+                        configuration.get(key) != value
+                        for key, value in self.state["task_configurations"][task].items()
+                    ):
+                        return False
+            deployer = self.state["tasks"]["deployer_task"]
+            job = self.az(["rest", "--method", "get", "--url", self.rest_url(deployer, "2026-01-01")])
+            return job["properties"]["configuration"]["triggerType"] == "Manual" and all(
+                execution["properties"]["status"] in TERMINAL for execution in self.job_executions(deployer)
+            )
+
+        self.wait(restored, self.config["deadlines"]["provision"])
 
     def capture_grants(self, phase: str) -> None:
         inventories = {}
@@ -1593,8 +1780,21 @@ class Lab:
             sub = info["subscription"]
             bucket = resources.get(sub, {}).get(self.config["region"], {})
             if not globals_expected and info["kind"] != "regional":
-                if source.lower() in bucket:
+                source_id = source.lower()
+                if any(source_id in entries for regions in resources.values() for entries in regions.values()):
                     raise ValidationError("Baseline admitted a global source")
+                if any(
+                    source_id in region.get("resources", {})
+                    for regions in assignments.values()
+                    for region in regions.values()
+                ):
+                    raise ValidationError("Baseline retains a global assignment")
+                settings = self.az(
+                    ["monitor", "diagnostic-settings", "list", "--subscription", sub, "--resource", source]
+                )
+                settings = settings.get("value", []) if isinstance(settings, dict) else settings
+                if any(setting["name"].lower() == self.state["setting_name"] for setting in settings):
+                    raise ValidationError("Baseline retains an active global export")
                 continue
             if source.lower() not in bucket:
                 return False
@@ -1694,14 +1894,19 @@ class Lab:
                 },
             )
             marker = f"{self.run_id}-{phase}-{uuid.uuid4().hex}"
+            probe_window = None
             if info["kind"] == "tm":
-                self.probes(source, info)
+                probe_window = self.probes(source, info)
                 marker = info["endpoint_name"]
             elif not self.http(info["host"], "/marker/" + marker):
                 raise ValidationError("Fixture marker request failed")
-            self.observe_blob_and_datadog(source, storage["name"], sub, marker, started_at, info["kind"] == "tm")
+            self.observe_blob_and_datadog(
+                source, storage["name"], sub, marker, started_at, info["kind"] == "tm", probe_window
+            )
 
-    def probes(self, source: str, info: dict[str, Any]) -> None:
+    def probes(self, source: str, info: dict[str, Any]) -> dict[str, str]:
+        window = {}
+
         def status(expected: str) -> bool:
             result = self.az(
                 [
@@ -1728,6 +1933,10 @@ class Lab:
             ("/missing", "Degraded"),
             ("/health", "Online"),
         ):
+            if expected == "Degraded":
+                window["down_requested_at"] = datetime.now(UTC).isoformat()
+            elif window:
+                window["up_requested_at"] = datetime.now(UTC).isoformat()
             self.mutate(
                 "Traffic Manager probe " + path,
                 source,
@@ -1750,14 +1959,23 @@ class Lab:
                 lambda expected=expected: status(expected),
                 self.config["deadlines"]["export"],
             )
+            observed_key = (
+                "down_observed_at"
+                if expected == "Degraded"
+                else ("up_observed_at" if "up_requested_at" in window else "initial_online_observed_at")
+            )
+            window[observed_key] = datetime.now(UTC).isoformat()
         self.evidence(
-            "probe-" + digest(source)[:12],
+            "probe-" + digest(source + window["up_requested_at"])[:12],
             {
                 "source": source,
+                "endpoint": info["endpoint_name"],
                 "transitions": ["Online", "Degraded", "Online"],
-                "time": datetime.now(UTC).isoformat(),
+                **window,
+                "observed_online_at": datetime.now(UTC).isoformat(),
             },
         )
+        return window
 
     def observe_blob_and_datadog(
         self,
@@ -1767,39 +1985,32 @@ class Lab:
         marker: str,
         started_at: str,
         probe: bool,
+        probe_window: dict[str, str] | None = None,
     ) -> None:
+        if probe and probe_window is None:
+            raise ValidationError("Traffic Manager delivery requires induced transition cutoffs")
         observed_statuses: set[str] = set()
+        blob_proofs: dict[str, dict[str, Any]] = {}
+        current_records: list[dict[str, str]] = []
 
         def matches(text: str) -> bool:
-            # TM profile names repeat across phases. Require this phase's unique endpoint
-            # plus both fresh health transitions, rather than accepting a DNS request.
+            nonlocal current_records
+            current_records = []
             if marker not in text:
                 return False
             if not probe:
                 return True
             try:
-                documents = []
                 decoder = json.JSONDecoder()
                 remaining = text.lstrip()
                 while remaining:
                     document, end = decoder.raw_decode(remaining)
-                    documents.extend(document.get("records", [document]) if isinstance(document, dict) else document)
+                    current_records.extend(probe_records(document, source, marker, probe_window or {}))
                     remaining = remaining[end:].lstrip()
             except ValueError:
                 return False
-            for document in documents:
-                payload = json.dumps(document).replace('\\"', '"')
-                timestamp = str(document.get("time", document.get("timestamp", "")))
-                if (
-                    not timestamp
-                    or datetime.fromisoformat(timestamp.replace("Z", "+00:00")) < datetime.fromisoformat(started_at)
-                    or marker not in payload
-                ):
-                    continue
-                for status in ("Down", "Up"):
-                    if re.search(r'"status"\s*:\s*"' + status + '"', payload, re.I):
-                        observed_statuses.add(status)
-            return observed_statuses == {"Down", "Up"}
+            observed_statuses.update(record["status"] for record in current_records)
+            return bool(current_records)
 
         def blob_arrived() -> bool:
             containers = self.az(
@@ -1862,61 +2073,73 @@ class Lab:
                             ]
                         )
                         if matches(path.read_text()):
-                            self.evidence(
-                                "blob-" + digest(marker)[:12],
-                                {
-                                    "source": source,
-                                    "account": account,
-                                    "container": container["name"],
-                                    "blob": blob["name"],
-                                    "marker": marker,
-                                    "sha256": file_digest(path),
-                                },
-                            )
-                            return True
+                            blob_proofs[digest([container["name"], blob["name"], file_digest(path)])] = {
+                                "container": container["name"],
+                                "blob": blob["name"],
+                                "sha256": file_digest(path),
+                                "records": current_records,
+                            }
+            if blob_proofs and (not probe or observed_statuses == {"Down", "Up"}):
+                self.evidence(
+                    "blob-" + digest(marker + started_at)[:12],
+                    {
+                        "source": source,
+                        "account": account,
+                        "marker": marker,
+                        "probe_window": probe_window,
+                        "proofs": list(blob_proofs.values()),
+                    },
+                )
+                return True
             return False
 
         with self.storage_auth(sub, self.config["control_plane_group"], account):
             self.wait(blob_arrived, self.config["deadlines"]["export"])
 
         def datadog_arrived() -> bool:
-            payload = {
+            payload: dict[str, Any] = {
                 "filter": {"from": started_at, "to": "now", "query": f'"{marker}"'},
                 "page": {"limit": 100},
             }
-            request = urllib.request.Request(
-                f"https://api.{self.config['datadog_site']}/api/v2/logs/events/search",
-                data=json.dumps(payload).encode(),
-                headers={
-                    "Content-Type": "application/json",
-                    "DD-API-KEY": os.environ[self.config["datadog_api_key_env"]],
-                    "DD-APPLICATION-KEY": os.environ[self.config["datadog_app_key_env"]],
-                },
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    result = json.load(response)
-            except urllib.error.HTTPError:
-                raise ValidationError("Datadog observation request failed; raw output withheld") from None
-            data = result.get("data", [])
-            if probe:
-                payloads = [json.dumps(item).replace('\\"', '"') for item in data]
-                enough = all(
-                    any(
-                        marker in item and re.search(r'"status"\s*:\s*"' + status + '"', item, re.I)
-                        for item in payloads
-                    )
-                    for status in ("Down", "Up")
-                )
+            records = []
+            event_ids = []
+            visited = set()
+            for _ in range(100):
+                result = self.datadog_search(payload)
+                for item in result["data"]:
+                    event_id = item.get("id")
+                    if not isinstance(event_id, str) or marker not in json.dumps(item):
+                        continue
+                    if probe:
+                        matched = probe_records(item, source, marker, probe_window or {})
+                        records.extend({**record, "event_id": event_id} for record in matched)
+                        if matched:
+                            event_ids.append(event_id)
+                    else:
+                        event_ids.append(event_id)
+                cursor = result.get("meta", {}).get("page", {}).get("after")
+                if not cursor:
+                    break
+                if cursor in visited:
+                    raise ValidationError("Datadog observation pagination repeated a cursor")
+                visited.add(cursor)
+                payload["page"]["cursor"] = cursor
             else:
-                enough = bool(data)
+                raise ValidationError("Datadog observation pagination did not complete")
+            enough = {record["status"] for record in records} == {"Down", "Up"} if probe else bool(event_ids)
             if enough:
                 self.evidence(
-                    "datadog-" + digest(marker)[:12],
-                    {"source": source, "marker": marker, "events": result["data"]},
+                    "datadog-" + digest(marker + started_at)[:12],
+                    {
+                        "source": source,
+                        "marker": marker,
+                        "event_ids": sorted(set(event_ids)),
+                        "records": records,
+                        "probe_window": probe_window,
+                        "observed_at": datetime.now(UTC).isoformat(),
+                    },
                 )
-                return True
-            return False
+            return enough
 
         self.wait(datadog_arrived, self.config["deadlines"]["export"])
 
@@ -1925,6 +2148,8 @@ class Lab:
         if self.state["phase"] != "baseline":
             raise ValidationError("Verify requires a completely installed baseline")
         self.delivery("baseline", globals_expected=False)
+        self.state["phase"] = "candidate-transition"
+        self.save()
         self.pause()
         self.stage_tasks("candidate")
         self.capture_grants("candidate")
@@ -1957,7 +2182,11 @@ class Lab:
             raise ValidationError("Expected an exact ARM resource ID")
         return self.cloud["endpoints"]["resourceManager"].rstrip("/") + resource_id + "?api-version=" + api_version
 
-    def deployment_tree(self, deployment_id: str, visited: set[str] | None = None) -> None:
+    def deployment_tree(
+        self, deployment_id: str, visited: set[str] | None = None, incomplete: list[str] | None = None
+    ) -> None:
+        root_walk = incomplete is None
+        incomplete = [] if incomplete is None else incomplete
         visited = set() if visited is None else visited
         if deployment_id.lower() in visited:
             return
@@ -1967,11 +2196,25 @@ class Lab:
         if deployment_id not in deployments:
             deployments.append(deployment_id)
             self.save()
+        try:
+            detail = self.az(["rest", "--method", "get", "--url", self.rest_url(deployment_id, "2022-09-01")])
+            correlation = detail["properties"].get("correlationId")
+            if correlation:
+                correlations = self.state.setdefault("deployment_correlations", [])
+                if correlation not in correlations:
+                    correlations.append(correlation)
+                    self.save()
+        except CLIError:
+            incomplete.append(deployment_id)
         url = self.rest_url(deployment_id + "/operations", "2022-09-01")
         while url:
             if not url.startswith(self.cloud["endpoints"]["resourceManager"].rstrip("/") + "/"):
                 raise ValidationError("Deployment pagination left the recorded ARM endpoint")
-            page = self.az(["rest", "--method", "get", "--url", url])
+            try:
+                page = self.az(["rest", "--method", "get", "--url", url])
+            except CLIError:
+                incomplete.append(deployment_id)
+                break
             for operation in page.get("value", []):
                 properties = operation.get("properties", {})
                 target = properties.get("targetResource", {})
@@ -1983,7 +2226,6 @@ class Lab:
                     for sub in self.config["subscriptions"]
                 ):
                     raise ValidationError("Installer operation left the recorded subscriptions")
-                # Only successful creates/updates establish cleanup provenance.
                 if (
                     properties.get("provisioningOperation") == "Create"
                     and properties.get("provisioningState") == "Succeeded"
@@ -1992,8 +2234,53 @@ class Lab:
                     targets.append(resource_id)
                     self.save()
                 if target.get("resourceType", "").lower() == "microsoft.resources/deployments":
-                    self.deployment_tree(resource_id, visited)
+                    self.deployment_tree(resource_id, visited, incomplete)
             url = page.get("nextLink")
+        if root_walk and incomplete:
+            raise ValidationError("Incomplete deployment provenance: " + ", ".join(sorted(set(incomplete))))
+
+    def group_owned(self, target: str, record: dict[str, Any]) -> bool:
+        group = self.az(["group", "show", "--subscription", target.split("/")[2], "--name", target.split("/")[-1]])
+        if not record.get("installer"):
+            return (group.get("tags") or {}).get("lfo_validation_run") == self.run_id
+        # Installer groups carry no owner tag. Verify the latest successful write
+        # against this run's actual nested deployment correlations before touching them.
+        starts = [
+            operation["started"]
+            for operation in self.state["operations"]
+            if operation["target"] == self.state.get("root_deployment")
+        ]
+        if not starts:
+            return False
+        events = self.az(
+            [
+                "monitor",
+                "activity-log",
+                "list",
+                "--subscription",
+                target.split("/")[2],
+                "--resource-id",
+                target,
+                "--start-time",
+                min(starts),
+                "--max-events",
+                "1000",
+            ]
+        )
+        if len(events) >= 1000:
+            raise ValidationError("Current group ownership history may be truncated")
+        writes = [
+            event
+            for event in events
+            if event.get("resourceId", "").lower() == target.lower()
+            and event.get("operationName", {}).get("value", "").lower()
+            == "microsoft.resources/subscriptions/resourcegroups/write"
+            and event.get("status", {}).get("value") == "Succeeded"
+        ]
+        if not writes:
+            return False
+        latest = max(writes, key=lambda event: event["eventTimestamp"])
+        return latest.get("correlationId") in self.state.get("deployment_correlations", [])
 
     def reconcile_group_create(self, target: str, record: dict[str, Any]) -> bool:
         if record["confirmed"]:
@@ -2082,16 +2369,31 @@ class Lab:
                         in TERMINAL,
                         max(1, int(deadline - time.monotonic())),
                     )
+            incomplete = None
             try:
                 self.deployment_tree(root)
-            except CLIError as exc:
-                if exc.category != "not-found":
-                    raise
+            except ValidationError as exc:
+                incomplete = str(exc)
             current = set(self.state.get("deployments", []))
             if current == previous:
+                if incomplete:
+                    raise ValidationError(incomplete)
+                self.state["deployment_reconciled"] = True
+                self.save()
                 return
             previous = current
         raise ValidationError("Nested ARM deployments did not reach a stable terminal boundary")
+
+    def resolve_absent_grant(self, target: str) -> None:
+        for operation in self.state["operations"]:
+            if (
+                operation["target"].lower() == target.lower()
+                and operation["label"] in {"delete owned assignment", "delete owned custom role"}
+                and operation["status"] in {"intent", "uncertain"}
+            ):
+                operation["status"] = "resolved-by-absence"
+                operation["finished"] = datetime.now(UTC).isoformat()
+        self.save()
 
     def delete_grants(self) -> None:
         targets = self.state.get("deployment_targets", [])
@@ -2102,10 +2404,19 @@ class Lab:
             for kind in ("grants", "roles")
             for item in inventory[kind]
         }
+        existing_guids = {
+            (kind, item["id"].rsplit("/", 1)[-1].lower())
+            for inventory in baseline.values()
+            for kind in ("grants", "roles")
+            for item in inventory[kind]
+        }
         grants = [t for t in targets if "/providers/microsoft.authorization/roleassignments/" in t.lower()]
         roles = [t for t in targets if "/providers/microsoft.authorization/roledefinitions/" in t.lower()]
         for target in [*grants, *roles]:
-            if target.lower() in existing:
+            if (
+                target.lower() in existing
+                or ("roles" if target in roles else "grants", target.rsplit("/", 1)[-1].lower()) in existing_guids
+            ):
                 raise ValidationError("Refusing to delete a grant/role that predates this lab")
             try:
                 record = self.az(
@@ -2119,6 +2430,7 @@ class Lab:
                 )
             except CLIError as exc:
                 if exc.category == "not-found":
+                    self.resolve_absent_grant(target)
                     continue
                 raise
             props = record["properties"]
@@ -2206,12 +2518,184 @@ class Lab:
                 )
             except CLIError as exc:
                 if exc.category == "not-found":
+                    self.resolve_absent_grant(target)
                     continue
                 raise
             raise ValidationError("Deleted grant/role is still present")
 
+    def audit_residuals(self) -> list[dict[str, str]]:
+        if not self.state.get("root_deployment"):
+            return []  # No LFO installer/runtime ever had authority to create these effects.
+        control_plane_id = self.state.get("control_plane_id")
+        if not control_plane_id:
+            return [
+                {
+                    "id": self.state["root_deployment"],
+                    "status": "unknown",
+                    "reason": "Missing installed ownership identifier; cannot complete independent RBAC/setting scan",
+                }
+            ]
+        constants = ast.parse((Path(__file__).resolve().parents[1] / "control_plane/tasks/constants.py").read_text())
+        declarations = {
+            node.target.id: node.value
+            for node in constants.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        }
+        unnested = declarations["UNNESTED_VALID_RESOURCE_TYPES"]
+        if not isinstance(unnested, ast.Call):
+            raise ValidationError("Cannot derive supported source inventory from product constants")
+        supported = set(ast.literal_eval(unnested.args[0]))
+        nested_node = declarations["NESTED_VALID_RESOURCE_TYPES"]
+        if not isinstance(nested_node, ast.Dict):
+            raise ValidationError("Cannot derive supported nested source inventory")
+        nested = ast.literal_eval(nested_node)
+        supported.update(nested)
+        residuals = []
+        scanned = 0
+        metadata = {}
+        baseline = self.state["evidence"]["preflight"]["inventories"]
+        for sub in self.config["subscriptions"]:
+            prior = {entry["id"].lower() for key in ("grants", "roles") for entry in baseline[sub][key]}
+            assignments = self.az(
+                [
+                    "role",
+                    "assignment",
+                    "list",
+                    "--all",
+                    "--include-inherited",
+                    "--fill-principal-name",
+                    "false",
+                    "--fill-role-definition-name",
+                    "false",
+                    "--subscription",
+                    sub,
+                ]
+            )
+            definitions = self.az(["role", "definition", "list", "--subscription", sub])
+            for assignment in assignments:
+                if (
+                    assignment["id"].lower() not in prior
+                    and assignment.get("description") == "ddlfo" + control_plane_id
+                ):
+                    residuals.append(
+                        {
+                            "id": assignment["id"],
+                            "status": "retained",
+                            "reason": "Independent inventory found an owned assignment",
+                        }
+                    )
+            for definition in definitions:
+                if (
+                    definition["id"].lower() not in prior
+                    and definition.get("roleName") == "ContainerAppStartRole" + control_plane_id
+                ):
+                    residuals.append(
+                        {
+                            "id": definition["id"],
+                            "status": "retained",
+                            "reason": "Independent inventory found an owned role",
+                        }
+                    )
+            resources = self.az(["resource", "list", "--subscription", sub])
+            sources = {}
+            for resource in resources:
+                kind = resource["type"].lower()
+                if kind not in supported:
+                    continue
+                sources[resource["id"].lower()] = resource["id"]
+                for child in nested.get(kind, []):
+                    if kind == "microsoft.storage/storageaccounts":
+                        source = resource["id"] + "/" + child + "/default"
+                        sources[source.lower()] = source
+                        continue
+                    if kind == "microsoft.cdn/profiles" and resource.get("sku", {}).get("name") in {
+                        "Standard_AzureFrontDoor",
+                        "Premium_AzureFrontDoor",
+                    }:
+                        continue  # These SKUs have no legacy CDN endpoints collection.
+                    namespace, parent_type = kind.split("/", 1)
+                    if namespace not in metadata:
+                        provider = self.az(["provider", "show", "--namespace", namespace, "--subscription", sub])
+                        metadata[namespace] = {
+                            entry["resourceType"].lower(): entry for entry in provider["resourceTypes"]
+                        }
+                    entry = metadata[namespace].get(parent_type + "/" + child)
+                    if not entry:
+                        raise ValidationError("Missing nested-source API metadata; independent scan incomplete")
+                    versions = [version for version in entry["apiVersions"] if "preview" not in version.lower()]
+                    version = entry.get("defaultApiVersion") or (
+                        sorted(versions, reverse=True)[0] if versions else None
+                    )
+                    if not version:
+                        raise ValidationError("Missing nested-source API version; independent scan incomplete")
+                    url = self.rest_url(resource["id"] + "/" + child, version)
+                    visited = set()
+                    while url:
+                        if (
+                            not url.startswith(self.cloud["endpoints"]["resourceManager"].rstrip("/") + "/")
+                            or url in visited
+                        ):
+                            raise ValidationError("Invalid source-inventory pagination")
+                        visited.add(url)
+                        page = self.az(["rest", "--method", "get", "--url", url])
+                        for item in page["value"]:
+                            if not item["id"].lower().startswith(resource["id"].lower() + "/"):
+                                raise ValidationError("Nested source inventory left its parent")
+                            sources[item["id"].lower()] = item["id"]
+                        url = page.get("nextLink")
+            for source in sources.values():
+                try:
+                    settings = self.az(
+                        ["monitor", "diagnostic-settings", "list", "--subscription", sub, "--resource", source]
+                    )
+                except CLIError as exc:
+                    if exc.category == "not-found":
+                        continue
+                    raise
+                settings = settings.get("value", []) if isinstance(settings, dict) else settings
+                scanned += 1
+                for setting in settings:
+                    if setting["name"].lower() == self.state["setting_name"]:
+                        residuals.append(
+                            {
+                                "id": source,
+                                "status": "retained",
+                                "reason": "Independent scan found an exact-name owned diagnostic setting",
+                            }
+                        )
+        self.evidence(
+            "independent-residual-scan",
+            {
+                "subscriptions": self.config["subscriptions"],
+                "sources_scanned": scanned,
+                "complete": True,
+                "owned_residual_count": len(residuals),
+            },
+        )
+        return residuals
+
     def down(self) -> None:
         self.context()
+        if self.state["phase"] == "disposed":
+            residuals = []
+            for target in self.group_ids():
+                try:
+                    if self.exists(target):
+                        residuals.append(
+                            {
+                                "id": target,
+                                "status": "foreign-or-replacement",
+                                "reason": "Name was reused after verified disposal; no mutation attempted",
+                            }
+                        )
+                except ValidationError:
+                    residuals.append({"id": target, "status": "unknown", "reason": "Disposed target could not be read"})
+            atomic_json(self.root / "residuals.json", residuals)
+            if residuals:
+                raise ValidationError(
+                    "Disposed lab names are present or unknown; replacement resources were not changed"
+                )
+            return
         # Clean up any secret parameter files left by SIGKILL before reading more state.
         for pattern in (".parameters-*", ".job-patch.json"):
             for path in self.root.glob(pattern):
@@ -2247,6 +2731,23 @@ class Lab:
             record = self.state["groups"].get(target)
             try:
                 if not self.exists(target):
+                    if (
+                        record is not None
+                        and not record["confirmed"]
+                        and any(
+                            operation["target"] == target
+                            and operation["label"] == "create fixture group"
+                            and operation["status"] in {"intent", "uncertain"}
+                            for operation in self.state["operations"]
+                        )
+                    ):
+                        residuals.append(
+                            {
+                                "id": target,
+                                "status": "pending",
+                                "reason": "Uncertain create has no terminal no-effect proof",
+                            }
+                        )
                     continue
                 confirmed = (
                     record is not None
@@ -2257,6 +2758,8 @@ class Lab:
                         or self.reconcile_group_create(target, record)
                     )
                 )
+                if confirmed and not self.group_owned(target, record):
+                    confirmed = False
                 if not confirmed:
                     residuals.append(
                         {
@@ -2295,6 +2798,18 @@ class Lab:
                 )
             except ValidationError as exc:
                 residuals.append({"id": target, "status": "unknown", "reason": str(exc)})
+        # Independently verify effects beyond the deployment-operation target list.
+        if not residuals:
+            try:
+                residuals.extend(self.audit_residuals())
+            except (ValidationError, KeyError, TypeError, SyntaxError, ValueError, OSError):
+                residuals.append(
+                    {
+                        "id": self.state.get("root_deployment", ""),
+                        "status": "unknown",
+                        "reason": "Independent source/RBAC inventory could not complete",
+                    }
+                )
         # Delete metadata only after effects have been reconciled and disposed.
         if not residuals:
             for deployment in reversed(self.state.get("deployments", [])):
@@ -2332,8 +2847,27 @@ class Lab:
         if not residuals:
             for operation in self.state["operations"]:
                 if operation["status"] in {"intent", "uncertain"}:
-                    # A disposed target is now authoritative evidence for a lost create response.
-                    operation["status"] = "resolved-by-disposal"
+                    disposed_scope = any(
+                        record.get("confirmed")
+                        and (
+                            operation["target"].lower() == group.lower()
+                            or operation["target"].lower().startswith(group.lower() + "/")
+                        )
+                        for group, record in self.state["groups"].items()
+                    )
+                    deployment_terminal = self.state.get("deployment_reconciled") and operation[
+                        "target"
+                    ] in self.state.get("deployments", [])
+                    if disposed_scope or deployment_terminal:
+                        operation["status"] = "resolved-by-disposal"
+                    else:
+                        residuals.append(
+                            {
+                                "id": operation["target"],
+                                "status": "pending",
+                                "reason": "Mutation lacks terminal reconciliation evidence",
+                            }
+                        )
         atomic_json(self.root / "residuals.json", residuals)
         self.state["phase"] = "cleanup-failed" if residuals else "disposed"
         self.save()
@@ -2368,6 +2902,8 @@ def main(argv: list[str] | None = None) -> int:
         with locked_run(args.run_dir):
             lab = Lab(args.run_dir, config)
             if args.command == "run":
+                if lab.state["phase"] not in {"new", "preflight"}:
+                    raise ValidationError("Run requires a new lab; use verify or explicit down for an existing lab")
                 try:
                     lab.up()
                     lab.verify()
