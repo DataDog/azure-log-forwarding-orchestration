@@ -101,7 +101,7 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 			}
 			// Azure occasionally emits a line that is not valid JSON, for example an unquoted base64
 			// `properties` value. Returning the error would end the run at this line and drop it, so
-			// forward the line as-is with whatever metadata can be salvaged from it.
+			// forward the line as-is, using its own timestamp when it can be read.
 			log.WithError(err).WithField("blob", blob.Name).Warn("Unable to parse log as JSON; forwarding it unparsed")
 			currLog = salvageAzureLog(logBytes)
 		}
@@ -122,32 +122,18 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 	return currLog.ToLog(scrubber)
 }
 
-var salvageKeyPatterns = map[string]*regexp.Regexp{
-	"time":       salvageKeyPattern("time"),
-	"resourceId": salvageKeyPattern("resourceId"),
-	"category":   salvageKeyPattern("category"),
-}
+var salvageTimePattern = regexp.MustCompile(`"time"\s*:\s*"([^"\\]*)"`)
 
-func salvageKeyPattern(key string) *regexp.Regexp {
-	return regexp.MustCompile(`"` + key + `"\s*:\s*"([^"\\]*)"`)
-}
-
-// salvageAzureLog reads the top-level string fields we rely on from a line that is not valid JSON.
-// Fields that are missing or unparseable are left empty, and callers fall back to the blob's values.
+// salvageAzureLog reads the timestamp from a line that is not valid JSON. If it is missing or unparseable the
+// time is left zero, and NewLog falls back to the blob's last modified time. The resource ID comes from the
+// blob name, which is the same resource.
 func salvageAzureLog(logBytes []byte) azureLog {
 	var salvaged azureLog
-	field := func(key string) string {
-		if match := salvageKeyPatterns[key].FindSubmatch(logBytes); match != nil {
-			return string(match[1])
+	if match := salvageTimePattern.FindSubmatch(logBytes); match != nil {
+		if parsed, err := parseTime(string(match[1])); err == nil {
+			salvaged.Time = AzureLogTime(parsed)
 		}
-		return ""
 	}
-
-	if parsed, err := parseTime(field("time")); err == nil {
-		salvaged.Time = AzureLogTime(parsed)
-	}
-	salvaged.ResourceIdLower = field("resourceId")
-	salvaged.Category = field("category")
 	return salvaged
 }
 

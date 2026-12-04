@@ -555,9 +555,11 @@ func TestParseUnparseableLogs(t *testing.T) {
 		// GIVEN
 		lines := []string{validLog(1, 200), unquotedPropertiesLog, validLog(2, 200), wholeLineBase64, validLog(3, 200)}
 		data := []byte(strings.Join(lines, "\n") + "\n")
+		blob := newBlob(agwResourceId, agwContainer)
+		blob.LastModified = time.Date(2026, 12, 2, 15, 59, 0, 0, time.UTC)
 
 		// WHEN
-		parsedLogsIter, totalBytes, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), newBlob(agwResourceId, agwContainer), MockScrubber(t, data))
+		parsedLogsIter, totalBytes, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), blob, MockScrubber(t, data))
 		require.NoError(t, err)
 
 		var got []*logs.Log
@@ -575,16 +577,15 @@ func TestParseUnparseableLogs(t *testing.T) {
 			assert.Equal(t, int64(len(line)+1), got[i].ScrubbedByteSize)
 		}
 
-		// Metadata is salvaged from the unparseable line.
+		// The unparseable line keeps its own timestamp, and the resource comes from the blob name.
 		unquoted := got[1]
-		assert.Equal(t, "ApplicationGatewayAccessLog", unquoted.Category)
 		assert.Equal(t, time.Date(2026, 12, 2, 15, 0, 5, 0, time.UTC), unquoted.Time)
-		assert.Equal(t, strings.ToLower(agwResourceId), strings.ToLower(unquoted.ResourceId))
+		assert.NotEmpty(t, unquoted.ResourceId)
 		assert.Equal(t, "Informational", unquoted.Level)
 
-		// Nothing can be salvaged from a whole-line base64 record, so it falls back to the blob's resource and time.
+		// A whole-line base64 record has no timestamp to read, so it falls back to the blob's last modified time.
 		wholeLine := got[3]
-		assert.Equal(t, "", wholeLine.Category)
+		assert.True(t, wholeLine.Time.Equal(blob.LastModified))
 		assert.NotEmpty(t, wholeLine.ResourceId)
 	})
 
