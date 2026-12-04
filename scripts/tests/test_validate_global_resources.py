@@ -655,6 +655,58 @@ class TestLab(unittest.TestCase):
         self.assertNotIn("BOOTSTRAP_LOG_TOKEN_CANARY", self.lab.path.read_text())
         self.assertEqual(self.lab.state["operations"], [])
 
+    def test_final_bootstrap_combines_a_retired_captured_execution_with_a_later_console_read(self):
+        for outcome in ("complete", "unavailable", "conflicting-code", "incomplete"):
+            with self.subTest(outcome=outcome):
+                job, executions, _, _ = self.live_bootstrap_fixture()
+                payload = (
+                    json.dumps({"Log": "/app/tasks/container_app_jobs_deployer_task.py in get_public_manifests"})
+                    + "\n"
+                    + json.dumps({"Log": "AuthorizationPermissionMismatch"})
+                    + "\n"
+                ).encode()
+                with patch.object(
+                    validation.urllib.request, "urlopen", return_value=contextlib.nullcontext(io.BytesIO(payload))
+                ):
+                    self.lab.observe_bootstrap_progress("baseline")
+                live = self.lab.state["evidence"]["bootstrap-live-console-baseline"]
+                executions[0]["properties"]["status"] = "Failed"
+                later = copy.deepcopy(executions[0])
+                later["name"] += "-later"
+                later["properties"]["detailedStatus"] = {"replicas": [{"name": later["name"] + "-replica"}]}
+                executions.append(later)
+                sample = copy.deepcopy(live["samples"][0])
+                sample.update(execution=later["name"], replica=later["name"] + "-replica", execution_status="Failed")
+                if outcome == "conflicting-code":
+                    sample["error_codes"] = ["AuthorizationFailed"]
+                    sample["manifest_permission_denial_witness"] = False
+                additional = {
+                    "available": outcome != "unavailable",
+                    "artifact_permission_denial_observed": False,
+                    "samples": [] if outcome in {"unavailable", "incomplete"} else [sample],
+                }
+                self.lab.state["paused"] = True
+
+                def read_missing(
+                    observed_job, selected, store, expected_job=job, expected_later=later, response=additional
+                ):
+                    self.assertEqual(observed_job, expected_job)
+                    self.assertEqual(
+                        selected, [expected_later], "Already captured retired pods must not be fetched again"
+                    )
+                    return response
+
+                with patch.object(self.lab, "read_bootstrap_console", side_effect=read_missing) as read:
+                    self.lab.capture_bootstrap_console("baseline", job, executions)
+                read.assert_called_once()
+                proof = self.lab.state["evidence"]["bootstrap-console-baseline"]
+                self.assertEqual(proof["available"], outcome in {"complete", "conflicting-code"})
+                self.assertEqual(proof["artifact_permission_denial_observed"], outcome == "complete")
+                if outcome in {"complete", "conflicting-code"}:
+                    self.assertEqual(
+                        {item["execution"] for item in proof["samples"]}, {item["name"] for item in executions}
+                    )
+
     def test_live_bootstrap_samples_cannot_be_reused_after_scope_source_or_execution_drift(self):
         job, executions, _, _ = self.live_bootstrap_fixture()
         payload = json.dumps(

@@ -1992,6 +1992,7 @@ class Lab:
         }
         execution_map = {item["name"]: item for item in executions}
         samples = live.get("samples", [])
+        sampled_executions = {sample["execution"] for sample in samples}
         recorded_replicas = {}
         for item in executions:
             details = item["properties"].get("detailedStatus")
@@ -2008,7 +2009,7 @@ class Lab:
         if (
             samples
             and all(live.get(field) == value for field, value in expected_scope.items())
-            and {sample["execution"] for sample in samples} == set(execution_map)
+            and sampled_executions <= set(execution_map)
             and all(sample["replica"].startswith(sample["execution"] + "-") for sample in samples)
             and all(
                 not recorded_replicas[sample["execution"]]
@@ -2018,6 +2019,22 @@ class Lab:
             and all(item["properties"]["status"] in TERMINAL for item in executions)
         ):
             proof = json.loads(json.dumps(live))
+            missing = [item for item in executions if item["name"] not in sampled_executions]
+            if missing:
+                additional = self.read_bootstrap_console(job, missing, artifacts["artifact_store"])
+                if additional.get("available") is not True:
+                    self.evidence(key, additional)
+                    return
+                proof["samples"].extend(additional["samples"])
+                proof["completion_read_sha256"] = digest(additional)
+                if {sample["execution"] for sample in proof["samples"]} != set(execution_map):
+                    proof.update(
+                        available=False,
+                        artifact_permission_denial_observed=False,
+                        reason="incomplete_final_execution_coverage",
+                    )
+                    self.evidence(key, proof)
+                    return
             for sample in proof["samples"]:
                 sample["captured_execution_status"] = sample["execution_status"]
                 sample["execution_status"] = execution_map[sample["execution"]]["properties"]["status"]
