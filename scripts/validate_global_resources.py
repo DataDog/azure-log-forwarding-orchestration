@@ -66,6 +66,15 @@ def file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def buffer_source_id(name: str) -> str:
+    # Match the hourly path consumed by forwarder/internal/storage/blobs.go.
+    return (
+        name[11:-37].lower()
+        if re.fullmatch(r"resourceId=/.+/y=\d{4}/m=\d{2}/d=\d{2}/h=\d{2}/m=\d{2}/PT1H\.json", name, re.I)
+        else ""
+    )
+
+
 def redact(value: Any) -> Any:
     if isinstance(value, dict):
         secret_value = bool(SECRET_KEYS.search(str(value.get("name", ""))))
@@ -707,9 +716,9 @@ class Lab:
         self.context()
         if self.state["phase"] not in {"new", "preflight"}:
             raise ValidationError("Use down to reconcile an existing lab before another up")
-        if self.config["scenario"] != "upgrade":
+        if self.config["scenario"] not in {"upgrade", "recovery"}:
             raise ValidationError(
-                "Fresh-state and recovery automation are not validated. Follow the release runbook; this tool currently executes the preserved-state upgrade cell only."
+                "Fresh-state reset automation is not validated. Follow the release runbook; use upgrade or recovery for preserved-state rehearsals."
             )
         if not self.config["release_owner"] or self.config["release_owner"].startswith("SET_"):
             raise ValidationError("Name the executing release owner before cloud writes")
@@ -3070,8 +3079,10 @@ class Lab:
         # A successful delivery is necessary but insufficient for the full release matrix.
         self.state["phase"] = "delivery-observed"
         self.save()
+        if self.config["scenario"] == "recovery":
+            self.recover()
         raise ValidationError(
-            "Delivery observed; fresh-state replay, recovery drain, and artifact/runtime identity proofs still require the release runbook. Full acceptance remains gated."
+            "Scenario observations recorded; full artifact/runtime identity, QA and release-matrix acceptance remain gated."
         )
 
     def rest_url(self, resource_id: str, api_version: str) -> str:
@@ -3927,12 +3938,7 @@ class Lab:
 
             def preserved(key: tuple[str, str, str]) -> bool:
                 storage, _, blob = key
-                source = (
-                    blob[11:-37].lower()
-                    if re.fullmatch(r"resourceId=/.+/y=\d{4}/m=\d{2}/d=\d{2}/h=\d{2}/m=\d{2}/PT1H\.json", blob, re.I)
-                    else ""
-                )
-                return protected_regional.get(source) == storage
+                return protected_regional.get(buffer_source_id(blob)) == storage
 
             quiet_since: float | None = None
             previous = None
@@ -4110,6 +4116,148 @@ class Lab:
             final["accepted_at"] = datetime.now(UTC).isoformat()
             self.evidence("drain-accepted", final)
         return final
+
+    def require_retained_drain(self, proof: dict[str, Any]) -> None:
+        """Fence the first destructive scaler against writes since the accepted drain observation."""
+        if self.state["evidence"].get("drain-accepted") != proof:
+            raise ValidationError("Recovery requires its current accepted drain evidence")
+        old_accounts = {account["storage_id"].lower(): account for account in proof["observation"]["accounts"]}
+        preserved = {
+            route["source"].lower(): route["storage_id"].lower() for route in proof["preserved_regional_routes"]
+        }
+        cutoffs = {
+            (row["storage_id"].lower(), row["container"], row["blob"]): row["bytes"]
+            for row in proof["regional_cutoff_bytes"]
+        }
+        current = self.observe_buffers("recovery-prescale")
+        if {account["storage_id"].lower() for account in current["accounts"]} != old_accounts.keys():
+            raise ValidationError("Destinations changed after drain; retain destinations")
+        for account in current["accounts"]:
+            storage = account["storage_id"].lower()
+            before = {(row["container"], row["blob"]): row for row in old_accounts[storage]["blobs"]}
+            after = {(row["container"], row["blob"]): row for row in account["blobs"]}
+            if before.keys() - after.keys():
+                raise ValidationError("A previously drained input disappeared; retain destinations")
+            for key, row in after.items():
+                if preserved.get(buffer_source_id(row["blob"])) == storage:
+                    if row["cursor"] < cutoffs.get((storage, *key), 0):
+                        raise ValidationError("A preserved regional cursor fell behind its cutoff")
+                    continue
+                prior = before.get(key)
+                if (
+                    prior is None
+                    or {key: value for key, value in row.items() if key != "cursor"}
+                    != {key: value for key, value in prior.items() if key != "cursor"}
+                    or row["cursor"] != row["bytes"]
+                ):
+                    raise ValidationError("Global or unclassified input changed after drain; retain destinations")
+            executions = account["executions"]
+            if (
+                not account["stable_blobs"]
+                or not account["stable_executions"]
+                or account["deadletter_count"]
+                or not executions
+                or any(item["status"] not in TERMINAL for item in executions)
+            ):
+                raise ValidationError("Forwarding changed after drain; retain destinations")
+            latest = max(executions, key=lambda item: datetime.fromisoformat(item["started_at"]))
+            prior_start = max(
+                datetime.fromisoformat(item["started_at"]) for item in old_accounts[storage]["executions"]
+            )
+            if latest["status"] != "Succeeded" or datetime.fromisoformat(latest["started_at"]) < prior_start:
+                raise ValidationError("Latest forwarding execution did not succeed; retain destinations")
+
+    def recover(self) -> None:
+        if self.config["scenario"] != "recovery" or "recovery" not in self.config:
+            raise ValidationError("Recovery requires an explicitly configured immutable recovery artifact")
+        if self.state["phase"] != "delivery-observed":
+            raise ValidationError("Recovery requires the complete candidate and late-source delivery rehearsal")
+        self.state["phase"] = "recovery-transition"
+        self.save()
+        self.pause()
+        self.stage_tasks("recovery")
+        self.capture_grants("recovery-before")
+        plan = self.stop_feature_exports()
+        drain = self.drain_feature_buffers()
+        with self.cleanup_hold("recovery", "Completion-gated recovery has not finished"):
+            before = self.cache("assignments.json")
+            regional = {
+                source.lower(): (
+                    info["subscription"],
+                    before.get(info["subscription"], {})
+                    .get(self.config["region"], {})
+                    .get("resources", {})
+                    .get(source.lower()),
+                )
+                for source, info in self.state["sources"].items()
+                if info["kind"] == "regional"
+            }
+            if not regional or any(config_id is None for _, config_id in regional.values()):
+                raise ValidationError("Regional assignment provenance is required before recovery scaling")
+            global_ids = {
+                item["source_id"].lower()
+                for item in plan["snapshot"]["sources"]
+                if item["location"].lower() == "global"
+            }
+
+            def cache_has_no_globals(name: str) -> dict[str, Any]:
+                cache = self.cache(name)
+                for regions in cache.values():
+                    for region, entries in regions.items():
+                        if region.lower() == "global" or global_ids.intersection(
+                            entries if name == "resources.json" else entries.get("resources", {})
+                        ):
+                            raise ValidationError("Recovery retains global IDs or a global region in " + name)
+                self.evidence("recovery-" + name, cache)
+                return cache
+
+            self.run_task_once("resources_task", "recovery-discovery")
+            resources = cache_has_no_globals("resources.json")
+            if any(
+                resources.get(sub, {}).get(self.config["region"], {}).get(source, {}).get("include") is not True
+                for source, (sub, _) in regional.items()
+            ):
+                raise ValidationError("Recovery discovery lost the included regional control")
+            snapshot = self.capture_exports("recovery-prescale")
+            if snapshot.get("complete") is not True or any(
+                item["location"].lower() == "global" and item["current"] != item["before"]
+                for item in snapshot["sources"]
+            ):
+                raise ValidationError("Recovery export inventory is incomplete or has dangling feature exports")
+            if set(self.state.get("cleanup_holds", {})) - {"recovery", "preserved-regional-routes"}:
+                raise ValidationError("Unresolved export or drain hold prevents recovery scaling")
+            if any(
+                not self.http(info["host"], "/health")
+                for info in self.state["sources"].values()
+                if info["kind"] == "regional"
+            ):
+                raise ValidationError("Regional control is unhealthy before recovery scaling")
+            self.require_retained_drain(drain)
+            self.run_task_once("scaling_task", "recovery-scaling-first")
+            self.run_task_once("scaling_task", "recovery-scaling-second")
+            assignments = cache_has_no_globals("assignments.json")
+            if any(
+                assignments.get(sub, {}).get(self.config["region"], {}).get("resources", {}).get(source) != config_id
+                for source, (sub, config_id) in regional.items()
+            ):
+                raise ValidationError("Recovery changed an existing regional assignment")
+            # Diagnostics defaults a missing resource-cache entry to included. Both cache barriers
+            # must pass before its first post-recovery execution.
+            self.run_task_once("diagnostic_settings_task", "recovery-diagnostics")
+            self.delivery("recovery", globals_expected=False)
+            self.capture_grants("recovery-after")
+            self.evidence(
+                "recovery-observed",
+                {
+                    "completed_at": datetime.now(UTC).isoformat(),
+                    "discovery_then_scaling_then_diagnostics": True,
+                    "regional_assignments_preserved": True,
+                    "schedules_resumed": False,
+                    "qa_artifact_identity_still_required": True,
+                },
+            )
+            self.state["phase"] = "recovery-observed"
+            self.save()
 
     def audit_residuals(self) -> list[dict[str, str]]:
         if not self.state.get("root_deployment"):

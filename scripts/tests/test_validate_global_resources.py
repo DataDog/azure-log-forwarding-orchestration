@@ -868,10 +868,9 @@ class TestLab(unittest.TestCase):
         self.assertEqual(self.lab.state["operations"], [])
 
     def test_unvalidated_scenarios_fail_before_writes(self):
-        for scenario in ("fresh", "recovery"):
-            self.lab.config["scenario"] = scenario
-            with self.assertRaisesRegex(validation.ValidationError, "not validated"):
-                self.lab.preflight()
+        self.lab.config["scenario"] = "fresh"
+        with self.assertRaisesRegex(validation.ValidationError, "not validated"):
+            self.lab.preflight()
         self.assertEqual(self.lab.state["operations"], [])
 
     def test_cannot_stage_with_active_writers(self):
@@ -1283,6 +1282,16 @@ class TestLab(unittest.TestCase):
         self.assertGreater(proof["observation"]["accounts"][0]["pending_bytes"], 0)
         self.assertEqual(set(self.lab.state["cleanup_holds"]), {"preserved-regional-routes"})
         self.assertIn("drain-accepted", self.lab.state["evidence"])
+        self.lab.require_retained_drain(proof)
+
+        def late_global_write(label):
+            observation = observe(label)
+            observation["accounts"][0]["blobs"][0]["bytes"] += 1
+            return observation
+
+        self.lab.observe_buffers = late_global_write
+        with self.assertRaisesRegex(validation.ValidationError, "input changed after drain"):
+            self.lab.require_retained_drain(proof)
 
     def test_drain_never_treats_disappearing_or_regressing_data_as_acknowledged(self):
         (_, source), _, snapshot = self.export_stop_fixture()
@@ -1387,6 +1396,109 @@ class TestLab(unittest.TestCase):
         self.assertIn("export-drain", self.lab.state["cleanup_holds"])
         self.assertEqual(self.lab.state["operations"], [])
         self.assertNotIn("drain-accepted", self.lab.state["evidence"])
+
+    def recovery_fixture(self, fault):
+        config = copy.deepcopy(self.config)
+        config.update(scenario="recovery", recovery=copy.deepcopy(config["baseline"]))
+        root = self.root / ("recovery-" + fault)
+        root.mkdir(mode=0o700)
+        self.lab = validation.Lab(root, config, FakeAzure(config))
+        (regional, global_source), _, snapshot = self.export_stop_fixture()
+        self.lab.state["sources"] = {
+            regional: {"kind": "regional", "subscription": self.lab.sub_a, "host": "control.invalid"},
+            global_source: {"kind": "tm", "subscription": self.lab.sub_b},
+        }
+        self.lab.state["phase"] = "delivery-observed"
+        plan = {"snapshot": copy.deepcopy(snapshot), "complete": True}
+        snapshot["sources"][1]["current"] = None
+        events = []
+        discovered, scaled = False, False
+
+        def run(task, label):
+            nonlocal discovered, scaled
+            events.append(label)
+            if task == "resources_task":
+                discovered = True
+            if task == "scaling_task":
+                scaled = True
+
+        def cache(name):
+            if name == "resources.json":
+                result: dict[str, Any] = {
+                    self.lab.sub_a: {self.config["region"]: {regional.lower(): {"include": True}}}
+                }
+                if not discovered or fault == "resources":
+                    result.setdefault(self.lab.sub_b, {}).setdefault(self.config["region"], {})[
+                        global_source.lower()
+                    ] = {"include": True}
+                return result
+            result = {
+                self.lab.sub_a: {
+                    self.config["region"]: {
+                        "resources": {regional.lower(): "changed" if scaled and fault == "regional" else "111111111111"}
+                    }
+                }
+            }
+            if not scaled or fault == "assignments":
+                result.setdefault(self.lab.sub_b, {}).setdefault(self.config["region"], {}).setdefault("resources", {})[
+                    global_source.lower()
+                ] = "222222222222"
+            return result
+
+        def retained(proof):
+            events.append("drain-recheck")
+            if fault == "drain":
+                raise validation.ValidationError("Late global write after drain")
+
+        self.lab.pause = Mock(side_effect=lambda: events.append("pause"))
+        self.lab.stage_tasks = Mock(side_effect=lambda phase: events.append("stage-" + phase))
+        self.lab.capture_grants = Mock()
+        self.lab.stop_feature_exports = Mock(side_effect=lambda: events.append("stop-exports") or plan)
+        self.lab.drain_feature_buffers = Mock(side_effect=lambda: events.append("drain") or {})
+        self.lab.require_retained_drain = retained
+        self.lab.http = Mock(side_effect=lambda host, path: events.append("regional-health") or True)
+        self.lab.run_task_once = run
+        self.lab.cache = cache
+        self.lab.delivery = Mock(side_effect=lambda phase, globals_expected: events.append("delivery-" + phase))
+        return events
+
+    def test_recovery_waits_for_cache_barriers_and_preserves_regional_assignments(self):
+        events = self.recovery_fixture("success")
+        self.lab.recover()
+        self.assertEqual(
+            events,
+            [
+                "pause",
+                "stage-recovery",
+                "stop-exports",
+                "drain",
+                "recovery-discovery",
+                "regional-health",
+                "drain-recheck",
+                "recovery-scaling-first",
+                "recovery-scaling-second",
+                "recovery-diagnostics",
+                "delivery-recovery",
+            ],
+        )
+        self.assertEqual(self.lab.state["phase"], "recovery-observed")
+        self.assertNotIn("cleanup_holds", self.lab.state)
+        self.assertFalse(self.lab.state["evidence"]["recovery-observed"]["schedules_resumed"])
+
+    def test_recovery_blocks_scaling_or_diagnostics_on_stale_state_or_late_writes(self):
+        for fault, forbidden, reason in (
+            ("resources", "recovery-scaling-first", "retains global"),
+            ("drain", "recovery-scaling-first", "Late global write"),
+            ("assignments", "recovery-diagnostics", "retains global"),
+            ("regional", "recovery-diagnostics", "changed an existing regional assignment"),
+        ):
+            with self.subTest(fault=fault):
+                events = self.recovery_fixture(fault)
+                with self.assertRaisesRegex(validation.ValidationError, reason):
+                    self.lab.recover()
+                self.assertNotIn(forbidden, events)
+                self.assertEqual(self.lab.state["phase"], "recovery-transition")
+                self.assertIn("recovery", self.lab.state["cleanup_holds"])
 
     def test_unresolved_export_hold_prevents_scope_and_grant_deletion(self):
         self.lab.state.update(
