@@ -4147,6 +4147,72 @@ class Lab:
 
         self.wait(datadog_arrived, self.config["deadlines"]["export"])
 
+    def capture_bootstrap_registry(self) -> None:
+        key = "bootstrap-registry-resolution"
+        self.evidence(key, {"complete": False})
+        bootstrap = self.state["evidence"].get("bootstrap-artifacts-baseline", {})
+        if not self.state.get("paused") or bootstrap.get("observation_complete") is not True:
+            raise ValidationError(
+                "Bootstrap registry observation requires completed bootstrap metadata and paused writers"
+            )
+        registry = self.config.get("bootstrap_registry", DEFAULT_BOOTSTRAP_REGISTRY)
+        updater = "deployer" if self.config["mode"] == "fa" else "deployer-caj"
+        images = []
+        for component in (updater, "forwarder", "resources-task", "scaling-task", "diagnostic-settings-task"):
+            reference = registry + "/" + component + ":latest"
+            host, repository = reference.split("/", 1)
+            repository, tag = repository.rsplit(":", 1)
+            request = urllib.request.Request(
+                "https://" + host + "/v2/" + repository + "/manifests/" + tag,
+                headers={
+                    "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    payload = response.read(8 * 1024 * 1024 + 1)
+                    expected = response.headers.get("Docker-Content-Digest")
+            except (urllib.error.URLError, OSError):
+                raise ValidationError(
+                    "Cannot resolve bootstrap registry manifest with existing anonymous access"
+                ) from None
+            observed = "sha256:" + hashlib.sha256(payload).hexdigest()
+            manifest = json.loads(payload)
+            if (
+                len(payload) > 8 * 1024 * 1024
+                or expected != observed
+                or not isinstance(manifest, dict)
+                or manifest.get("schemaVersion") != 2
+                or manifest.get("mediaType")
+                not in {
+                    "application/vnd.oci.image.index.v1+json",
+                    "application/vnd.oci.image.manifest.v1+json",
+                    "application/vnd.docker.distribution.manifest.list.v2+json",
+                    "application/vnd.docker.distribution.manifest.v2+json",
+                }
+            ):
+                raise ValidationError("Bootstrap manifest content does not match its registry digest")
+            task = component.replace("-", "_")
+            if task in TASKS and self.config["mode"] == "caj":
+                baseline = self.config["baseline"]["images"][task]
+                if baseline != registry + "/" + component + "@" + observed:
+                    raise ValidationError("Bootstrap task tag differs from the sealed immutable baseline")
+            images.append({"reference": reference, "manifest_digest": observed})
+        self.evidence(
+            key,
+            {
+                "complete": True,
+                "run_id": self.run_id,
+                "config_digest": self.state["config_digest"],
+                "observed_at": datetime.now(UTC).isoformat(),
+                "images": images,
+                "collector_sha256": HARNESS_SHA256,
+                "bootstrap_sha256": digest(bootstrap),
+                "runtime_pull_digest_proven": False,
+                "scope": "Post-bootstrap registry tag resolution and raw manifest hash verification; not the digest pulled by an execution",
+            },
+        )
+
     def capture_periodic_artifacts(self) -> None:
         key = "periodic-candidate-artifacts"
         self.evidence(key, {"complete": False})
@@ -4223,6 +4289,7 @@ class Lab:
             self.state["phase"] = "candidate-transition"
             self.save()
             self.pause()
+            self.capture_bootstrap_registry()
             self.capture_forwarder_artifacts("baseline")
             self.capture_exports("baseline")
         else:

@@ -3,6 +3,7 @@
 
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -1473,6 +1474,112 @@ class TestLab(unittest.TestCase):
         with self.assertRaisesRegex(validation.ValidationError, "distinct"):
             validation.validate_config(config)
 
+    def bootstrap_registry_fixture(self):
+        self.lab.state["paused"] = True
+        self.lab.state["evidence"]["bootstrap-artifacts-baseline"] = {"observation_complete": True}
+        registry = self.lab.config.get("bootstrap_registry", validation.DEFAULT_BOOTSTRAP_REGISTRY)
+        host, _, prefix = registry.partition("/")
+        manifests = {}
+        mode: dict[str, str | None] = {"fault": None}
+        for component in (
+            "deployer-caj",
+            "deployer",
+            "forwarder",
+            "resources-task",
+            "scaling-task",
+            "diagnostic-settings-task",
+        ):
+            payload = json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "annotations": {"component": component},
+                    "manifests": [],
+                }
+            ).encode()
+            observed = "sha256:" + hashlib.sha256(payload).hexdigest()
+            url = "https://" + host + "/v2/" + (prefix + "/" if prefix else "") + component + "/manifests/latest"
+            manifests[url] = payload
+            task = component.replace("-", "_")
+            if task in validation.TASKS:
+                self.lab.config["baseline"]["images"][task] = registry + "/" + component + "@" + observed
+
+        def read(request, *, timeout):
+            self.assertEqual(timeout, 30)
+            self.assertEqual(set(key.lower() for key in request.headers), {"accept"})
+            if mode["fault"] == "transport":
+                raise urllib.error.URLError("RAW_RESPONSE_SECRET_CANARY")
+            payload = manifests[request.full_url]
+            if mode["fault"] == "shape":
+                payload = b"[]"
+            if mode["fault"] == "schema":
+                payload = b'{"schemaVersion":1}'
+            observed = "sha256:" + hashlib.sha256(payload).hexdigest()
+            response = Mock()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=None)
+            response.read.return_value = payload
+            response.headers = {
+                "Docker-Content-Digest": observed if mode["fault"] != "digest" else "sha256:" + "0" * 64
+            }
+            return response
+
+        return read, mode
+
+    def test_bootstrap_registry_resolves_five_anonymous_manifests_without_claiming_a_runtime_pull(self):
+        read, _ = self.bootstrap_registry_fixture()
+        with patch("urllib.request.urlopen", side_effect=read) as fetch:
+            self.lab.capture_bootstrap_registry()
+        proof = self.lab.state["evidence"]["bootstrap-registry-resolution"]
+        self.assertTrue(proof["complete"])
+        self.assertEqual(fetch.call_count, 5)
+        self.assertEqual(len(proof["images"]), 5)
+        self.assertFalse(proof["runtime_pull_digest_proven"])
+        self.assertEqual(proof["run_id"], self.lab.run_id)
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def test_bootstrap_registry_invalidates_success_when_a_task_tag_differs_from_the_sealed_baseline(self):
+        read, _ = self.bootstrap_registry_fixture()
+        with patch("urllib.request.urlopen", side_effect=read):
+            self.lab.capture_bootstrap_registry()
+            self.lab.config["baseline"]["images"]["resources_task"] += "changed"
+            with self.assertRaisesRegex(validation.ValidationError, "differs from the sealed"):
+                self.lab.capture_bootstrap_registry()
+        self.assertFalse(self.lab.state["evidence"]["bootstrap-registry-resolution"]["complete"])
+
+    def test_bootstrap_registry_rejects_corrupt_manifests_and_redacts_transport_errors(self):
+        read, mode = self.bootstrap_registry_fixture()
+        for fault in ("digest", "shape", "schema", "transport"):
+            with self.subTest(fault=fault), patch("urllib.request.urlopen", side_effect=read):
+                mode["fault"] = fault
+                with self.assertRaises(validation.ValidationError) as raised:
+                    self.lab.capture_bootstrap_registry()
+                self.assertNotIn("RAW_RESPONSE_SECRET_CANARY", str(raised.exception))
+                self.assertFalse(self.lab.state["evidence"]["bootstrap-registry-resolution"]["complete"])
+
+    def test_bootstrap_registry_requires_paused_writers_and_completed_bootstrap_metadata(self):
+        for fault in ("running", "missing", "incomplete"):
+            with self.subTest(fault=fault), patch("urllib.request.urlopen") as fetch:
+                self.bootstrap_registry_fixture()
+                if fault == "running":
+                    self.lab.state["paused"] = False
+                elif fault == "missing":
+                    self.lab.state["evidence"].pop("bootstrap-artifacts-baseline")
+                else:
+                    self.lab.state["evidence"]["bootstrap-artifacts-baseline"]["observation_complete"] = False
+                with self.assertRaisesRegex(validation.ValidationError, "completed bootstrap metadata"):
+                    self.lab.capture_bootstrap_registry()
+                fetch.assert_not_called()
+
+    def test_bootstrap_registry_uses_the_fa_installer_deployer_reference(self):
+        read, _ = self.bootstrap_registry_fixture()
+        self.lab.config["mode"] = "fa"
+        with patch("urllib.request.urlopen", side_effect=read):
+            self.lab.capture_bootstrap_registry()
+        references = [row["reference"] for row in self.lab.state["evidence"]["bootstrap-registry-resolution"]["images"]]
+        self.assertTrue(any(reference.endswith("/deployer:latest") for reference in references))
+        self.assertFalse(any(reference.endswith("/deployer-caj:latest") for reference in references))
+
     def periodic_artifact_fixture(self):
         resource, execution, _ = self.controlled_job_fixture()
         resources = {}
@@ -1613,6 +1720,7 @@ class TestLab(unittest.TestCase):
             patch.object(self.lab, "capture_exports"),
             patch.object(self.lab, "capture_grants"),
             patch.object(self.lab, "capture_forwarder_artifacts"),
+            patch.object(self.lab, "capture_bootstrap_registry"),
             patch.object(self.lab, "run_task_once") as run_task,
             patch.object(self.lab, "cache", return_value={}),
             patch.object(self.lab, "resume_periodic") as resume,
@@ -1630,6 +1738,7 @@ class TestLab(unittest.TestCase):
             patch.object(self.lab, "pause"),
             patch.object(self.lab, "capture_exports"),
             patch.object(self.lab, "capture_forwarder_artifacts"),
+            patch.object(self.lab, "capture_bootstrap_registry"),
             patch.object(
                 self.lab,
                 "stage_tasks",
