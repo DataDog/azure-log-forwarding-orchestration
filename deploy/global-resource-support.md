@@ -2,7 +2,7 @@
 
 Release remains gated. Local tests establish discovery, placement, and cache behavior. They do not establish Azure export, runtime permissions, private artifact installation, or rollback safety.
 
-Name the executing release owner and obtain the existing sandbox configuration before cloud writes. No sandbox or release owner was supplied for this implementation. No QA or public artifacts have been published. No live FA or CAJ acceptance cell has passed.
+The user selected the default `azure-integrations-testing` subscription for sandbox execution and the Datadog credentials exported by `~/.profile`. Matt Spurlin is the executing lab owner. No QA or public artifacts have been published. Record each live cell's actual outcome before changing its acceptance status.
 
 ## Check the implementation boundary
 
@@ -14,7 +14,7 @@ Eligible global sources enroll automatically after upgrade. Account for their ex
 
 ## Prepare an isolated lab
 
-Use separate run directories for each mode and scenario. Provide two source subscriptions in one existing tenant and management group. Put the control plane in subscription B. Keep B free of included regional fixtures so removing its globals exercises shared-environment cleanup.
+Use separate run directories for each mode and scenario. Provide one or two source subscriptions in one existing tenant and management group. With two subscriptions, put the control plane in B. With one subscription, the installer scope is deduplicated and both fixture groups stay separate. A single-subscription run does not establish live cross-subscription isolation. Local regression tests cover that mapping. An excluded control-plane storage entry can retain its physical region bucket, so exclusion alone does not prove execution of `delete_region`; record the observed branch and retain the local deletion-guard proof.
 
 Copy `scripts/global_resource_fixtures/sandbox.example.json` outside the checkout. Replace every example value. Record the existing operator identity, release owner, frozen CLI and extension versions, immutable baseline and candidate artifacts, SHA-256 digests, physical region, fresh group names, deadlines, and Datadog environment-variable references. Store credentials only in the referenced environment variables.
 
@@ -37,7 +37,7 @@ node --check scripts/global_resource_fixtures/server.js
 python3 scripts/validate_global_resources.py preflight --config "$LFO_VALIDATION_CONFIG" --run-dir "$LFO_VALIDATION_RUN_DIR"
 ```
 
-Keep the run directory private with mode `0700`. The tool seals its nonsecret configuration, checks cloud, tenant, subscriptions, and operator on resumed phases, and writes mutation intent before each Azure command. It records uncertain outcomes for later reconciliation. A 403 or incomplete observation never establishes absence.
+Keep the run directory private with mode `0700`. The tool seals its nonsecret configuration, checks cloud, tenant, subscriptions, and operator on resumed phases, and writes mutation intent before each Azure command. Private staging and storage observations use the operator's existing account-key read authority. Keys stay in process memory and child environments, outside argv, config, and evidence. Runtime roles remain separate. It records uncertain outcomes for later reconciliation. A 403 or incomplete observation never establishes absence.
 
 ## Complete the live gates
 
@@ -47,7 +47,7 @@ This is incomplete acceptance automation. `verify` returns a failure after recor
 
 Before enabling those scenarios, implement and demonstrate the following against the owned lab:
 
-1. Verify the actual downloaded initial-run script digest or emitted source version, bootstrap image digests, installed task versions, initial-run identity, periodic task identities, forwarder identity, and deployer execution history. Record the private-artifact deployer's expected 403 separately from runtime source or LFO-resource-group failures. Runtime 403s fail acceptance.
+1. Verify the actual downloaded initial-run script digest, bootstrap image digests, installed task versions, initial-run identity, periodic task identities, forwarder identity, and deployer execution history. Record the private-artifact deployer's expected 403 separately from runtime source or LFO-resource-group failures. Runtime 403s fail acceptance.
 2. Compare actual assigned and inherited roles, definitions, and scopes before and after the candidate switch. Include setup and observation authority separately. Require the same baseline grants for each mode. Resolve every extra grant before continuing.
 3. Prove baseline regional forwarding and global rejection. Preserve all caches and destinations for upgrade and recovery cells. For the fresh-state cell only, stop the exact owned baseline exports, drain the lab, archive its caches and destinations, and verify their absence before replaying the same pinned `initial_run.bicep` with candidate artifacts and the existing identity. Report this as fresh-state initial-run replay. Native first-bootstrap candidate distribution needs separate evidence.
 4. Prove FA zip upload works while the apps are stopped and triggers do not execute. Prove CAJ Manual mode, execution termination, and schedule restoration. Include the CAJ deployer in both modes. Never add a grant or change authentication to make staging pass.
@@ -117,11 +117,11 @@ Do not run `control_plane/scripts/remove_diagnostic_settings.py` or generic unin
 
 ## Build and identify the recovery candidate
 
-Build in an isolated source copy of the exact feature revision. Restore the original admission predicate for global locations and retain the scaler and forwarder `.lower()` reads. Record the exact patch. Never revert the active feature checkout to build recovery artifacts.
+Build in an isolated source copy of the exact feature revision. Restore the original admission predicate for global locations and retain the scaler and forwarder `.lower()` reads. The [recorded patch](global-resource-support-recovery.patch) restores the admission predicate for the source revision in the build manifest. Never revert the active feature checkout to build recovery artifacts.
 
 Use `ci/scripts/control_plane/build_tasks.sh`, `ci/scripts/control_plane/build_initial_run.py`, and the existing task Dockerfiles. Set a distinct version with `ci/scripts/control_plane/set_version.sh`. Verify rejection of global sources and the retained mixed-case consumer behavior. Feature-admission tests intentionally do not pass against recovery discovery.
 
-Record the source revision, patch hash, zip SHA-256 values, and built image IDs in the build manifest. Under existing QA authority, publish versioned artifacts to the established `lfoqa` path and record immutable download identifiers. Require the QA download zip hashes and private staging hashes to equal the exact rehearsed bytes. Require equality of the published, pulled, and staged image digest. Until that evidence and the live rehearsal exist, the recovery candidate is untested in QA and AC6 remains unmet.
+The [local build manifest](global-resource-support-builds.json) records the source revision, recovery patch hash, zip SHA-256 values, and built image IDs. These are local candidates, with no registry digests or QA publication. Under existing QA authority, publish versioned artifacts to the established `lfoqa` path and record immutable download identifiers. Require the QA download zip hashes and private staging hashes to equal the exact rehearsed bytes. Require equality of the published, pulled, and staged image digest. Until that evidence and the live rehearsal exist, the recovery candidate is untested in QA and AC6 remains unmet.
 
 Public zip and image-manifest promotion uses the existing manual `publish-tasks` and `publish-task-images` jobs. This implementation does not authorize those jobs.
 

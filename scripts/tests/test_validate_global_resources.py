@@ -46,7 +46,10 @@ class FakeAzure:
         if args[:2] == ["monitor", "activity-log"]:
             return self.activity
         if args[:2] == ["group", "create"]:
-            sub, name = args[args.index("--subscription") + 1], args[args.index("--name") + 1]
+            sub, name = (
+                args[args.index("--subscription") + 1],
+                args[args.index("--name") + 1],
+            )
             target = validation.Lab.rg(sub, name)
             self.resources[target] = {
                 "id": target,
@@ -87,6 +90,25 @@ class TestLab(unittest.TestCase):
         self.azure = FakeAzure(self.config)
         self.lab = validation.Lab(self.root, self.config, self.azure)
 
+    def test_changed_role_definition_fails_unchanged_grants_gate(self):
+        assignments = [{"id": "/assignments/b"}, {"id": "/assignments/a"}]
+        definitions = [{"id": "/roles/a", "permissions": [{"actions": ["read"]}]}]
+
+        def inventory(args):
+            if args[:3] == ["role", "assignment", "list"]:
+                return assignments
+            if args[:3] == ["role", "definition", "list"]:
+                return definitions
+            self.fail(f"Unexpected command: {args}")
+
+        self.lab.az = inventory
+        self.lab.capture_grants("baseline")
+        assignments.reverse()
+        self.lab.capture_grants("candidate")
+        definitions[0]["permissions"][0]["actions"].append("write")
+        with self.assertRaisesRegex(validation.ValidationError, "role definitions changed"):
+            self.lab.capture_grants("changed")
+
     def test_configuration_changes_and_corruption_are_rejected(self):
         changed = copy.deepcopy(self.config)
         changed["region"] = "westus"
@@ -112,6 +134,20 @@ class TestLab(unittest.TestCase):
                         getattr(self.lab, phase)()
                     self.assertEqual(len(self.lab.state["operations"]), before)
                     setattr(self.azure, attribute, original)
+
+    def test_single_subscription_deduplicates_installer_scope_and_keeps_both_fixture_groups(
+        self,
+    ):
+        config = copy.deepcopy(self.config)
+        config["subscriptions"] = config["subscriptions"][:1]
+        with tempfile.TemporaryDirectory() as tmp:
+            lab = validation.Lab(Path(tmp), config, FakeAzure(config))
+            self.assertEqual(lab.sub_a, lab.sub_b)
+            self.assertEqual(len(lab.installer_group_ids()), 1)
+            self.assertEqual(len(lab.group_ids()), 3)
+            self.assertEqual(lab.group_ids()[0], lab.rg(lab.sub_a, config["control_plane_group"]))
+            for group in config["fixture_groups"]:
+                self.assertIn(lab.rg(lab.sub_a, group), lab.group_ids())
 
     def test_no_adoption_of_existing_group(self):
         target = self.lab.rg(self.lab.sub_a, self.config["fixture_groups"][0])
@@ -158,7 +194,10 @@ class TestLab(unittest.TestCase):
     def test_successful_cleanup_retries_are_noops_and_preserve_sentinel(self):
         owned = self.lab.create_group(self.lab.sub_a, self.config["fixture_groups"][0])
         sentinel = self.lab.rg(self.lab.sub_a, "unrelated-sentinel")
-        self.azure.resources[sentinel] = {"id": sentinel, "tags": {"owner": "someone-else"}}
+        self.azure.resources[sentinel] = {
+            "id": sentinel,
+            "tags": {"owner": "someone-else"},
+        }
         self.lab.down()
         self.lab.down()
         self.assertNotIn(owned, self.azure.resources)
@@ -179,21 +218,55 @@ class TestLab(unittest.TestCase):
     def test_control_plane_is_deleted_before_destinations_in_fallback(self):
         for target in self.lab.group_ids():
             self.lab.create_group(target.split("/")[2], target.split("/")[-1])
-        with patch.object(self.lab, "pause", side_effect=validation.ValidationError("quiescence failed")):
+        with patch.object(
+            self.lab,
+            "pause",
+            side_effect=validation.ValidationError("quiescence failed"),
+        ):
             self.lab.down()
         deletions = [c for c in self.azure.calls if c[:2] == ["group", "delete"]]
         self.assertEqual(deletions[0][deletions[0].index("--subscription") + 1], self.lab.sub_b)
-        self.assertEqual(deletions[0][deletions[0].index("--name") + 1], self.config["control_plane_group"])
+        self.assertEqual(
+            deletions[0][deletions[0].index("--name") + 1],
+            self.config["control_plane_group"],
+        )
 
     def test_grant_failure_retains_scopes_and_deployment_provenance(self):
         target = self.lab.create_group(self.lab.sub_b, self.config["control_plane_group"])
         with (
-            patch.object(self.lab, "delete_grants", side_effect=validation.ValidationError("foreign role reference")),
+            patch.object(
+                self.lab,
+                "delete_grants",
+                side_effect=validation.ValidationError("foreign role reference"),
+            ),
             self.assertRaises(validation.ValidationError),
         ):
             self.lab.down()
         self.assertIn(target, self.azure.resources)
         self.assertFalse(any(c[:2] == ["group", "delete"] for c in self.azure.calls))
+
+    def test_changed_assignment_principal_blocks_deletion(self):
+        self.lab.context()
+        target = f"/subscriptions/{self.lab.sub_a}/providers/Microsoft.Authorization/roleAssignments/owned"
+        self.lab.state.update(
+            {
+                "control_plane_id": "abc",
+                "deployment_targets": [target],
+                "runtime_principals": {"task": "expected-principal"},
+            }
+        )
+        self.lab.az = Mock(
+            return_value={
+                "properties": {
+                    "description": "ddlfoabc",
+                    "principalId": "foreign-principal",
+                    "scope": "/subscriptions/" + self.lab.sub_a,
+                }
+            }
+        )
+        with self.assertRaisesRegex(validation.ValidationError, "principal differs"):
+            self.lab.delete_grants()
+        self.assertEqual(self.lab.state["operations"], [])
 
     def test_unvalidated_scenarios_fail_before_writes(self):
         for scenario in ("fresh", "recovery"):
@@ -207,9 +280,69 @@ class TestLab(unittest.TestCase):
             self.lab.stage_tasks("candidate")
         self.assertEqual(self.lab.state["operations"], [])
 
+    def test_staged_initial_script_reports_its_actual_digest(self):
+        import contextlib
+
+        self.lab.context()
+        original = self.root / "payload.sh"
+        original.write_text("#!/usr/bin/env bash\necho payload-ran\n")
+        self.lab.state["staging_account"] = "/owned/account"
+        with (
+            patch.object(self.lab, "artifact", return_value=original),
+            patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
+            patch.object(self.lab, "mutate", return_value="private-sas"),
+        ):
+            _, sas = self.lab.stage_script("baseline")
+        self.assertEqual(sas, "private-sas")
+        staged = self.root / "baseline-initial_run.sh"
+        result = subprocess.run(["bash", str(staged)], capture_output=True, text=True, check=True)
+        self.assertIn(
+            "LFO_VALIDATION_WRAPPER_SHA256=" + validation.file_digest(staged),
+            result.stdout,
+        )
+        self.assertIn("payload-ran", result.stdout)
+        self.assertNotIn("private-sas", self.lab.path.read_text())
+
+    def test_delivery_readiness_requires_actual_assignment_and_owned_setting(self):
+        self.lab.state["sources"] = {"/source": {"subscription": self.lab.sub_a, "kind": "regional"}}
+        self.lab.state["setting_name"] = "owned-setting"
+        resources = {self.lab.sub_a: {"eastus": {"/source": {"include": True}}}}
+        assignments = {}
+        with patch.object(
+            self.lab,
+            "cache",
+            side_effect=lambda name: resources if name == "resources.json" else assignments,
+        ):
+            self.assertFalse(self.lab.routes_ready(True))
+            assignments[self.lab.sub_a] = {"eastus": {"resources": {"/source": "abc"}}}
+            self.lab.az = Mock(return_value={"value": []})
+            self.assertFalse(self.lab.routes_ready(True))
+            expected = (
+                self.lab.rg(self.lab.sub_a, self.config["control_plane_group"])
+                + "/providers/Microsoft.Storage/storageAccounts/ddlogstorageabc"
+            )
+            self.lab.az.return_value = {"value": [{"name": "owned-setting", "storageAccountId": expected}]}
+            self.assertTrue(self.lab.routes_ready(True))
+
+    def test_operator_storage_auth_is_ephemeral_and_never_journaled(self):
+        self.lab.az = Mock(return_value=[{"value": "ephemeral-secret"}])
+        previous = dict(os.environ)
+        with (
+            self.assertRaises(RuntimeError),
+            self.lab.storage_auth(self.lab.sub_a, "owned", "ownedaccount"),
+        ):
+            self.assertEqual(os.environ["AZURE_STORAGE_KEY"], "ephemeral-secret")
+            raise RuntimeError("interrupted")
+        self.assertEqual(dict(os.environ), previous)
+        self.assertNotIn("ephemeral-secret", self.lab.path.read_text())
+        self.assertEqual(self.lab.state["operations"], [])
+
     def test_phase_parameters_are_private_and_removed_after_error(self):
         name = None
-        with self.assertRaises(RuntimeError), self.lab.parameters({"datadogApiKey": "never-log-me"}) as arg:
+        with (
+            self.assertRaises(RuntimeError),
+            self.lab.parameters({"datadogApiKey": "never-log-me"}) as arg,
+        ):
             name = Path(arg[1:])
             self.assertEqual(name.stat().st_mode & 0o777, 0o600)
             raise RuntimeError("interrupt")
@@ -236,7 +369,10 @@ class TestLab(unittest.TestCase):
                         "value": [
                             {
                                 "properties": {
-                                    "targetResource": {"id": child, "resourceType": "Microsoft.Resources/deployments"}
+                                    "targetResource": {
+                                        "id": child,
+                                        "resourceType": "Microsoft.Resources/deployments",
+                                    }
                                 }
                             }
                         ]
@@ -290,8 +426,14 @@ class TestBoundaries(unittest.TestCase):
 
     def test_command_errors_never_print_raw_credentials(self):
         process = Mock(returncode=1, pid=999999)
-        process.communicate.return_value = ("", "ERROR: (AuthorizationFailed) DD_API_KEY=secret sig=private 403")
-        with patch.object(subprocess, "Popen", return_value=process), self.assertRaises(validation.CLIError) as failure:
+        process.communicate.return_value = (
+            "",
+            "ERROR: (AuthorizationFailed) DD_API_KEY=secret sig=private 403",
+        )
+        with (
+            patch.object(subprocess, "Popen", return_value=process),
+            self.assertRaises(validation.CLIError) as failure,
+        ):
             validation.Azure(1)(["group", "show"])
         self.assertEqual(failure.exception.category, "forbidden")
         self.assertNotIn("private", str(failure.exception))
@@ -300,9 +442,44 @@ class TestBoundaries(unittest.TestCase):
     def test_bare_404_does_not_establish_resource_absence(self):
         process = Mock(returncode=1)
         process.communicate.return_value = ("", "upstream proxy failure 404")
-        with patch.object(subprocess, "Popen", return_value=process), self.assertRaises(validation.CLIError) as failure:
+        with (
+            patch.object(subprocess, "Popen", return_value=process),
+            self.assertRaises(validation.CLIError) as failure,
+        ):
             validation.Azure(1)(["group", "show"])
         self.assertEqual(failure.exception.category, "command-error")
+
+    def test_repeated_signal_is_deferred_until_child_cleanup_finishes(self):
+        process = Mock(pid=54321)
+
+        def second_signal(**kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return ("", "")
+
+        # Use a callback so the second communicate injects a real second signal.
+        calls = 0
+
+        def communicate(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise subprocess.TimeoutExpired("az", 1)
+            return second_signal()
+
+        process.communicate.side_effect = communicate
+        handler = Mock(side_effect=RuntimeError("signal escaped cleanup"))
+        previous = signal.signal(signal.SIGTERM, handler)
+        try:
+            with (
+                patch.object(subprocess, "Popen", return_value=process),
+                patch.object(os, "killpg"),
+                self.assertRaises(validation.CLIError),
+            ):
+                validation.Azure(1)(["group", "create"])
+            handler.assert_not_called()
+            self.assertIs(signal.getsignal(signal.SIGTERM), handler)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
     def test_timeout_stops_only_invocation_owned_process_group(self):
         process = Mock(pid=54321)

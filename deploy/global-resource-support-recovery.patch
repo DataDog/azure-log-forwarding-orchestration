@@ -1,0 +1,14 @@
+--- a/control_plane/tasks/client/resource_client.py
++++ b/control_plane/tasks/client/resource_client.py
+@@ -93,9 +93,9 @@
+     """Determines if we should ignore the resource"""
+     name = resource_name.lower()
+     return (
+-        # regional sources need co-located storage; global sources are placed by ResourcesTask
++        # recovery candidate: retain pre-feature rejection of global sources
+         # https://learn.microsoft.com/en-us/azure/azure-monitor/essentials/diagnostic-settings#destination-limitations
+-        (region.lower() != "global" and region.lower() not in ALLOWED_STORAGE_ACCOUNT_REGIONS)
++        region.lower() not in ALLOWED_STORAGE_ACCOUNT_REGIONS
+         # ignore resources that are managed by the control plane
+         or any(name.startswith(prefix) for prefix in IGNORED_LFO_PREFIXES)
+         # only certain resource types have diagnostic settings, this is a confirmation that the filter worked

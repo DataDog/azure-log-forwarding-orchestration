@@ -1,0 +1,117 @@
+{
+  "source_revision": "f090893c7f50a82d7d53c0e5b7ca376094e95052",
+  "qa_tested": false,
+  "public_promotion": false,
+  "candidates": {
+    "candidate": {
+      "version": "f090893c7f50-candidate",
+      "artifacts": {
+        "diagnostic_settings_task.zip": {
+          "sha256": "6cd65df17ec055094eb30e98879df52a79b6e88889c07ee388ee17f3f1da391a"
+        },
+        "initial_run.sh": {
+          "sha256": "20c3287eb0b78e128297f2fc3ca239ef854a208b8be9d9ee37348e838538923f"
+        },
+        "resources_task.zip": {
+          "sha256": "bf205fe4bbce40242dbfe6b347ca6bfc9bdd71fbc3c02b321e1ca61045d4132d"
+        },
+        "scaling_task.zip": {
+          "sha256": "75b63ce4732b1fa606331f833ed29bc7632f65c43427666494524cb38c04ceb8"
+        }
+      },
+      "images": {
+        "resources": {
+          "local_image_id": "sha256:fee03f09eab36d8777af50d6699d455924c7319e4fecfb6b05c4a86aad990f6c",
+          "registry_digest": null,
+          "local_descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:fee03f09eab36d8777af50d6699d455924c7319e4fecfb6b05c4a86aad990f6c",
+            "size": 856
+          },
+          "offline_smoke": "passed"
+        },
+        "scaling": {
+          "local_image_id": "sha256:b90bdfa5a06627df89c38c618d8193be5a09a8b87c212557a646a15bf885b8b7",
+          "registry_digest": null,
+          "local_descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:b90bdfa5a06627df89c38c618d8193be5a09a8b87c212557a646a15bf885b8b7",
+            "size": 856
+          },
+          "offline_smoke": "passed"
+        },
+        "diagnostic-settings": {
+          "local_image_id": "sha256:9e88eef7302c73eb2e207fb3d48612433eb504ab3a3b6a17a3da8de799312112",
+          "registry_digest": null,
+          "local_descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:9e88eef7302c73eb2e207fb3d48612433eb504ab3a3b6a17a3da8de799312112",
+            "size": 856
+          },
+          "offline_smoke": "passed"
+        }
+      },
+      "qa_artifact_id": null,
+      "qa_download_digest_verification": false,
+      "local_verification": "focused behavior, admission probe, and all packaged Python syntax passed; see verify-candidate.log",
+      "full_stamped_suite": "not used: existing status fixtures hardcode unknown version; see verify-candidate-stamped-suite.log",
+      "full_source_suite": "408 passed before version stamping, aligned with CI"
+    },
+    "recovery": {
+      "version": "f090893c7f50-recovery",
+      "artifacts": {
+        "diagnostic_settings_task.zip": {
+          "sha256": "a793fd49ba6e422cc2b455eb37e1620d6e9eed914b83d25934323183f6d1eace"
+        },
+        "initial_run.sh": {
+          "sha256": "18a1bfd1e87d0374579269e1cd4678dc536a3ed67952fc97b9353f2a9e399e98"
+        },
+        "resources_task.zip": {
+          "sha256": "3e7df153b4a769c11a305479c79e4ee52cc7cc54a951c2a1390ce18f7c0a9d27"
+        },
+        "scaling_task.zip": {
+          "sha256": "484b37654ac2ffa2713065ebe94a384d0439b63c744da646d498e3199f6ec50c"
+        }
+      },
+      "images": {
+        "resources": {
+          "local_image_id": "sha256:b1aa1c9146618a5e2e9f1a00cded01f66a84207fab59168d2c2cef689b515eec",
+          "registry_digest": null,
+          "local_descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:b1aa1c9146618a5e2e9f1a00cded01f66a84207fab59168d2c2cef689b515eec",
+            "size": 856
+          },
+          "offline_smoke": "passed"
+        },
+        "scaling": {
+          "local_image_id": "sha256:984811ac13b964c3e118ff7dc75afe61eab375f4e8bb142c1889c42a027a8b6b",
+          "registry_digest": null,
+          "local_descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:984811ac13b964c3e118ff7dc75afe61eab375f4e8bb142c1889c42a027a8b6b",
+            "size": 856
+          },
+          "offline_smoke": "passed"
+        },
+        "diagnostic-settings": {
+          "local_image_id": "sha256:57925bb7b0e88ab6d3d428d37276e0f120ed07706d13daa39a874590a5ff6008",
+          "registry_digest": null,
+          "local_descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:57925bb7b0e88ab6d3d428d37276e0f120ed07706d13daa39a874590a5ff6008",
+            "size": 856
+          },
+          "offline_smoke": "passed"
+        }
+      },
+      "qa_artifact_id": null,
+      "qa_download_digest_verification": false,
+      "local_verification": "focused behavior, admission probe, and all packaged Python syntax passed; see verify-recovery.log",
+      "full_stamped_suite": "not used: existing status fixtures hardcode unknown version; see verify-candidate-stamped-suite.log",
+      "full_source_suite": "408 passed before version stamping, aligned with CI"
+    }
+  },
+  "recovery_patch_sha256": "61687c0f1fd28a89032284cb63f48d6f65b057e9d56142a1a5bf81670ccbeedf",
+  "status": "Locally built and smoke tested; live acceptance and QA publication incomplete"
+}
