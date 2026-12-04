@@ -468,6 +468,8 @@ class Lab:
             self.save()
 
     def mutate(self, label: str, target: str, args: list[str]) -> Any:
+        if len(args) >= 3 and args[0] == "deployment" and args[2] == "create":
+            self.state["deployment_reconciled"] = False
         operation = {
             "label": label,
             "target": target,
@@ -3245,9 +3247,32 @@ class Lab:
         root = self.state.get("root_deployment")
         if not root:
             return
+        reconciled_before = bool(self.state.get("deployment_reconciled"))
+        correlations_before = {value.lower() for value in self.state.get("deployment_correlations", [])}
+        disposed_scopes = []
+        if reconciled_before and correlations_before:
+            targets = {target.lower() for target in self.state.get("deployment_targets", [])}
+            for group in self.group_ids():
+                record = self.state["groups"].get(group)
+                created = (
+                    record is not None
+                    and record.get("absent_before")
+                    and (record.get("confirmed") or (record.get("installer") and group.lower() in targets))
+                )
+                deleted = any(
+                    operation["target"].lower() == group.lower()
+                    and operation["label"] == "delete owned group"
+                    and operation["status"] in {"intent", "uncertain", "complete"}
+                    for operation in self.state["operations"]
+                )
+                if not created or not deleted or self.exists(group):
+                    disposed_scopes = []
+                    break
+                disposed_scopes.append(group.lower())
         deadline = time.monotonic() + self.config["deadlines"]["delete"]
         previous: set[str] | None = None
         while time.monotonic() < deadline:
+            same_history = reconciled_before and bool(correlations_before)
             # Cancel the root before expanding it, then recursively stop child work.
             deployments = list(dict.fromkeys([root, *self.state.get("deployments", [])]))
             for deployment in deployments:
@@ -3256,9 +3281,27 @@ class Lab:
                     result = self.az(["rest", "--method", "get", "--url", url])
                 except CLIError as exc:
                     if exc.category == "not-found":
+                        scope_deleted = any(deployment.lower().startswith(group + "/") for group in disposed_scopes)
+                        metadata_deleted = any(
+                            operation["target"].lower() == deployment.lower()
+                            and operation["label"] == "delete owned deployment record"
+                            for operation in self.state["operations"]
+                        )
+                        same_history = same_history and (scope_deleted or metadata_deleted)
                         continue
                     raise
+                correlation = result["properties"].get("correlationId")
+                correlation = correlation.lower() if isinstance(correlation, str) else None
+                if reconciled_before and correlation not in correlations_before:
+                    raise ValidationError(
+                        "Previously reconciled deployment changed correlation; retain its effects: " + deployment
+                    )
                 if result["properties"]["provisioningState"] not in TERMINAL:
+                    self.state["deployment_reconciled"] = False
+                    self.save()
+                    reconciled_before = False
+                    same_history = False
+                    disposed_scopes = []
                     self.mutate(
                         "cancel owned deployment",
                         deployment,
@@ -3277,6 +3320,18 @@ class Lab:
                         in TERMINAL,
                         max(1, int(deadline - time.monotonic())),
                     )
+            if same_history and disposed_scopes:
+                self.evidence(
+                    "disposed-deployment-scopes",
+                    {
+                        "root": root,
+                        "groups": disposed_scopes,
+                        "correlations": sorted(correlations_before),
+                        "observed_at": datetime.now(UTC).isoformat(),
+                        "basis": "previous complete reconciliation, matching terminal deployments, recorded deletion intents and authoritative group absence",
+                    },
+                )
+                return
             incomplete = None
             try:
                 self.deployment_tree(root)

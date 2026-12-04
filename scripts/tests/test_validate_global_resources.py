@@ -1247,6 +1247,64 @@ class TestLab(unittest.TestCase):
             self.lab.cancel_deployments()
         self.assertEqual(self.lab.state["operations"][0]["status"], "uncertain")
 
+    def test_reconciled_history_survives_scope_deletion_but_not_new_work(self):
+        self.lab.context()
+        root = "/providers/Microsoft.Management/managementGroups/lab/providers/Microsoft.Resources/deployments/root"
+        child = (
+            self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.Resources/deployments/child"
+        )
+        self.lab.state.update(
+            root_deployment=root,
+            deployments=[root, child],
+            deployment_reconciled=True,
+            deployment_correlations=["known"],
+        )
+        for group in self.lab.group_ids():
+            self.lab.state["groups"][group] = {"absent_before": True, "confirmed": True}
+            self.lab.state["operations"].append({"target": group, "label": "delete owned group", "status": "complete"})
+        self.lab.exists = Mock(return_value=False)
+        correlation = "known"
+        calls = []
+
+        def az(args):
+            calls.append(args)
+            if args[:3] == ["deployment", "group", "create"]:
+                raise validation.CLIError("timeout")
+            url = args[args.index("--url") + 1].split("?")[0].removeprefix("https://management.azure.com")
+            if url in {child, child + "/operations"}:
+                raise validation.CLIError("not-found")
+            if url == root + "/operations":
+                return {
+                    "value": [
+                        {
+                            "properties": {
+                                "targetResource": {"id": child, "resourceType": "Microsoft.Resources/deployments"}
+                            }
+                        }
+                    ]
+                }
+            return {"properties": {"provisioningState": "Failed", "correlationId": correlation}}
+
+        self.lab.az = az
+        self.lab.cancel_deployments()
+        self.assertIn("disposed-deployment-scopes", self.lab.state["evidence"])
+        self.assertFalse(any(args[:3] == ["rest", "--method", "post"] for args in calls))
+        self.lab.exists.return_value = True
+        with self.assertRaisesRegex(validation.ValidationError, "Incomplete deployment provenance"):
+            self.lab.cancel_deployments()
+        self.lab.exists.return_value = False
+        correlation = "new"
+        with self.assertRaisesRegex(validation.ValidationError, "changed correlation"):
+            self.lab.cancel_deployments()
+        self.assertFalse(any(args[:3] == ["rest", "--method", "post"] for args in calls))
+        correlation = "known"
+        with self.assertRaises(validation.CLIError):
+            self.lab.mutate("replay", root, ["deployment", "group", "create"])
+        self.assertFalse(json.loads(self.lab.path.read_text())["deployment_reconciled"])
+        with self.assertRaisesRegex(validation.ValidationError, "Incomplete deployment provenance"):
+            self.lab.cancel_deployments()
+
     def test_independent_residual_scan_finds_unrecorded_grant_and_nested_setting(self):
         self.lab.context()
         sub = self.lab.sub_a
