@@ -1197,6 +1197,176 @@ class TestLab(unittest.TestCase):
         self.assertEqual(self.lab.state["operations"][0]["label"], "restore inventoried owned export")
         self.assertIn("export-drain", self.lab.state["cleanup_holds"])
 
+    def test_drain_waits_for_delayed_bytes_acknowledgements_and_a_second_quiet_window(self):
+        (_, source), _, snapshot = self.export_stop_fixture()
+        self.lab.state["sources"] = {source: {"kind": "tm", "subscription": self.lab.sub_b}}
+        self.lab.state["export_stop"] = {
+            "complete": True,
+            "stopped_at": "2026-12-04T00:00:00+00:00",
+            "snapshot": copy.deepcopy(snapshot),
+        }
+        self.lab.state["cleanup_holds"] = {"export-drain": {"reason": "pending"}}
+        self.lab.state["evidence"]["blob-global"] = {"source": source, "observed_export_latency_seconds": 60}
+        snapshot["sources"][1]["current"] = None
+        storage = (
+            self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage123456abcdef"
+        )
+        delayed = {"storage_id": storage, "container": "insights-logs-lfovalidation", "blob": "late.json", "bytes": 20}
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_b: {self.config["region"]: {"resources": {source.lower(): "123456abcdef"}}}}
+        )
+        self.lab.rehearse_delayed_buffer = Mock(return_value=delayed)
+        reads = 0
+
+        def observe(label):
+            nonlocal reads
+            reads += 1
+            row = {"container": "insights-logs-real", "blob": "input.json", "bytes": 10, "cursor": 10, "etag": "a"}
+            blobs = [row]
+            if reads >= 3:
+                blobs.append(
+                    {
+                        "container": delayed["container"],
+                        "blob": delayed["blob"],
+                        "bytes": 20,
+                        "cursor": 0 if reads == 3 else 20,
+                        "etag": "b",
+                    }
+                )
+            return {
+                "accounts": [
+                    {
+                        "storage_id": storage,
+                        "subscription": self.lab.sub_b,
+                        "region": self.config["region"],
+                        "config_id": "123456abcdef",
+                        "stable_blobs": True,
+                        "stable_executions": True,
+                        "pending_bytes": 20 if reads == 3 else 0,
+                        "deadletter_count": 0,
+                        "blobs": blobs,
+                        "executions": [{"status": "Succeeded", "started_at": "2026-12-04T00:05:00+00:00"}],
+                    }
+                ]
+            }
+
+        self.lab.observe_buffers = observe
+        clock = {"now": 0}
+        results = []
+
+        def wait(probe, seconds):
+            for now in (0, 121, 122, 243):
+                clock["now"] = now
+                results.append(probe())
+
+        self.lab.wait = wait
+        with patch.object(validation.time, "monotonic", side_effect=lambda: clock["now"]):
+            proof = self.lab.drain_feature_buffers()
+        self.assertEqual(results, [False, False, False, True])
+        self.assertEqual(proof["quiet_window_seconds"], 121)
+        self.assertNotIn("cleanup_holds", self.lab.state)
+        self.assertIn("drain-accepted", self.lab.state["evidence"])
+
+    def test_drain_never_treats_disappearing_or_regressing_data_as_acknowledged(self):
+        (_, source), _, _ = self.export_stop_fixture()
+        self.lab.state["sources"] = {source: {"kind": "tm"}}
+        self.lab.state["export_stop"] = {"complete": True, "stopped_at": "2026-12-04T00:00:00+00:00"}
+        self.lab.state["evidence"]["blob-global"] = {"source": source, "observed_export_latency_seconds": 60}
+        original = {"container": "input", "blob": "data.json", "bytes": 12, "cursor": 5}
+
+        def observation(rows):
+            return {
+                "accounts": [
+                    {
+                        "storage_id": "/owned/storage",
+                        "blobs": rows,
+                        "executions": [],
+                        "pending_bytes": 7,
+                        "deadletter_count": 0,
+                        "stable_blobs": True,
+                        "stable_executions": True,
+                    }
+                ]
+            }
+
+        for rows in ([], [{**original, "bytes": 10}], [{**original, "cursor": 4}]):
+            with self.subTest(rows=rows):
+                self.lab.observe_buffers = Mock(side_effect=[observation([original]), observation(rows)])
+
+                def wait(probe, seconds):
+                    self.assertFalse(probe())
+                    probe()
+
+                self.lab.wait = wait
+                with self.assertRaisesRegex(validation.ValidationError, "during drain"):
+                    self.lab.drain_feature_buffers()
+                self.assertIn("export-drain", self.lab.state["cleanup_holds"])
+                self.assertNotIn("drain-accepted", self.lab.state["evidence"])
+                self.assertEqual(self.lab.state["operations"], [])
+
+    def test_delayed_writer_uses_owned_assignment_and_the_forwarder_json_line_contract(self):
+        (_, source), _, _ = self.export_stop_fixture()
+        config_id = "123456abcdef"
+        self.lab.state["sources"] = {source: {"kind": "tm", "subscription": self.lab.sub_b}}
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_b: {self.config["region"]: {"resources": {source.lower(): config_id}}}}
+        )
+        account = {
+            "subscription": self.lab.sub_b,
+            "region": self.config["region"],
+            "config_id": config_id,
+            "storage_id": self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage"
+            + config_id,
+        }
+        saved = {}
+
+        def az(args):
+            if args[:3] == ["storage", "container", "create"]:
+                self.assertEqual(args[args.index("--public-access") + 1], "off")
+                return {"created": True}
+            if args[:3] == ["storage", "blob", "upload"]:
+                path = Path(args[args.index("--file") + 1])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                raw = path.read_text()
+                self.assertEqual(len(raw.splitlines()), 1)
+                saved.update(raw=raw, record=json.loads(raw), blob=args[args.index("--name") + 1])
+                self.assertEqual(args[args.index("--overwrite") + 1], "false")
+                return {}
+            if args[:3] == ["storage", "blob", "show"]:
+                return {"properties": {"contentLength": len(saved["raw"].encode())}}
+            self.fail(str(args))
+
+        self.lab.az = az
+        self.lab.storage_auth = Mock(return_value=contextlib.nullcontext())
+        self.lab.datadog_search = Mock(
+            side_effect=lambda payload: {
+                "data": [{"id": "forwarded", "attributes": {"message": saved["record"]["properties"]["message"]}}]
+            }
+        )
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        proof = self.lab.rehearse_delayed_buffer(account)
+        self.assertEqual(proof["datadog_event_ids"], ["forwarded"])
+        self.assertEqual(saved["record"]["resourceId"], source)
+        self.assertEqual(saved["blob"][11:-37].lower(), source.lower())
+        self.assertIn("operator-injected", proof["kind"])
+        count = len(self.lab.state["operations"])
+        with self.assertRaisesRegex(validation.ValidationError, "differs from assignments"):
+            self.lab.rehearse_delayed_buffer({**account, "storage_id": "/foreign/storage"})
+        self.assertEqual(len(self.lab.state["operations"]), count)
+
+    def test_unknown_export_latency_keeps_drain_hold_and_never_injects_or_mutates(self):
+        (_, source), _, _ = self.export_stop_fixture()
+        self.lab.state["sources"] = {source: {"kind": "tm"}}
+        self.lab.state["export_stop"] = {"complete": True, "stopped_at": "2026-12-04T00:00:00+00:00"}
+        self.lab.rehearse_delayed_buffer = Mock()
+        with self.assertRaisesRegex(validation.ValidationError, "measured native export latency"):
+            self.lab.drain_feature_buffers()
+        self.assertIn("export-drain", self.lab.state["cleanup_holds"])
+        self.assertEqual(self.lab.state["operations"], [])
+        self.assertNotIn("drain-accepted", self.lab.state["evidence"])
+
     def test_unresolved_export_hold_prevents_scope_and_grant_deletion(self):
         self.lab.state.update(
             phase="baseline",
@@ -1623,6 +1793,9 @@ class TestLab(unittest.TestCase):
         evidence = self.lab.state["evidence"]
         blob = next(value for key, value in evidence.items() if key.startswith("blob-"))
         self.assertEqual({proof["blob"] for proof in blob["proofs"]}, {"down.json", "up.json"})
+        self.assertEqual(blob["stimulus_started_at"], "2026-12-04T00:00:00+00:00")
+        self.assertGreaterEqual(blob["observed_export_latency_seconds"], 0)
+        self.assertIn("observed_at", blob)
         ingested = next(value for key, value in evidence.items() if key.startswith("datadog-"))
         self.assertEqual(set(ingested["event_ids"]), {"Down", "Up"})
         self.assertEqual({record["status"] for record in ingested["records"]}, {"Down", "Up"})

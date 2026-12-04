@@ -2852,6 +2852,9 @@ class Lab:
     ) -> None:
         if probe and probe_window is None:
             raise ValidationError("Traffic Manager delivery requires induced transition cutoffs")
+        requested_at = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        if requested_at.tzinfo is None or requested_at > datetime.now(UTC):
+            raise ValidationError("Delivery stimulus cutoff must be an observed timezone-aware past timestamp")
         observed_statuses: set[str] = set()
         blob_proofs: dict[str, dict[str, Any]] = {}
         current_records: list[dict[str, str]] = []
@@ -2943,6 +2946,7 @@ class Lab:
                                 "records": current_records,
                             }
             if blob_proofs and (not probe or observed_statuses == {"Down", "Up"}):
+                observed_at = datetime.now(UTC)
                 self.evidence(
                     "blob-" + digest(marker + started_at)[:12],
                     {
@@ -2951,6 +2955,9 @@ class Lab:
                         "marker": marker,
                         "probe_window": probe_window,
                         "proofs": list(blob_proofs.values()),
+                        "stimulus_started_at": started_at,
+                        "observed_at": observed_at.isoformat(),
+                        "observed_export_latency_seconds": (observed_at - requested_at).total_seconds(),
                     },
                 )
                 return True
@@ -3659,6 +3666,7 @@ class Lab:
         """Stop only reconciled global exports; retain destinations until a separate drain gate."""
         if not self.state.get("paused"):
             raise ValidationError("Stopping exports requires quiescent writers and updater")
+        self.state["evidence"].pop("drain-accepted", None)
         self.state.setdefault("cleanup_holds", {})["export-drain"] = {
             "since": datetime.now(UTC).isoformat(),
             "reason": "Stopped exports require delayed-write and forwarding drain proof",
@@ -3774,6 +3782,287 @@ class Lab:
             self.save()
             self.evidence("exports-stopped", plan)
         return plan
+
+    def rehearse_delayed_buffer(self, account: dict[str, Any]) -> dict[str, Any]:
+        """Inject distinct test traffic after an apparently drained observation, using operator authority."""
+        sub = account["subscription"]
+        assignments = self.cache("assignments.json")
+        candidates = [
+            source
+            for source, info in self.state["sources"].items()
+            if info["kind"] != "regional"
+            and info["subscription"] == sub
+            and assignments.get(sub, {}).get(account["region"], {}).get("resources", {}).get(source.lower())
+            == account["config_id"]
+        ]
+        group = self.rg(sub, self.config["control_plane_group"])
+        record = self.state["groups"].get(group)
+        if not candidates or record is None or not self.group_owned(group, record):
+            raise ValidationError("Delayed-write rehearsal lacks an owned global destination")
+        name = "ddlogstorage" + account["config_id"]
+        expected = group + "/providers/Microsoft.Storage/storageAccounts/" + name
+        if account["storage_id"].lower() != expected.lower():
+            raise ValidationError("Delayed-write rehearsal destination differs from assignments")
+        source = candidates[-1]
+        started = datetime.now(UTC)
+        marker = "lfoval-delayed-" + self.run_id + "-" + uuid.uuid4().hex
+        container = "insights-logs-lfovalidation-" + uuid.uuid4().hex[:16]
+        blob = "resourceId=" + source.upper() + started.strftime("/y=%Y/m=%m/d=%d/h=%H/m=00/PT1H.json")
+        payload = {
+            "time": started.isoformat(),
+            "resourceId": source,
+            "category": "LFOValidation",
+            "operationName": "LFOValidationDelayedWrite",
+            "properties": {"message": marker},
+        }
+        with (
+            self.storage_auth(sub, self.config["control_plane_group"], name),
+            tempfile.TemporaryDirectory(dir=self.root) as directory,
+        ):
+            path = Path(directory) / "delayed.json"
+            path.touch(mode=0o600)
+            path.write_text(json.dumps(payload, separators=(",", ":")) + "\n")
+            common = ["--subscription", sub, "--account-name", name, "--auth-mode", "key"]
+            self.mutate(
+                "create owned delayed-write container",
+                expected,
+                ["storage", "container", "create", *common, "--name", container, "--public-access", "off"],
+            )
+            self.mutate(
+                "inject owned delayed-write test record",
+                expected + "/blobServices/default/containers/" + container,
+                [
+                    "storage",
+                    "blob",
+                    "upload",
+                    *common,
+                    "--container-name",
+                    container,
+                    "--name",
+                    blob,
+                    "--file",
+                    str(path),
+                    "--overwrite",
+                    "false",
+                ],
+            )
+            observed = self.az(["storage", "blob", "show", *common, "--container-name", container, "--name", blob])
+            size = path.stat().st_size
+            if observed["properties"]["contentLength"] != size:
+                raise ValidationError("Delayed test write length differs from storage readback")
+            checksum = file_digest(path)
+        event_ids: list[str] = []
+
+        def delivered() -> bool:
+            result = self.datadog_search(
+                {
+                    "filter": {"from": started.isoformat(), "to": "now", "query": f'"{marker}"'},
+                    "page": {"limit": 100},
+                }
+            )
+            event_ids[:] = sorted(
+                {
+                    item["id"]
+                    for item in result["data"]
+                    if isinstance(item.get("id"), str) and marker in json.dumps(item)
+                }
+            )
+            return bool(event_ids)
+
+        self.wait(delivered, self.config["deadlines"]["export"])
+        proof = {
+            "kind": "operator-injected delayed-buffer test; not native Azure diagnostic export",
+            "source": source,
+            "storage_id": expected,
+            "container": container,
+            "blob": blob,
+            "bytes": size,
+            "sha256": checksum,
+            "marker": marker,
+            "injected_at": started.isoformat(),
+            "datadog_event_ids": event_ids,
+            "observed_at": datetime.now(UTC).isoformat(),
+        }
+        self.evidence("delayed-buffer-rehearsal", proof)
+        return proof
+
+    def drain_feature_buffers(self) -> dict[str, Any]:
+        self.state["evidence"].pop("drain-accepted", None)
+        self.save()
+        plan = self.state.get("export_stop")
+        if not self.state.get("paused") or not plan or plan.get("complete") is not True:
+            raise ValidationError("Drain requires completed export stopping and quiescent writers")
+        if set(self.state.get("cleanup_holds", {})) - {"export-drain"}:
+            raise ValidationError("Resolve incomplete ownership/export observations before drain")
+        with self.cleanup_hold("export-drain", "Delayed-write and forwarding drain is incomplete"):
+            self.wait_for_quiescence()
+            global_sources = {
+                source.lower() for source, info in self.state["sources"].items() if info["kind"] != "regional"
+            }
+            latencies: dict[str, float] = {}
+            for key, proof in self.state["evidence"].items():
+                if key.startswith("blob-") and proof.get("source", "").lower() in global_sources:
+                    latency = proof.get("observed_export_latency_seconds")
+                    if type(latency) in {int, float} and 0 <= latency <= self.config["deadlines"]["export"]:
+                        source = proof["source"].lower()
+                        latencies[source] = max(latencies.get(source, 0), latency)
+            if set(latencies) != global_sources or not global_sources:
+                raise ValidationError("Every global fixture needs measured native export latency before drain")
+            window = max(120, int(max(latencies.values()) * 2) + 1)
+            if window * 2 >= self.config["deadlines"]["export"]:
+                raise ValidationError("Measured latency leaves insufficient time for a delayed-write drain rehearsal")
+            stopped = datetime.fromisoformat(plan["stopped_at"])
+            if stopped.tzinfo is None:
+                raise ValidationError("Export stop cutoff lacks a timezone")
+            quiet_since: float | None = None
+            previous = None
+            destinations = None
+            delayed = None
+            seen: dict[tuple[str, str, str], dict[str, int]] = {}
+            count = 0
+            final: dict[str, Any] = {}
+
+            def drained() -> bool:
+                nonlocal quiet_since, previous, destinations, delayed, count, final
+                self.wait_for_quiescence()
+                observation = self.observe_buffers("drain-" + str(count))
+                count += 1
+                accounts = observation["accounts"]
+                current_destinations = sorted(account["storage_id"].lower() for account in accounts)
+                if destinations is not None and destinations != current_destinations:
+                    raise ValidationError("Destination inventory changed during drain")
+                destinations = current_destinations
+                current = {
+                    (account["storage_id"].lower(), row["container"], row["blob"]): row
+                    for account in accounts
+                    for row in account["blobs"]
+                }
+                if seen.keys() - current.keys():
+                    raise ValidationError("A previously observed buffer disappeared during drain; retain destinations")
+                for key, row in current.items():
+                    prior = seen.get(key)
+                    if prior and (row["bytes"] < prior["bytes"] or row["cursor"] < prior["cursor"]):
+                        raise ValidationError("Buffer length or cursor regressed during drain; retain destinations")
+                    seen[key] = {"bytes": row["bytes"], "cursor": row["cursor"]}
+                signature = digest(
+                    [
+                        {
+                            "storage_id": account["storage_id"],
+                            "blobs": [
+                                {key: value for key, value in row.items() if key != "cursor"}
+                                for row in account["blobs"]
+                            ],
+                        }
+                        for account in accounts
+                    ]
+                )
+                now = time.monotonic()
+                if previous != signature:
+                    previous, quiet_since = signature, now
+                ready = True
+                for account in accounts:
+                    executions = account["executions"]
+                    if not executions or any(item["status"] not in TERMINAL for item in executions):
+                        ready = False
+                        continue
+                    starts = [
+                        datetime.fromisoformat(item["started_at"]) if item["started_at"] else None
+                        for item in executions
+                    ]
+                    if any(start is None or start.tzinfo is None for start in starts):
+                        ready = False
+                        continue
+                    latest = max(executions, key=lambda item: datetime.fromisoformat(item["started_at"]))
+                    began = datetime.fromisoformat(latest["started_at"])
+                    if (
+                        not account["stable_blobs"]
+                        or not account["stable_executions"]
+                        or account["pending_bytes"]
+                        or account["deadletter_count"]
+                        or latest["status"] != "Succeeded"
+                        or began < stopped
+                    ):
+                        ready = False
+                if (
+                    not ready
+                    or quiet_since is None
+                    or now - quiet_since < window
+                    or (datetime.now(UTC) - stopped).total_seconds() < window
+                ):
+                    return False
+                if delayed is None:
+                    assignments = self.cache("assignments.json")
+                    eligible = [
+                        account
+                        for account in accounts
+                        if any(
+                            info["kind"] != "regional"
+                            and info["subscription"] == account["subscription"]
+                            and assignments.get(info["subscription"], {})
+                            .get(account["region"], {})
+                            .get("resources", {})
+                            .get(source.lower())
+                            == account["config_id"]
+                            for source, info in self.state["sources"].items()
+                        )
+                    ]
+                    if not eligible:
+                        raise ValidationError(
+                            "No assigned global destination is available for the delayed-write rehearsal"
+                        )
+                    delayed = self.rehearse_delayed_buffer(eligible[0])
+                    quiet_since, previous = None, None
+                    return False
+                matching = [
+                    row
+                    for account in accounts
+                    if account["storage_id"].lower() == delayed["storage_id"].lower()
+                    for row in account["blobs"]
+                    if row["container"] == delayed["container"] and row["blob"] == delayed["blob"]
+                ]
+                if (
+                    len(matching) != 1
+                    or matching[0]["bytes"] != delayed["bytes"]
+                    or matching[0]["cursor"] != delayed["bytes"]
+                ):
+                    return False
+                final = {
+                    "observation": observation,
+                    "quiet_window_seconds": window,
+                    "measured_export_latencies": [
+                        {"source": source, "seconds": seconds} for source, seconds in sorted(latencies.items())
+                    ],
+                    "exports_stopped_at": plan["stopped_at"],
+                    "delayed_test": delayed,
+                    "scope": "bounded observed drain and delayed-buffer rehearsal; no unbounded export-latency guarantee",
+                }
+                return True
+
+            self.wait(drained, self.config["deadlines"]["export"])
+            snapshot = self.capture_exports("post-drain")
+            if any(
+                item["location"].lower() == "global" and item["current"] != item["before"]
+                for item in snapshot["sources"]
+            ):
+                raise ValidationError("A feature export remains after drain; retain destinations")
+            prior_regional = {
+                item["source_id"]: item["current"]
+                for item in plan["snapshot"]["sources"]
+                if item["location"].lower() != "global"
+            }
+            if {
+                item["source_id"]: item["current"]
+                for item in snapshot["sources"]
+                if item["location"].lower() != "global"
+            } != prior_regional:
+                raise ValidationError("An untouched regional export changed during drain; retain destinations")
+            if not drained():
+                raise ValidationError(
+                    "Buffers changed during final export inventory; retain destinations and retry drain"
+                )
+            final["accepted_at"] = datetime.now(UTC).isoformat()
+            self.evidence("drain-accepted", final)
+        return final
 
     def audit_residuals(self) -> list[dict[str, str]]:
         if not self.state.get("root_deployment"):
