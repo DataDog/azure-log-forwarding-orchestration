@@ -2116,6 +2116,38 @@ class TestLab(unittest.TestCase):
                 self.lab.verify_function_bytes(target, "scaling_task", package)
         self.assertNotIn("SCM_TOKEN_CANARY", self.lab.path.read_text())
 
+    def test_fresh_initialization_reads_existing_scaler_inputs_without_allowing_their_mutation(self):
+        entries = [
+            {"name": "FORWARDER_IMAGE", "value": "existing/forwarder:unchanged"},
+            {"name": "PII_SCRUBBER_RULES", "value": ""},
+            {"name": "DD_API_KEY", "value": "SECRET_CANARY"},
+        ]
+        self.lab.state.update(paused=True, tasks={"scaling_task": "/owned/scaling"})
+        for mode in ("caj", "fa"):
+            with self.subTest(mode=mode):
+                self.lab.config["mode"] = mode
+                result = entries if mode == "fa" else {"properties": {"template": {"containers": [{"env": entries}]}}}
+                calls = Mock(return_value=result)
+                self.lab.az = calls
+                self.assertEqual(
+                    self.lab.task_setting("scaling_task", "FORWARDER_IMAGE"), "existing/forwarder:unchanged"
+                )
+                self.assertEqual(self.lab.task_setting("scaling_task", "PII_SCRUBBER_RULES"), "")
+                calls.reset_mock()
+                for task, key in (
+                    ("scaling_task", "DD_API_KEY"),
+                    ("resources_task", "FORWARDER_IMAGE"),
+                    ("diagnostic_settings_task", "PII_SCRUBBER_RULES"),
+                ):
+                    with self.assertRaisesRegex(validation.ValidationError, "Unsupported lab task setting"):
+                        self.lab.task_setting(task, key)
+                for key in ("FORWARDER_IMAGE", "PII_SCRUBBER_RULES", "DD_API_KEY"):
+                    with self.assertRaisesRegex(validation.ValidationError, "Unsupported lab task setting"):
+                        self.lab.set_task_setting("scaling_task", key, "changed")
+                calls.assert_not_called()
+                self.assertEqual(self.lab.state["operations"], [])
+                self.assertNotIn("SECRET_CANARY", self.lab.path.read_text())
+
     def test_lab_setting_update_and_restore_do_not_persist_unrelated_secrets(self):
         self.lab.config["mode"] = "fa"
         self.lab.state.update(paused=True, tasks={"resources_task": "/owned/task"})

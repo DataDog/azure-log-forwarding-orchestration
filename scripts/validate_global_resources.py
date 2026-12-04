@@ -3110,7 +3110,10 @@ class Lab:
             )
 
     def task_setting(self, task: str, key: str) -> str | None:
-        if task not in TASKS or key not in {"CONTROL_PLANE_REGION", "RESOURCE_PROVIDER_CONFIGS"}:
+        if task not in TASKS or not (
+            key in {"CONTROL_PLANE_REGION", "RESOURCE_PROVIDER_CONFIGS"}
+            or (task == "scaling_task" and key in {"FORWARDER_IMAGE", "PII_SCRUBBER_RULES"})
+        ):
             raise ValidationError("Unsupported lab task setting")
         target = self.state["tasks"][task]
         if self.config["mode"] == "fa":
@@ -3124,6 +3127,8 @@ class Lab:
         return matches[0]["value"] if matches else None
 
     def set_task_setting(self, task: str, key: str, value: str | None) -> None:
+        if task not in TASKS or key not in {"CONTROL_PLANE_REGION", "RESOURCE_PROVIDER_CONFIGS"}:
+            raise ValidationError("Unsupported lab task setting")
         if not self.state.get("paused"):
             raise ValidationError("Pause all writers before changing a lab setting")
         before = self.task_setting(task, key)
