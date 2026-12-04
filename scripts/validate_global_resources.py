@@ -1750,6 +1750,12 @@ class Lab:
             or len({item["name"] for item in executions}) != len(executions)
         ):
             raise ValidationError("Bootstrap updater execution inventory is absent or active")
+        if phase == "candidate":
+            replay_names = {item["name"] for item in self.state["evidence"].get("fresh-deployer-execution", [])}
+            selected = [item for item in executions if item["name"] in replay_names]
+            if not replay_names or len(selected) != len(replay_names):
+                raise ValidationError("Fresh bootstrap execution no longer matches the observed updater inventory")
+            executions = selected
         self.evidence(
             "bootstrap-artifacts-" + phase,
             {
@@ -1773,6 +1779,150 @@ class Lab:
                 "scope": "actual bootstrap configuration and identities; not a successful updater or native candidate-distribution claim",
             },
         )
+        self.capture_bootstrap_console(phase, job, executions)
+
+    def capture_bootstrap_console(self, phase: str, job: dict[str, Any], executions: list[dict[str, Any]]) -> None:
+        proof: dict[str, Any] = {
+            "available": False,
+            "observed_at": datetime.now(UTC).isoformat(),
+            "job_id": job["id"],
+            "artifact_store": self.state["evidence"]["bootstrap-artifacts-" + phase]["artifact_store"],
+            "artifact_permission_denial_observed": False,
+            "samples": [],
+            "scope": "operator read of bootstrap console; no raw messages, auth tokens or runtime permission changes",
+        }
+
+        def unavailable(reason: str) -> None:
+            proof["reason"] = reason
+            self.evidence("bootstrap-console-" + phase, proof)
+
+        self.evidence("bootstrap-console-" + phase, proof)
+        advertised = job["properties"].get("eventStreamEndpoint")
+        if not isinstance(advertised, str):
+            return unavailable("unavailable_event_endpoint")
+        endpoint = urllib.parse.urlsplit(advertised)
+        hostname = endpoint.hostname or ""
+        if (
+            self.config["cloud"] != "AzureCloud"
+            or endpoint.scheme != "https"
+            or not hostname.endswith(".azurecontainerapps.io")
+            or endpoint.netloc.lower() not in {hostname, hostname + ":443"}
+            or endpoint.query
+            or endpoint.fragment
+        ):
+            return unavailable("unavailable_or_untrusted_event_endpoint")
+        container = job["properties"]["template"]["containers"][0].get("name", "")
+        if not isinstance(container, str) or not re.fullmatch(r"[a-z0-9-]+", container):
+            return unavailable("unavailable_container_identity")
+        base = endpoint.scheme + "://" + endpoint.netloc
+        api_version = "2023-11-02-preview"
+        source = "deployer_task.py" if self.config["mode"] == "fa" else "container_app_jobs_deployer_task.py"
+        try:
+            authorization = self.az(
+                [
+                    "rest",
+                    "--method",
+                    "post",
+                    "--url",
+                    self.rest_url(job["id"] + "/getAuthToken", api_version),
+                    "--subscription",
+                    self.sub_b,
+                ]
+            )
+            auth_properties = authorization.get("properties") if isinstance(authorization, dict) else None
+            token = auth_properties.get("token") if isinstance(auth_properties, dict) else None
+            if not isinstance(token, str) or not token:
+                return unavailable("unavailable_log_authorization")
+            for execution in executions:
+                replica_page = self.az(
+                    [
+                        "rest",
+                        "--method",
+                        "get",
+                        "--url",
+                        self.rest_url(job["id"] + "/executions/" + execution["name"] + "/replicas", api_version),
+                        "--subscription",
+                        self.sub_b,
+                    ]
+                )
+                if not isinstance(replica_page, dict):
+                    return unavailable("unavailable_replica_inventory")
+                replicas = replica_page.get("value")
+                if not isinstance(replicas, list) or not replicas or replica_page.get("nextLink"):
+                    return unavailable("unavailable_or_incomplete_replica_inventory")
+                for replica in replicas:
+                    name = replica.get("name") if isinstance(replica, dict) else None
+                    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9-]+", name):
+                        return unavailable("unavailable_replica_identity")
+                    path = (
+                        "/subscriptions/"
+                        + self.sub_b
+                        + "/resourceGroups/"
+                        + self.config["control_plane_group"]
+                        + "/jobs/"
+                        + job["id"].rsplit("/", 1)[1]
+                        + "/executions/"
+                        + execution["name"]
+                        + "/replicas/"
+                        + name
+                        + "/containers/"
+                        + container
+                        + "/logstream"
+                    )
+                    request = urllib.request.Request(
+                        base
+                        + path
+                        + "?"
+                        + urllib.parse.urlencode({"follow": "false", "output": "json", "tailLines": 300}),
+                    )
+                    request.add_unredirected_header("Authorization", "Bearer " + token)
+                    with urllib.request.urlopen(request, timeout=30) as response:
+                        payload = response.read(1048577)
+                    if len(payload) > 1048576:
+                        return unavailable("log_capture_exceeded_bound")
+                    lines = [json.loads(line) for line in payload.decode().splitlines() if line.strip()]
+                    if not lines or any(
+                        not isinstance(line, dict) or not isinstance(line.get("Log"), str) for line in lines
+                    ):
+                        return unavailable("unavailable_structured_console_records")
+                    text = "\n".join(line["Log"] for line in lines)
+                    codes = sorted(
+                        set(
+                            re.findall(
+                                r"\b(?:AuthorizationPermissionMismatch|AuthorizationFailure|AuthorizationFailed|AuthenticationFailed|KeyBasedAuthenticationNotPermitted)\b",
+                                text,
+                            )
+                        )
+                    )
+                    proof["samples"].append(
+                        {
+                            "execution": execution["name"],
+                            "replica": name,
+                            "records": len(lines),
+                            "sha256": hashlib.sha256(payload).hexdigest(),
+                            "error_codes": codes,
+                            "manifest_frame_observed": "/tasks/" + source in text and "in get_public_manifests" in text,
+                            "execution_status": execution["properties"]["status"],
+                        }
+                    )
+        except CLIError as exc:
+            return unavailable("operator_cli_" + exc.category)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return unavailable("operator_log_http_" + str(exc.code))
+        except (OSError, ValueError):
+            return unavailable("operator_log_read_or_format_failed")
+        proof["available"] = True
+        proof["artifact_permission_denial_observed"] = bool(
+            proof["samples"]
+            and all(
+                item["manifest_frame_observed"]
+                and item["error_codes"] == ["AuthorizationPermissionMismatch"]
+                and item["execution_status"] == "Failed"
+                for item in proof["samples"]
+            )
+        )
+        self.evidence("bootstrap-console-" + phase, proof)
 
     def discover_tasks(self) -> None:
         group = self.config["control_plane_group"]
@@ -2375,8 +2525,8 @@ class Lab:
             expected = hashlib.sha256(package.read(task + "/task.py")).hexdigest()
         request = urllib.request.Request(
             "https://" + hostname + "/api/vfs/site/wwwroot/" + task + "/task.py",
-            headers={"Authorization": "Bearer " + token},
         )
+        request.add_unredirected_header("Authorization", "Bearer " + token)
 
         def installed() -> bool:
             try:
@@ -5147,7 +5297,13 @@ class Lab:
                         "writer_snapshot": writers,
                         "observed_before_periodic_writers": True,
                         "native_first_bootstrap_distribution_proven": False,
-                        "deployer_private_artifact_error_proof_pending": True,
+                        "deployer_private_artifact_error_proof_pending": not (
+                            self.state["evidence"].get("bootstrap-console-candidate", {}).get("available") is True
+                            and self.state["evidence"]
+                            .get("bootstrap-console-candidate", {})
+                            .get("artifact_permission_denial_observed")
+                            is True
+                        ),
                     },
                 )
                 manifest.update(phase="replay-complete", replay_completed_at=datetime.now(UTC).isoformat())

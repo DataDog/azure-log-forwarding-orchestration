@@ -283,10 +283,12 @@ class TestLab(unittest.TestCase):
                 with self.assertRaisesRegex(validation.ValidationError, "Bootstrap registry"):
                     validation.validate_config(config)
 
-    def bootstrap_observation_fixture(self):
+    def bootstrap_observation_fixture(self, *, console_stub=True):
         self.lab.az = self.azure
         self.lab.context()
         self.lab.wait_for_quiescence = Mock()
+        if console_stub:
+            self.lab.capture_bootstrap_console = Mock()
         group = self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
         updater = group + "/providers/Microsoft.App/jobs/deployer-task-123456abcdef"
         initial_identity = (
@@ -417,6 +419,138 @@ class TestLab(unittest.TestCase):
                 self.assertNotIn("BOOTSTRAP_KEY_CANARY", self.lab.path.read_text())
                 self.assertNotIn("STORE_CANARY", self.lab.path.read_text())
                 self.assertEqual(self.lab.state.get("operations", []), [])
+
+    def bootstrap_console_fixture(self):
+        updater, _, details, executions, _ = self.bootstrap_observation_fixture()
+        self.lab.config["mode"] = "caj"
+        self.lab.capture_bootstrap_artifacts("baseline")
+        del self.lab.capture_bootstrap_console
+        job = details[updater]
+        job["properties"]["eventStreamEndpoint"] = (
+            "https://owned.eastus.azurecontainerapps.io/subscriptions/owned/eventstream"
+        )
+        job["properties"]["template"]["containers"][0]["name"] = updater.rsplit("/", 1)[1]
+        mode: dict[str, str | None] = {"fault": None}
+        calls = []
+
+        def az(args):
+            calls.append(args)
+            url = args[args.index("--url") + 1]
+            self.assertTrue(url.startswith("https://management.azure.com" + updater + "/"))
+            self.assertIn("api-version=2023-11-02-preview", url)
+            if "/getAuthToken?" in url:
+                self.assertEqual(args[args.index("--method") + 1], "post")
+                return {"properties": {"token": "BOOTSTRAP_LOG_TOKEN_CANARY"}}
+            self.assertEqual(args[args.index("--method") + 1], "get")
+            return {
+                "value": [] if mode["fault"] == "replicas" else [{"name": "deployer-task-123456abcdef-first-replica"}]
+            }
+
+        self.lab.az = az
+        return job, executions, mode, calls
+
+    def test_bootstrap_console_captures_scoped_permission_denial_without_saving_credentials_or_messages(self):
+        job, executions, _, calls = self.bootstrap_console_fixture()
+        payload = (
+            json.dumps(
+                {"Log": 'File "/app/tasks/container_app_jobs_deployer_task.py", line 1, in get_public_manifests'}
+            )
+            + "\n"
+            + json.dumps({"Log": "AuthorizationPermissionMismatch CONSOLE_SECRET_CANARY"})
+        ).encode()
+
+        def open_request(request, *, timeout):
+            parsed = validation.urllib.parse.urlsplit(request.full_url)
+            self.assertEqual(parsed.hostname, "owned.eastus.azurecontainerapps.io")
+            self.assertIn(
+                "/jobs/deployer-task-123456abcdef/executions/" + executions[0]["name"] + "/replicas/", parsed.path
+            )
+            self.assertEqual(
+                validation.urllib.parse.parse_qs(parsed.query),
+                {"follow": ["false"], "output": ["json"], "tailLines": ["300"]},
+            )
+            self.assertEqual(request.get_header("Authorization"), "Bearer BOOTSTRAP_LOG_TOKEN_CANARY")
+            self.assertIn("Authorization", request.unredirected_hdrs)
+            self.assertEqual(timeout, 30)
+            return contextlib.nullcontext(io.BytesIO(payload))
+
+        with patch.object(validation.urllib.request, "urlopen", side_effect=open_request):
+            self.lab.capture_bootstrap_console("baseline", job, executions)
+        proof = self.lab.state["evidence"]["bootstrap-console-baseline"]
+        self.assertTrue(proof["available"])
+        self.assertTrue(proof["artifact_permission_denial_observed"])
+        self.assertEqual(proof["samples"][0]["sha256"], validation.hashlib.sha256(payload).hexdigest())
+        self.assertNotIn("BOOTSTRAP_LOG_TOKEN_CANARY", str(calls))
+        self.assertNotIn("BOOTSTRAP_LOG_TOKEN_CANARY", self.lab.path.read_text())
+        self.assertNotIn("CONSOLE_SECRET_CANARY", self.lab.path.read_text())
+        self.assertEqual(self.lab.state.get("operations", []), [])
+
+    def test_bootstrap_console_never_confuses_operator_403_missing_logs_or_other_scopes_with_artifact_denial(self):
+        job, executions, mode, calls = self.bootstrap_console_fixture()
+        with patch.object(
+            validation.urllib.request,
+            "urlopen",
+            side_effect=urllib.error.HTTPError(
+                "https://owned.eastus.azurecontainerapps.io", 403, "withheld", Message(), None
+            ),
+        ):
+            self.lab.capture_bootstrap_console("baseline", job, executions)
+        proof = self.lab.state["evidence"]["bootstrap-console-baseline"]
+        self.assertFalse(proof["available"])
+        self.assertFalse(proof["artifact_permission_denial_observed"])
+        self.assertEqual(proof["reason"], "operator_log_http_403")
+        original = self.lab.az
+        self.lab.az = Mock(side_effect=validation.CLIError("forbidden"))
+        self.lab.capture_bootstrap_console("baseline", job, executions)
+        proof = self.lab.state["evidence"]["bootstrap-console-baseline"]
+        self.assertEqual(proof["reason"], "operator_cli_forbidden")
+        self.assertFalse(proof["artifact_permission_denial_observed"])
+        self.lab.az = original
+        mode["fault"] = "replicas"
+        self.lab.capture_bootstrap_console("baseline", job, executions)
+        self.assertFalse(self.lab.state["evidence"]["bootstrap-console-baseline"]["available"])
+        calls.clear()
+        job["properties"]["eventStreamEndpoint"] = "https://foreign.example.test/eventstream"
+        self.lab.capture_bootstrap_console("baseline", job, executions)
+        self.assertEqual(calls, [])
+
+    def test_bootstrap_console_requires_matching_manifest_frame_and_failed_execution_for_every_sample(self):
+        job, executions, _, _ = self.bootstrap_console_fixture()
+        for text, status in (
+            ("AuthorizationPermissionMismatch in get_current_function_apps", "Failed"),
+            ("/app/tasks/deployer_task.py in get_public_manifests AuthorizationPermissionMismatch", "Failed"),
+            ("/app/tasks/container_app_jobs_deployer_task.py in get_public_manifests AuthorizationFailed", "Failed"),
+            (
+                "/app/tasks/container_app_jobs_deployer_task.py in get_public_manifests AuthorizationPermissionMismatch",
+                "Succeeded",
+            ),
+        ):
+            with self.subTest(text=text, status=status):
+                executions[0]["properties"]["status"] = status
+                payload = json.dumps({"Log": text}).encode()
+                with patch.object(
+                    validation.urllib.request, "urlopen", return_value=contextlib.nullcontext(io.BytesIO(payload))
+                ):
+                    self.lab.capture_bootstrap_console("baseline", job, executions)
+                proof = self.lab.state["evidence"]["bootstrap-console-baseline"]
+                self.assertTrue(proof["available"])
+                self.assertFalse(proof["artifact_permission_denial_observed"])
+
+    def test_fresh_bootstrap_observation_selects_the_new_execution_and_rejects_missing_replay_history(self):
+        _, _, _, executions, _ = self.bootstrap_observation_fixture()
+        self.lab.state["evidence"]["initial-script-candidate"] = copy.deepcopy(
+            self.lab.state["evidence"]["initial-script-baseline"]
+        )
+        replay = copy.deepcopy(executions[0])
+        replay["name"] = "deployer-task-123456abcdef-replay"
+        executions.append(replay)
+        self.lab.state["evidence"]["fresh-deployer-execution"] = [replay]
+        self.lab.capture_bootstrap_artifacts("candidate")
+        observed = self.lab.state["evidence"]["bootstrap-artifacts-candidate"]["executions"]
+        self.assertEqual([item["name"] for item in observed], [replay["name"]])
+        executions.pop()
+        with self.assertRaisesRegex(validation.ValidationError, "no longer matches"):
+            self.lab.capture_bootstrap_artifacts("candidate")
 
     def test_changed_role_definition_fails_unchanged_grants_gate(self):
         resource_id = "/owned/resources-task"

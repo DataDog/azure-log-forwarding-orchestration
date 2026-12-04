@@ -24,6 +24,8 @@ The optional `bootstrap_registry` passes through the pinned installer's existing
 
 After baseline initialization and fresh replay, the paused harness records the updater's actual image reference, private artifact-store URL, managed identity and terminal execution records, along with the initialization script and its actual identity principal. It rejects configuration/identity drift and incomplete execution evidence without saving unrelated environment values or secrets. This is metadata observation: a mutable image reference does not prove the pulled digest, and a failed execution does not prove an expected artifact-read 403.
 
+The harness also attempts a bounded console read for those exact updater executions through the existing Container Apps log API. It keeps the authorization token in memory and records hashes, error-code markers and manifest-read stack-frame markers rather than raw messages. Only a failed execution with both the matching manifest-read frame and `AuthorizationPermissionMismatch` supports the private-artifact denial observation. Missing logs, an operator-side 403 and unrelated runtime errors leave that proof incomplete. Fresh replay selects its newly observed executions; an older bootstrap failure cannot satisfy the replay gate. This observer has local coverage and still needs native proof.
+
 The pinned installer creates a forwarding resource group with the control-plane group name in each monitored subscription. The validation tool records those exact targets and rejects pre-existing groups. It does not adopt shared QA resources, register providers, add artifact-reader grants, or change the user's Azure defaults.
 
 Use the unmodified integrations-management checkout for the selected mode:
