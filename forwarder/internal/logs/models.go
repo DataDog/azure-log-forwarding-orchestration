@@ -19,6 +19,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	// project
+	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/environment"
 	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/storage"
 	customtime "github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/time"
 )
@@ -350,7 +351,7 @@ func (adl *activeDirectoryLog) ToLog(blob storage.Blob) (*Log, error) {
 }
 
 type flowEventRecord interface {
-	ToLog(blob storage.Blob) (*Log, error)
+	ToLogs(blob storage.Blob) ([]*Log, error)
 }
 
 type flowEventRecords[T any] struct {
@@ -413,6 +414,116 @@ func (l *networkSecurityGroupFlowLog) ToLog(blob storage.Blob) (*Log, error) {
 	}, nil
 }
 
+func (l *networkSecurityGroupFlowLog) ToLogs(blob storage.Blob) ([]*Log, error) {
+	if environment.Enabled(environment.SplitNSGFlowTuples) {
+		split, err := l.toTupleLogs(blob)
+		if err == nil && len(split) > 0 {
+			return split, nil
+		}
+		if err != nil {
+			log.WithError(err).Warn("Unable to split NSG flow record; forwarding bundled record")
+		}
+	}
+	parsed, err := l.ToLog(blob)
+	if err != nil {
+		return nil, err
+	}
+	return []*Log{parsed}, nil
+}
+
+// NSG versions 1 and 2 differ from VNet, notably protocol and decision fields.
+type nsgFlowTuple struct {
+	Raw             string `json:"raw"`
+	Time            int64  `json:"time"`
+	SourceIP        string `json:"sourceIp"`
+	DestinationIP   string `json:"destinationIp"`
+	SourcePort      int64  `json:"sourcePort"`
+	DestinationPort int64  `json:"destinationPort"`
+	Protocol        string `json:"protocol"`
+	Direction       string `json:"direction"`
+	Decision        string `json:"decision"`
+	State           string `json:"state,omitempty"`
+	PacketsOut      *int64 `json:"packetsOut,omitempty"`
+	BytesOut        *int64 `json:"bytesOut,omitempty"`
+	PacketsIn       *int64 `json:"packetsIn,omitempty"`
+	BytesIn         *int64 `json:"bytesIn,omitempty"`
+}
+
+func parseNSGFlowTuple(raw string, version int) (nsgFlowTuple, error) {
+	parts := strings.Split(raw, ",")
+	if (version == 1 && len(parts) != 8) || (version == 2 && len(parts) != 13) || (version != 1 && version != 2) {
+		return nsgFlowTuple{}, fmt.Errorf("unsupported NSG flow tuple version %d or field count %d", version, len(parts))
+	}
+	parse := func(value string) (int64, error) { return strconv.ParseInt(value, 10, 64) }
+	flowTime, err := parse(parts[0])
+	if err != nil {
+		return nsgFlowTuple{}, err
+	}
+	sourcePort, err := parse(parts[3])
+	if err != nil {
+		return nsgFlowTuple{}, err
+	}
+	destinationPort, err := parse(parts[4])
+	if err != nil {
+		return nsgFlowTuple{}, err
+	}
+	tuple := nsgFlowTuple{Raw: raw, Time: flowTime, SourceIP: parts[1], DestinationIP: parts[2],
+		SourcePort: sourcePort, DestinationPort: destinationPort, Protocol: parts[5],
+		Direction: parts[6], Decision: parts[7]}
+	if version == 2 {
+		tuple.State = parts[8]
+		counters := []**int64{&tuple.PacketsOut, &tuple.BytesOut, &tuple.PacketsIn, &tuple.BytesIn}
+		for i, target := range counters {
+			if parts[9+i] == "" {
+				continue
+			}
+			value, err := parse(parts[9+i])
+			if err != nil {
+				return nsgFlowTuple{}, err
+			}
+			*target = &value
+		}
+	}
+	return tuple, nil
+}
+
+func (l *networkSecurityGroupFlowLog) toTupleLogs(blob storage.Blob) ([]*Log, error) {
+	base, err := l.ToLog(blob)
+	if err != nil {
+		return nil, err
+	}
+	var result []*Log
+	for _, group := range l.Properties.Flows {
+		for _, nic := range group.Flows {
+			for _, raw := range nic.FlowTuples {
+				tuple, err := parseNSGFlowTuple(raw, l.Properties.Version)
+				if err != nil {
+					return nil, err
+				}
+				content, err := json.Marshal(struct {
+					Time          time.Time    `json:"time"`
+					SystemID      string       `json:"systemId"`
+					MacAddress    string       `json:"macAddress"`
+					Category      string       `json:"category"`
+					ResourceID    string       `json:"resourceId"`
+					OperationName string       `json:"operationName"`
+					Version       int          `json:"flowLogVersion"`
+					Rule          string       `json:"rule"`
+					Flow          nsgFlowTuple `json:"flow"`
+				}{l.Time, l.SystemID, nic.Mac, l.Category, l.ResourceID, l.OperationName, l.Properties.Version, group.Rule, tuple})
+				if err != nil {
+					return nil, err
+				}
+				item := *base
+				item.Content = content
+				item.Tags = append(slices.Clone(base.Tags), "nsg_flow_split:true")
+				result = append(result, &item)
+			}
+		}
+	}
+	return result, nil
+}
+
 type vnetFlowEventLog struct {
 	Time              time.Time `json:"time"`
 	FlowLogGUID       string    `json:"flowLogGUID"`
@@ -437,6 +548,8 @@ func (l *vnetFlowEventLog) Bytes() ([]byte, error) {
 	return json.Marshal(l)
 }
 
+// ToLog preserves the existing VNet flow event shape for installations that
+// have not opted into connection-level events.
 func (l *vnetFlowEventLog) ToLog(blob storage.Blob) (*Log, error) {
 	logBytes, err := l.Bytes()
 	if err != nil {
@@ -468,4 +581,198 @@ func (l *vnetFlowEventLog) ToLog(blob storage.Blob) (*Log, error) {
 		Level:      "Informational",
 		Tags:       tags,
 	}, nil
+}
+
+type vnetFlowTuple struct {
+	Raw             string `json:"raw"`
+	Time            int64  `json:"time"`
+	SourceIP        string `json:"sourceIp"`
+	DestinationIP   string `json:"destinationIp"`
+	SourcePort      int64  `json:"sourcePort"`
+	DestinationPort int64  `json:"destinationPort"`
+	Protocol        int64  `json:"protocol"`
+	Direction       string `json:"direction"`
+	State           string `json:"state"`
+	Encryption      string `json:"encryption"`
+	PacketsOut      *int64 `json:"packetsOut,omitempty"`
+	BytesOut        *int64 `json:"bytesOut,omitempty"`
+	PacketsIn       *int64 `json:"packetsIn,omitempty"`
+	BytesIn         *int64 `json:"bytesIn,omitempty"`
+}
+
+type flattenedVnetFlowLog struct {
+	Time              time.Time     `json:"time"`
+	FlowLogGUID       string        `json:"flowLogGUID"`
+	MacAddress        string        `json:"macAddress"`
+	Category          string        `json:"category"`
+	FlowLogResourceID string        `json:"flowLogResourceID"`
+	TargetResourceID  string        `json:"targetResourceID"`
+	FlowLogVersion    int           `json:"flowLogVersion"`
+	OperationName     string        `json:"operationName"`
+	AclID             string        `json:"aclID"`
+	Rule              string        `json:"rule"`
+	Flow              vnetFlowTuple `json:"flow"`
+}
+
+func parseVnetFlowTuple(raw string) (vnetFlowTuple, error) {
+	parts := strings.Split(raw, ",")
+	if len(parts) != 13 {
+		return vnetFlowTuple{}, fmt.Errorf("invalid VNet flow tuple: expected 13 fields, got %d", len(parts))
+	}
+
+	parseNumber := func(name, value string) (int64, error) {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid VNet flow tuple %s: %w", name, err)
+		}
+		return parsed, nil
+	}
+	parseOptionalNumber := func(name, value string) (*int64, error) {
+		if value == "" {
+			return nil, nil
+		}
+		parsed, err := parseNumber(name, value)
+		if err != nil {
+			return nil, err
+		}
+		return &parsed, nil
+	}
+
+	flowTime, err := parseNumber("time", parts[0])
+	if err != nil {
+		return vnetFlowTuple{}, err
+	}
+	sourcePort, err := parseNumber("source port", parts[3])
+	if err != nil {
+		return vnetFlowTuple{}, err
+	}
+	destinationPort, err := parseNumber("destination port", parts[4])
+	if err != nil {
+		return vnetFlowTuple{}, err
+	}
+	protocol, err := parseNumber("protocol", parts[5])
+	if err != nil {
+		return vnetFlowTuple{}, err
+	}
+	packetsOut, err := parseOptionalNumber("packets out", parts[9])
+	if err != nil {
+		return vnetFlowTuple{}, err
+	}
+	bytesOut, err := parseOptionalNumber("bytes out", parts[10])
+	if err != nil {
+		return vnetFlowTuple{}, err
+	}
+	packetsIn, err := parseOptionalNumber("packets in", parts[11])
+	if err != nil {
+		return vnetFlowTuple{}, err
+	}
+	bytesIn, err := parseOptionalNumber("bytes in", parts[12])
+	if err != nil {
+		return vnetFlowTuple{}, err
+	}
+
+	return vnetFlowTuple{
+		Raw:             raw,
+		Time:            flowTime,
+		SourceIP:        parts[1],
+		DestinationIP:   parts[2],
+		SourcePort:      sourcePort,
+		DestinationPort: destinationPort,
+		Protocol:        protocol,
+		Direction:       parts[6],
+		State:           parts[7],
+		Encryption:      parts[8],
+		PacketsOut:      packetsOut,
+		BytesOut:        bytesOut,
+		PacketsIn:       packetsIn,
+		BytesIn:         bytesIn,
+	}, nil
+}
+
+func (l *vnetFlowEventLog) ToTupleLogs(blob storage.Blob) ([]*Log, error) {
+	parsedId, err := arm.ParseResourceID(l.FlowLogResourceID)
+	if err != nil && l.FlowLogResourceID != "" {
+		return nil, err
+	}
+
+	tags := append([]string(nil), DefaultTags...)
+	tags = append(tags, "vnet_flow_split:true")
+
+	var logSource string
+	if parsedId != nil {
+		logSource = sourceTag(parsedId.ResourceType.String())
+	}
+	tags = append(tags, tagsFromResourceId(parsedId)...)
+
+	var logs []*Log
+	for _, flow := range l.FlowRecords.Flows {
+		for _, group := range flow.FlowGroups {
+			for _, rawTuple := range group.FlowTuples {
+				tuple, err := parseVnetFlowTuple(rawTuple)
+				if err != nil {
+					return nil, err
+				}
+				content, err := json.Marshal(flattenedVnetFlowLog{
+					Time:              l.Time,
+					FlowLogGUID:       l.FlowLogGUID,
+					MacAddress:        l.MacAddress,
+					Category:          l.Category,
+					FlowLogResourceID: l.FlowLogResourceID,
+					TargetResourceID:  l.TargetResourceID,
+					FlowLogVersion:    l.FlowLogVersion,
+					OperationName:     l.OperationName,
+					AclID:             flow.AclID,
+					Rule:              group.Rule,
+					Flow:              tuple,
+				})
+				if err != nil {
+					return nil, err
+				}
+				logs = append(logs, &Log{
+					Time:       l.Time,
+					Category:   l.Category,
+					ResourceId: l.FlowLogResourceID,
+					Service:    azureService,
+					Source:     logSource,
+					Content:    content,
+					Container:  blob.Container.Name,
+					Blob:       blob.Name,
+					Level:      "Informational",
+					Tags:       slices.Clone(tags),
+				})
+			}
+		}
+	}
+	if len(logs) == 0 {
+		// Preserve empty parent records and their byte accounting.
+		original, err := l.ToLog(blob)
+		if err != nil {
+			return nil, err
+		}
+		return []*Log{original}, nil
+	}
+	return logs, nil
+}
+
+func (l *vnetFlowEventLog) ToLogs(blob storage.Blob) ([]*Log, error) {
+	if environment.Enabled(environment.SplitVnetFlowTuples) {
+		split, err := l.ToTupleLogs(blob)
+		if err == nil {
+			return split, nil
+		}
+		// Keep the complete, already-scrubbed parent instead of getting stuck
+		// on an unsupported or malformed tuple. This is not a split event.
+		log.WithError(err).Warn("Unable to split VNet flow record; forwarding bundled record")
+		rawLog, fallbackErr := l.ToLog(blob)
+		if fallbackErr != nil {
+			return nil, fallbackErr
+		}
+		return []*Log{rawLog}, nil
+	}
+
+	rawLog, err := l.ToLog(blob)
+	if err != nil {
+		return nil, err
+	}
+	return []*Log{rawLog}, nil
 }
