@@ -6,6 +6,8 @@ The user selected the default `azure-integrations-testing` subscription for sand
 
 The released FA baseline inspected in the lab failed during initial-run import because `azure-mgmt-notificationhubs==8.0.0` imports undeclared `six`. Its downloaded script digest was verified. Pre-feature source revision `026d73237e8b348c28db220af6be4d552cc2e824` already includes the dependency fix. A baseline built from that source is a separate compatibility cell; it does not establish upgrade compatibility with the older released artifact.
 
+The source-built FA baseline's initial run succeeded in the December 4, 2026 lab attempt. The first paused baseline zip upload then exceeded its 900-second deadline, leaving FA installation and forwarding acceptance unproved. That run used validation source `3d9faa737214915f95e70a1c0a1c89e7d128fb3a`; later observer and artifact-binding changes have local coverage only. Cleanup completed an independent 1,085-source scan with zero owned residuals. Repeated cleanup exited successfully with zero new mutations, and the unrelated resource, diagnostic setting and grant matched their recorded pre-cleanup values after both passes. Successful disposal does not satisfy the failed FA cell. Withhold that cell without a configuration or grant workaround.
+
 ## Check the implementation boundary
 
 `ResourceClient` admits case-insensitive `global` locations for existing supported types. `ResourcesTask` places those IDs in the configured control-plane region before initial-run serialization and periodic cache publication. Each source keeps its subscription. Regional placement, filter metadata, diagnostic category discovery, cache schemas, templates, and runtime grants stay compatible.
