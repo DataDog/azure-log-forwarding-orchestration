@@ -481,6 +481,7 @@ class TestLab(unittest.TestCase):
             patch.object(self.lab, "delivery"),
             patch.object(self.lab, "pause"),
             patch.object(self.lab, "stage_tasks"),
+            patch.object(self.lab, "capture_exports"),
             patch.object(self.lab, "capture_grants"),
             patch.object(self.lab, "run_task_once") as run_task,
             patch.object(self.lab, "cache", return_value={}),
@@ -497,6 +498,7 @@ class TestLab(unittest.TestCase):
         with (
             patch.object(self.lab, "delivery") as delivery,
             patch.object(self.lab, "pause"),
+            patch.object(self.lab, "capture_exports"),
             patch.object(
                 self.lab,
                 "stage_tasks",
@@ -1000,6 +1002,78 @@ class TestLab(unittest.TestCase):
         with self.assertRaisesRegex(validation.ValidationError, "left the monitored subscriptions"):
             self.lab.observe_buffers("foreign")
         self.lab.az.assert_not_called()
+
+    def test_export_manifest_preserves_prior_payloads_and_rejects_unresolved_sources(self):
+        regional = (
+            self.lab.rg(self.lab.sub_a, self.config["fixture_groups"][0]) + "/providers/Microsoft.Web/sites/owned"
+        )
+        global_source = (
+            self.lab.rg(self.lab.sub_b, self.config["fixture_groups"][1])
+            + "/providers/Microsoft.Network/trafficManagerProfiles/owned"
+        )
+        self.lab.state.update(
+            paused=True,
+            setting_name="datadog_log_forwarding_abc",
+            sources={
+                regional: {"subscription": self.lab.sub_a, "kind": "regional"},
+                global_source: {"subscription": self.lab.sub_b, "kind": "tm"},
+            },
+        )
+        for sub, group in zip((self.lab.sub_a, self.lab.sub_b), self.config["fixture_groups"], strict=True):
+            self.lab.state["groups"][self.lab.rg(sub, group)] = {"absent_before": True}
+        self.lab.group_owned = Mock(return_value=True)
+        self.lab.wait_for_quiescence = Mock()
+        inventory = {
+            source.lower(): {"id": source, "parent_id": source, "location": location}
+            for source, location in ((regional, self.config["region"]), (global_source, "Global"))
+        }
+        self.lab.source_inventory = Mock(
+            side_effect=lambda sub: {
+                key: value for key, value in inventory.items() if key.startswith("/subscriptions/" + sub + "/")
+            }
+        )
+        self.lab.cache = Mock(
+            return_value={
+                sub: {self.config["region"]: {"resources": {source.lower(): config_id}}}
+                for sub, source, config_id in (
+                    (self.lab.sub_a, regional, "111111111111"),
+                    (self.lab.sub_b, global_source, "222222222222"),
+                )
+            }
+        )
+        regional_setting = {
+            "name": self.lab.state["setting_name"],
+            "storageAccountId": self.lab.rg(self.lab.sub_a, self.config["control_plane_group"])
+            + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage111111111111",
+            "logs": [{"category": "AppServiceHTTPLogs", "enabled": True}],
+        }
+        settings = {regional: regional_setting, global_source: None}
+        self.lab.owned_setting = Mock(side_effect=lambda source: copy.deepcopy(settings[source]))
+        baseline = self.lab.capture_exports("baseline")
+        settings[global_source] = {
+            "name": self.lab.state["setting_name"],
+            "storageAccountId": self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage222222222222",
+            "logs": [{"category": "ProbeHealthStatusEvents", "enabled": True}],
+        }
+        candidate = {item["source_id"]: item for item in self.lab.capture_exports("candidate")["sources"]}
+        self.assertEqual(candidate[regional]["before"], regional_setting)
+        self.assertIsNone(candidate[global_source]["before"])
+        self.assertEqual(self.lab.state["evidence"]["exports-baseline"], baseline)
+        with self.assertRaisesRegex(validation.ValidationError, "immutable baseline"):
+            self.lab.capture_exports("baseline")
+        unmatched = (
+            self.lab.rg(self.lab.sub_a, "foreign") + "/providers/Microsoft.Network/trafficManagerProfiles/foreign"
+        )
+        inventory[unmatched.lower()] = {"id": unmatched, "parent_id": unmatched, "location": "global"}
+        settings[unmatched] = regional_setting
+        with self.assertRaisesRegex(validation.ValidationError, "unmatched owned export"):
+            self.lab.capture_exports("unmatched")
+        del inventory[unmatched.lower()]
+        inventory[global_source.lower()]["absent_parent"] = {"resource_id": global_source}
+        with self.assertRaisesRegex(validation.ValidationError, "deleted or missing; retain destinations"):
+            self.lab.capture_exports("deleted")
+        self.assertEqual(self.lab.state["operations"], [])
         self.assertEqual(self.lab.state["operations"], [])
 
     def test_staged_initial_script_reports_its_actual_digest(self):
@@ -1163,6 +1237,7 @@ class TestLab(unittest.TestCase):
                         {
                             "id": parent,
                             "type": "Microsoft.Cdn/profiles",
+                            "location": "GLOBAL",
                             "sku": {"name": "Standard_Microsoft"},
                         }
                     ]
@@ -1192,10 +1267,54 @@ class TestLab(unittest.TestCase):
             self.fail(f"Unexpected command: {args}")
 
         self.lab.az = az
+        inventory = self.lab.source_inventory(sub)
+        self.assertEqual(inventory[child.lower()]["location"], "GLOBAL")
+        self.assertEqual(inventory[child.lower()]["parent_id"], parent)
         residuals = self.lab.audit_residuals()
         self.assertEqual({entry["id"] for entry in residuals}, {owned_grant, child})
         self.assertTrue(all("delete" not in args for args in calls))
         self.assertTrue(self.lab.state["evidence"]["independent-residual-scan"]["complete"])
+
+    def test_source_inventory_refuses_foreign_subscription_results(self):
+        self.lab.az = Mock(
+            return_value=[
+                {
+                    "id": "/subscriptions/foreign/resourceGroups/group/providers/Microsoft.Cdn/profiles/profile",
+                    "type": "Microsoft.Cdn/profiles",
+                }
+            ]
+        )
+        with self.assertRaisesRegex(validation.ValidationError, "left its selected subscription"):
+            self.lab.source_inventory(self.lab.sub_a)
+        self.lab.az.assert_called_once_with(["resource", "list", "--subscription", self.lab.sub_a])
+
+    def test_nested_inventory_requires_independent_parent_absence_proof(self):
+        self.lab.context()
+        parent = self.lab.rg(self.lab.sub_a, "stale") + "/providers/Microsoft.Web/sites/stale"
+        for parent_result in (validation.CLIError("not-found"), {"id": parent}, validation.CLIError("forbidden")):
+            with self.subTest(parent_result=type(parent_result).__name__):
+
+                def az(args, result=parent_result):
+                    if args[:2] == ["resource", "list"]:
+                        return [{"id": parent, "type": "Microsoft.Web/sites", "location": "eastus"}]
+                    if args[:2] == ["provider", "show"]:
+                        return {"resourceTypes": [{"resourceType": "sites/slots", "apiVersions": ["2025-01-01"]}]}
+                    if args[:2] == ["rest", "--method"]:
+                        raise validation.CLIError("not-found")
+                    if args[:2] == ["resource", "show"]:
+                        if isinstance(result, Exception):
+                            raise result
+                        return result
+                    self.fail(str(args))
+
+                self.lab.az = az
+                if isinstance(parent_result, validation.CLIError) and parent_result.category == "not-found":
+                    record = self.lab.source_inventory(self.lab.sub_a)[parent.lower()]
+                    self.assertEqual(record["absent_parent"]["resource_id"], parent)
+                else:
+                    with self.assertRaises(validation.CLIError):
+                        self.lab.source_inventory(self.lab.sub_a)
+        self.assertEqual(self.lab.state["operations"], [])
 
     def test_probe_proof_rejects_initial_up_as_recovery(self):
         source = "/subscriptions/sub/providers/Microsoft.Network/trafficManagerProfiles/source"

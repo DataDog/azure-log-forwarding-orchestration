@@ -2312,6 +2312,7 @@ class Lab:
 
     def exercise_filters(self) -> None:
         self.pause()
+        self.capture_exports("candidate")
         regional = {
             source: self.owned_setting(source)
             for source, info in self.state["sources"].items()
@@ -2984,6 +2985,7 @@ class Lab:
         self.state["phase"] = "candidate-transition"
         self.save()
         self.pause()
+        self.capture_exports("baseline")
         self.stage_tasks("candidate")
         self.capture_grants("candidate")
         self.run_task_once("resources_task", "candidate-discovery")
@@ -3395,18 +3397,10 @@ class Lab:
             )
             self.resolve_absent_grant(target)
 
-    def audit_residuals(self) -> list[dict[str, str]]:
-        if not self.state.get("root_deployment"):
-            return []  # No LFO installer/runtime ever had authority to create these effects.
-        control_plane_id = self.state.get("control_plane_id")
-        if not control_plane_id:
-            return [
-                {
-                    "id": self.state["root_deployment"],
-                    "status": "unknown",
-                    "reason": "Missing installed ownership identifier; cannot complete independent RBAC/setting scan",
-                }
-            ]
+    def source_inventory(self, sub: str) -> dict[str, dict[str, Any]]:
+        """Enumerate supported parents and nested IDs independently of filters and caches."""
+        if sub not in self.config["subscriptions"]:
+            raise ValidationError("Source inventory requires a monitored subscription")
         constants = ast.parse((Path(__file__).resolve().parents[1] / "control_plane/tasks/constants.py").read_text())
         declarations = {
             node.target.id: node.value
@@ -3422,9 +3416,169 @@ class Lab:
             raise ValidationError("Cannot derive supported nested source inventory")
         nested = ast.literal_eval(nested_node)
         supported.update(nested)
+        metadata = {}
+        resources = self.az(["resource", "list", "--subscription", sub])
+        sources: dict[str, dict[str, Any]] = {}
+        for resource in resources:
+            kind = resource["type"].lower()
+            if kind not in supported:
+                continue
+            if not resource["id"].lower().startswith("/subscriptions/" + sub + "/"):
+                raise ValidationError("Source inventory left its selected subscription")
+            parent = {"parent_id": resource["id"], "parent_type": kind, "location": resource.get("location")}
+            sources[resource["id"].lower()] = {"id": resource["id"], **parent}
+            for child in nested.get(kind, []):
+                if kind == "microsoft.storage/storageaccounts":
+                    source = resource["id"] + "/" + child + "/default"
+                    sources[source.lower()] = {"id": source, **parent}
+                    continue
+                if kind == "microsoft.cdn/profiles" and resource.get("sku", {}).get("name") in {
+                    "Standard_AzureFrontDoor",
+                    "Premium_AzureFrontDoor",
+                }:
+                    continue  # These SKUs have no legacy CDN endpoints collection.
+                namespace, parent_type = kind.split("/", 1)
+                if namespace not in metadata:
+                    provider = self.az(
+                        [
+                            "provider",
+                            "show",
+                            "--namespace",
+                            namespace,
+                            "--subscription",
+                            sub,
+                        ]
+                    )
+                    metadata[namespace] = {entry["resourceType"].lower(): entry for entry in provider["resourceTypes"]}
+                entry = metadata[namespace].get(parent_type + "/" + child)
+                if not entry:
+                    raise ValidationError("Missing nested-source API metadata; independent scan incomplete")
+                versions = [version for version in entry["apiVersions"] if "preview" not in version.lower()]
+                version = entry.get("defaultApiVersion") or (sorted(versions, reverse=True)[0] if versions else None)
+                if not version:
+                    raise ValidationError("Missing nested-source API version; independent scan incomplete")
+                url = self.rest_url(resource["id"] + "/" + child, version)
+                visited = set()
+                while url:
+                    if (
+                        not url.startswith(self.cloud["endpoints"]["resourceManager"].rstrip("/") + "/")
+                        or url in visited
+                    ):
+                        raise ValidationError("Invalid source-inventory pagination")
+                    visited.add(url)
+                    try:
+                        page = self.az(["rest", "--method", "get", "--url", url])
+                    except CLIError as exc:
+                        if exc.category != "not-found" or self.exists(resource["id"]):
+                            raise
+                        proof = {
+                            "resource_id": resource["id"],
+                            "observed_at": datetime.now(UTC).isoformat(),
+                            "result": "authoritative parent absence",
+                        }
+                        for record in sources.values():
+                            if record["parent_id"].lower() == resource["id"].lower():
+                                record["absent_parent"] = proof
+                        break
+                    for item in page["value"]:
+                        if not item["id"].lower().startswith(resource["id"].lower() + "/"):
+                            raise ValidationError("Nested source inventory left its parent")
+                        sources[item["id"].lower()] = {"id": item["id"], **parent}
+                    url = page.get("nextLink")
+                if sources[resource["id"].lower()].get("absent_parent"):
+                    break
+        return sources
+
+    def capture_exports(self, label: str) -> dict[str, Any]:
+        if not self.state.get("paused"):
+            raise ValidationError("Export inventory requires quiescent writers and updater")
+        self.wait_for_quiescence()
+        for sub, group in zip((self.sub_a, self.sub_b), self.config["fixture_groups"], strict=True):
+            target = self.rg(sub, group)
+            record = self.state["groups"].get(target)
+            if record is None or not self.group_owned(target, record):
+                raise ValidationError("Fixture ownership changed before export inventory")
+        baseline = self.state["evidence"].get("exports-baseline")
+        if label == "baseline" and baseline is not None:
+            raise ValidationError("Cannot overwrite the immutable baseline export inventory")
+        if label != "baseline" and baseline is None:
+            raise ValidationError("Capture the baseline export inventory before later snapshots")
+        before = {item["source_id"].lower(): item for item in baseline["sources"]} if baseline else {}
+        known = {source.lower(): info for source, info in self.state["sources"].items()}
+        assignments = self.cache("assignments.json")
+        inventory = {}
+        for sub in self.config["subscriptions"]:
+            inventory.update(self.source_inventory(sub))
+        required = set(known) | {
+            source for source, item in before.items() if item["controlled"] or item["current"] is not None
+        }
+        if any(source not in inventory or inventory[source].get("absent_parent") for source in required):
+            raise ValidationError("An enrolled or lab source is deleted or missing; retain destinations")
+        observed = []
+        absences = {}
+        for source, record in sorted(inventory.items()):
+            if record.get("absent_parent"):
+                absences[record["parent_id"].lower()] = record["absent_parent"]
+                continue
+            location = record["location"]
+            if not isinstance(location, str) or not location:
+                raise ValidationError("Unclassified source location prevents complete global export inventory")
+            owner = known.get(source) or known.get(record["parent_id"].lower())
+            global_source = location.lower() == "global"
+            if source in known and (known[source]["kind"] != "regional") != global_source:
+                raise ValidationError("A fixture source's actual location differs from its claimed kind")
+            if not global_source and owner is None:
+                continue
+            setting = self.owned_setting(record["id"])
+            if setting is not None:
+                if owner is None or setting["name"].lower() != self.state["setting_name"]:
+                    raise ValidationError("An unmatched owned export requires reconciliation before reset or recovery")
+                sub = owner["subscription"]
+                config_id = assignments.get(sub, {}).get(self.config["region"], {}).get("resources", {}).get(source)
+                expected = (
+                    self.rg(sub, self.config["control_plane_group"])
+                    + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage"
+                    + str(config_id)
+                )
+                if not config_id or setting.get("storageAccountId", "").lower() != expected.lower():
+                    raise ValidationError("Export destination differs from the observed assignment")
+            if label == "baseline" and global_source and setting is not None:
+                raise ValidationError("Baseline global rejection is contradicted by an active owned export")
+            observed.append(
+                {
+                    "source_id": record["id"],
+                    "parent_id": record["parent_id"],
+                    "location": location,
+                    "controlled": owner is not None,
+                    "before": before.get(source, {}).get("current"),
+                    "current": setting,
+                }
+            )
+        snapshot = {
+            "observed_at": datetime.now(UTC).isoformat(),
+            "scope": "supported global sources plus recorded lab sources and their nested IDs",
+            "sources": observed,
+            "absent_parents": list(absences.values()),
+            "complete": True,
+        }
+        self.evidence("exports-" + label, snapshot)
+        return snapshot
+
+    def audit_residuals(self) -> list[dict[str, str]]:
+        if not self.state.get("root_deployment"):
+            return []  # No LFO installer/runtime ever had authority to create these effects.
+        control_plane_id = self.state.get("control_plane_id")
+        if not control_plane_id:
+            return [
+                {
+                    "id": self.state["root_deployment"],
+                    "status": "unknown",
+                    "reason": "Missing installed ownership identifier; cannot complete independent RBAC/setting scan",
+                }
+            ]
         residuals = []
         scanned = 0
-        metadata = {}
+        absent_parents = {}
         baseline = self.state["evidence"]["preflight"]["inventories"]
         for sub in self.config["subscriptions"]:
             prior = {entry["id"].lower() for key in ("grants", "roles") for entry in baseline[sub][key]}
@@ -3468,63 +3622,11 @@ class Lab:
                             "reason": "Independent inventory found an owned role",
                         }
                     )
-            resources = self.az(["resource", "list", "--subscription", sub])
-            sources = {}
-            for resource in resources:
-                kind = resource["type"].lower()
-                if kind not in supported:
+            for source_record in self.source_inventory(sub).values():
+                if source_record.get("absent_parent"):
+                    absent_parents[source_record["parent_id"].lower()] = source_record["absent_parent"]
                     continue
-                sources[resource["id"].lower()] = resource["id"]
-                for child in nested.get(kind, []):
-                    if kind == "microsoft.storage/storageaccounts":
-                        source = resource["id"] + "/" + child + "/default"
-                        sources[source.lower()] = source
-                        continue
-                    if kind == "microsoft.cdn/profiles" and resource.get("sku", {}).get("name") in {
-                        "Standard_AzureFrontDoor",
-                        "Premium_AzureFrontDoor",
-                    }:
-                        continue  # These SKUs have no legacy CDN endpoints collection.
-                    namespace, parent_type = kind.split("/", 1)
-                    if namespace not in metadata:
-                        provider = self.az(
-                            [
-                                "provider",
-                                "show",
-                                "--namespace",
-                                namespace,
-                                "--subscription",
-                                sub,
-                            ]
-                        )
-                        metadata[namespace] = {
-                            entry["resourceType"].lower(): entry for entry in provider["resourceTypes"]
-                        }
-                    entry = metadata[namespace].get(parent_type + "/" + child)
-                    if not entry:
-                        raise ValidationError("Missing nested-source API metadata; independent scan incomplete")
-                    versions = [version for version in entry["apiVersions"] if "preview" not in version.lower()]
-                    version = entry.get("defaultApiVersion") or (
-                        sorted(versions, reverse=True)[0] if versions else None
-                    )
-                    if not version:
-                        raise ValidationError("Missing nested-source API version; independent scan incomplete")
-                    url = self.rest_url(resource["id"] + "/" + child, version)
-                    visited = set()
-                    while url:
-                        if (
-                            not url.startswith(self.cloud["endpoints"]["resourceManager"].rstrip("/") + "/")
-                            or url in visited
-                        ):
-                            raise ValidationError("Invalid source-inventory pagination")
-                        visited.add(url)
-                        page = self.az(["rest", "--method", "get", "--url", url])
-                        for item in page["value"]:
-                            if not item["id"].lower().startswith(resource["id"].lower() + "/"):
-                                raise ValidationError("Nested source inventory left its parent")
-                            sources[item["id"].lower()] = item["id"]
-                        url = page.get("nextLink")
-            for source in sources.values():
+                source = source_record["id"]
                 try:
                     settings = self.az(
                         [
@@ -3557,6 +3659,7 @@ class Lab:
             {
                 "subscriptions": self.config["subscriptions"],
                 "sources_scanned": scanned,
+                "absent_parents": list(absent_parents.values()),
                 "complete": True,
                 "owned_residual_count": len(residuals),
             },
