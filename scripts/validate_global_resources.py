@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA = 1
+SCHEMA = 2
 HARNESS_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PINS = {
     "caj": "490c63e95cc46db09a5d27eff22bc546dc0af20b",
@@ -395,10 +395,19 @@ class Lab:
         self.path = run_dir / "state.json"
         if self.path.exists():
             self.state = json.loads(self.path.read_text())
-            if self.state["schema"] != SCHEMA or digest(self.state["config"]) != self.state["config_digest"]:
+            if (
+                type(self.state["schema"]) is not int
+                or self.state["schema"] not in {1, SCHEMA}
+                or digest(self.state["config"]) != self.state["config_digest"]
+            ):
                 raise ValidationError("Invalid or changed run state")
             if config is not None and digest(config) != self.state["config_digest"]:
                 raise ValidationError("Run directory is sealed to a different configuration")
+            if self.state["schema"] != SCHEMA:
+                self.state.setdefault("migrations", []).append(
+                    {"from": self.state["schema"], "to": SCHEMA, "at": datetime.now(UTC).isoformat()}
+                )
+                self.state["schema"] = SCHEMA
         else:
             if config is None:
                 raise ValidationError("No recorded run")
@@ -439,6 +448,24 @@ class Lab:
     def evidence(self, name: str, value: Any) -> None:
         self.state["evidence"][name] = redact(value)
         self.save()
+
+    @contextlib.contextmanager
+    def cleanup_hold(self, key: str, reason: str) -> Iterator[None]:
+        self.state.setdefault("cleanup_holds", {})[key] = {"since": datetime.now(UTC).isoformat(), "reason": reason}
+        self.save()
+        try:
+            yield
+        except BaseException as exc:
+            self.state["cleanup_holds"][key]["reason"] = (
+                str(exc) if isinstance(exc, ValidationError) else type(exc).__name__
+            )
+            self.save()
+            raise
+        else:
+            self.state["cleanup_holds"].pop(key)
+            if not self.state["cleanup_holds"]:
+                self.state.pop("cleanup_holds")
+            self.save()
 
     def mutate(self, label: str, target: str, args: list[str]) -> Any:
         operation = {
@@ -3492,76 +3519,85 @@ class Lab:
     def capture_exports(self, label: str) -> dict[str, Any]:
         if not self.state.get("paused"):
             raise ValidationError("Export inventory requires quiescent writers and updater")
-        self.wait_for_quiescence()
-        for sub, group in zip((self.sub_a, self.sub_b), self.config["fixture_groups"], strict=True):
-            target = self.rg(sub, group)
-            record = self.state["groups"].get(target)
-            if record is None or not self.group_owned(target, record):
-                raise ValidationError("Fixture ownership changed before export inventory")
         baseline = self.state["evidence"].get("exports-baseline")
         if label == "baseline" and baseline is not None:
             raise ValidationError("Cannot overwrite the immutable baseline export inventory")
         if label != "baseline" and baseline is None:
             raise ValidationError("Capture the baseline export inventory before later snapshots")
-        before = {item["source_id"].lower(): item for item in baseline["sources"]} if baseline else {}
-        known = {source.lower(): info for source, info in self.state["sources"].items()}
-        assignments = self.cache("assignments.json")
-        inventory = {}
-        for sub in self.config["subscriptions"]:
-            inventory.update(self.source_inventory(sub))
-        required = set(known) | {
-            source for source, item in before.items() if item["controlled"] or item["current"] is not None
-        }
-        if any(source not in inventory or inventory[source].get("absent_parent") for source in required):
-            raise ValidationError("An enrolled or lab source is deleted or missing; retain destinations")
-        observed = []
-        absences = {}
-        for source, record in sorted(inventory.items()):
-            if record.get("absent_parent"):
-                absences[record["parent_id"].lower()] = record["absent_parent"]
-                continue
-            location = record["location"]
-            if not isinstance(location, str) or not location:
-                raise ValidationError("Unclassified source location prevents complete global export inventory")
-            owner = known.get(source) or known.get(record["parent_id"].lower())
-            global_source = location.lower() == "global"
-            if source in known and (known[source]["kind"] != "regional") != global_source:
-                raise ValidationError("A fixture source's actual location differs from its claimed kind")
-            if not global_source and owner is None:
-                continue
-            setting = self.owned_setting(record["id"])
-            if setting is not None:
-                if owner is None or setting["name"].lower() != self.state["setting_name"]:
-                    raise ValidationError("An unmatched owned export requires reconciliation before reset or recovery")
-                sub = owner["subscription"]
-                config_id = assignments.get(sub, {}).get(self.config["region"], {}).get("resources", {}).get(source)
-                expected = (
-                    self.rg(sub, self.config["control_plane_group"])
-                    + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage"
-                    + str(config_id)
-                )
-                if not config_id or setting.get("storageAccountId", "").lower() != expected.lower():
-                    raise ValidationError("Export destination differs from the observed assignment")
-            if label == "baseline" and global_source and setting is not None:
-                raise ValidationError("Baseline global rejection is contradicted by an active owned export")
-            observed.append(
-                {
-                    "source_id": record["id"],
-                    "parent_id": record["parent_id"],
-                    "location": location,
-                    "controlled": owner is not None,
-                    "before": before.get(source, {}).get("current"),
-                    "current": setting,
-                }
+        with self.cleanup_hold("export-inventory", "Owned export inventory has not completed"):
+            self.wait_for_quiescence()
+            for sub, group in zip((self.sub_a, self.sub_b), self.config["fixture_groups"], strict=True):
+                target = self.rg(sub, group)
+                record = self.state["groups"].get(target)
+                if record is None or not self.group_owned(target, record):
+                    raise ValidationError("Fixture ownership changed before export inventory: " + target)
+            before = {item["source_id"].lower(): item for item in baseline["sources"]} if baseline else {}
+            known = {source.lower(): info for source, info in self.state["sources"].items()}
+            assignments = self.cache("assignments.json")
+            inventory = {}
+            for sub in self.config["subscriptions"]:
+                inventory.update(self.source_inventory(sub))
+            required = set(known) | {
+                source for source, item in before.items() if item["controlled"] or item["current"] is not None
+            }
+            missing = sorted(
+                source for source in required if source not in inventory or inventory[source].get("absent_parent")
             )
-        snapshot = {
-            "observed_at": datetime.now(UTC).isoformat(),
-            "scope": "supported global sources plus recorded lab sources and their nested IDs",
-            "sources": observed,
-            "absent_parents": list(absences.values()),
-            "complete": True,
-        }
-        self.evidence("exports-" + label, snapshot)
+            if missing:
+                raise ValidationError(
+                    "An enrolled or lab source is deleted or missing; retain destinations: " + ", ".join(missing)
+                )
+            observed = []
+            absences = {}
+            for source, record in sorted(inventory.items()):
+                if record.get("absent_parent"):
+                    absences[record["parent_id"].lower()] = record["absent_parent"]
+                    continue
+                location = record["location"]
+                if not isinstance(location, str) or not location:
+                    raise ValidationError("Unclassified source location prevents complete global export inventory")
+                owner = known.get(source) or known.get(record["parent_id"].lower())
+                global_source = location.lower() == "global"
+                if source in known and (known[source]["kind"] != "regional") != global_source:
+                    raise ValidationError("A fixture source's actual location differs from its claimed kind")
+                if not global_source and owner is None:
+                    continue
+                setting = self.owned_setting(record["id"])
+                if setting is not None:
+                    if owner is None or setting["name"].lower() != self.state["setting_name"]:
+                        raise ValidationError(
+                            "An unmatched owned export requires reconciliation before reset or recovery: "
+                            + record["id"]
+                        )
+                    sub = owner["subscription"]
+                    config_id = assignments.get(sub, {}).get(self.config["region"], {}).get("resources", {}).get(source)
+                    expected = (
+                        self.rg(sub, self.config["control_plane_group"])
+                        + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage"
+                        + str(config_id)
+                    )
+                    if not config_id or setting.get("storageAccountId", "").lower() != expected.lower():
+                        raise ValidationError("Export destination differs from the observed assignment")
+                if label == "baseline" and global_source and setting is not None:
+                    raise ValidationError("Baseline global rejection is contradicted by an active owned export")
+                observed.append(
+                    {
+                        "source_id": record["id"],
+                        "parent_id": record["parent_id"],
+                        "location": location,
+                        "controlled": owner is not None,
+                        "before": before.get(source, {}).get("current"),
+                        "current": setting,
+                    }
+                )
+            snapshot = {
+                "observed_at": datetime.now(UTC).isoformat(),
+                "scope": "supported global sources plus recorded lab sources and their nested IDs",
+                "sources": observed,
+                "absent_parents": list(absences.values()),
+                "complete": True,
+            }
+            self.evidence("exports-" + label, snapshot)
         return snapshot
 
     def audit_residuals(self) -> list[dict[str, str]]:
@@ -3714,6 +3750,21 @@ class Lab:
                 self.discover_tasks()
         with contextlib.suppress(ValidationError):
             self.pause()
+        if self.state.get("cleanup_holds"):
+            for target in self.group_ids():
+                residuals.append(
+                    {
+                        "id": target,
+                        "status": "retained",
+                        "reason": "Unresolved cleanup hold; preserve sources, destinations and forwarders",
+                    }
+                )
+            atomic_json(self.root / "residuals.json", residuals)
+            self.state["phase"] = "cleanup-failed"
+            self.save()
+            raise ValidationError(
+                "Cleanup retained destinations; reconcile the durable hold before deleting scopes or grants"
+            )
         try:
             self.delete_grants()
         except (ValidationError, KeyError) as exc:

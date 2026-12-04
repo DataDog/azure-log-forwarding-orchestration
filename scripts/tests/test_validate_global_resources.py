@@ -1069,12 +1069,58 @@ class TestLab(unittest.TestCase):
         settings[unmatched] = regional_setting
         with self.assertRaisesRegex(validation.ValidationError, "unmatched owned export"):
             self.lab.capture_exports("unmatched")
+        self.assertIn("export-inventory", self.lab.state["cleanup_holds"])
         del inventory[unmatched.lower()]
         inventory[global_source.lower()]["absent_parent"] = {"resource_id": global_source}
         with self.assertRaisesRegex(validation.ValidationError, "deleted or missing; retain destinations"):
             self.lab.capture_exports("deleted")
+        self.assertIn("export-inventory", json.loads(self.lab.path.read_text())["cleanup_holds"])
         self.assertEqual(self.lab.state["operations"], [])
+
+    def test_unresolved_export_hold_prevents_scope_and_grant_deletion(self):
+        self.lab.state.update(
+            phase="baseline",
+            paused=True,
+            tasks={},
+            root_deployment="/owned-deployment",
+            cleanup_holds={"export-inventory": {"reason": "Unmatched owned source"}},
+        )
+        self.lab.state["evidence"]["exports-baseline"] = {"sources": [], "complete": True}
+        for target in self.lab.group_ids():
+            self.lab.state["groups"][target] = {"absent_before": True, "confirmed": True}
+            self.azure.resources[target] = {"id": target}
+        before = copy.deepcopy(self.azure.resources)
+        self.lab.cancel_deployments = Mock()
+        self.lab.pause = Mock()
+        self.lab.group_owned = Mock(return_value=True)
+        self.lab.capture_exports = Mock(side_effect=validation.ValidationError("Unmatched owned source"))
+        self.lab.delete_grants = Mock()
+        self.lab.audit_residuals = Mock(return_value=[])
+        failure = None
+        try:
+            self.lab.down()
+        except validation.ValidationError as exc:
+            failure = str(exc)
+        self.assertEqual(self.azure.resources, before, "An unresolved hold must preserve every destination scope")
+        self.assertIn("retained destinations", failure or "")
+        self.lab.delete_grants.assert_not_called()
         self.assertEqual(self.lab.state["operations"], [])
+
+    def test_legacy_journal_migration_protects_retention_from_older_readers(self):
+        state = json.loads(self.lab.path.read_text())
+        state["schema"] = 1
+        validation.atomic_json(self.lab.path, state)
+        migrated = validation.Lab(self.root, az=self.azure)
+        self.assertEqual(migrated.state["schema"], 2)
+        self.assertEqual(json.loads(migrated.path.read_text())["schema"], 2)
+        self.assertEqual(migrated.state["config_digest"], state["config_digest"])
+        self.assertEqual(self.azure.calls, [])
+        with (
+            patch.object(validation, "SCHEMA", 1),
+            self.assertRaisesRegex(validation.ValidationError, "Invalid or changed run state"),
+        ):
+            validation.Lab(self.root, az=self.azure)
+        self.assertEqual(self.azure.calls, [])
 
     def test_staged_initial_script_reports_its_actual_digest(self):
         import contextlib
