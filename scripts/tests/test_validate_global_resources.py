@@ -96,10 +96,33 @@ class TestLab(unittest.TestCase):
         self.lab = validation.Lab(self.root, self.config, self.azure)
 
     def test_changed_role_definition_fails_unchanged_grants_gate(self):
-        assignments = [{"id": "/assignments/b"}, {"id": "/assignments/a"}]
-        definitions = [{"id": "/roles/a", "permissions": [{"actions": ["read"]}]}]
+        resource_id = "/owned/resources-task"
+        self.lab.state["runtime_principals"] = {resource_id: "runtime-principal"}
+        assignments = [
+            {
+                "id": "/assignments/b",
+                "principalId": "runtime-principal",
+                "roleDefinitionId": "/roles/a",
+                "scope": "/subscriptions/owned",
+            },
+            {
+                "id": "/assignments/a",
+                "principalId": "runtime-principal",
+                "roleDefinitionId": "/roles/a",
+                "scope": "/subscriptions/owned",
+            },
+        ]
+        definitions = [
+            {
+                "id": "/roles/a",
+                "permissions": [{"actions": ["read"]}],
+                "assignableScopes": ["/"],
+            }
+        ]
 
         def inventory(args):
+            if args[:2] == ["resource", "show"]:
+                return {"identity": {"principalId": "runtime-principal"}}
             if args[:3] == ["role", "assignment", "list"]:
                 return assignments
             if args[:3] == ["role", "definition", "list"]:
@@ -110,6 +133,22 @@ class TestLab(unittest.TestCase):
         self.lab.capture_grants("baseline")
         assignments.reverse()
         self.lab.capture_grants("candidate")
+        assignments.append(
+            {
+                "id": "/assignments/unrelated",
+                "principalId": "someone-else",
+                "roleDefinitionId": "/roles/unrelated",
+                "scope": "/subscriptions/elsewhere",
+            }
+        )
+        definitions.append(
+            {
+                "id": "/roles/unrelated",
+                "permissions": [{"actions": ["write"]}],
+                "assignableScopes": ["/"],
+            }
+        )
+        self.lab.capture_grants("unrelated-change")
         definitions[0]["permissions"][0]["actions"].append("write")
         with self.assertRaisesRegex(validation.ValidationError, "role definitions changed"):
             self.lab.capture_grants("changed")
@@ -184,6 +223,234 @@ class TestLab(unittest.TestCase):
                     validation.Lab(Path(tmp), config, self.azure)
                 self.assertFalse((Path(tmp) / "state.json").exists())
 
+    def test_traffic_manager_cli_envelope_preserves_returned_id_proof(self):
+        target = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.Network/trafficManagerProfiles/profile"
+        process = Mock(returncode=0, pid=12345)
+        process.communicate.return_value = (
+            json.dumps({"TrafficManagerProfile": {"id": target}}),
+            "",
+        )
+        self.lab.az = validation.Azure(10)
+        with patch.object(subprocess, "Popen", return_value=process):
+            result = self.lab.create(
+                "Traffic Manager",
+                target,
+                ["network", "traffic-manager", "profile", "create"],
+                self.lab.sub_a,
+            )
+        self.assertEqual(result["id"], target)
+        self.assertEqual(self.lab.state["operations"][-1]["returned_id"], target)
+
+    def test_rest_absence_requires_a_known_structured_error_code(self):
+        for code, expected in (
+            ("RoleAssignmentNotFound", "not-found"),
+            ("ResourceGroupNotFound", "not-found"),
+            ("UnknownError", "command-error"),
+            ("AuthorizationFailed", "forbidden"),
+        ):
+            with self.subTest(code=code):
+                process = Mock(returncode=1)
+                process.communicate.return_value = (
+                    "",
+                    "ERROR: Not Found(" + json.dumps({"error": {"code": code, "message": "withheld"}}) + ")\n",
+                )
+                with (
+                    patch.object(subprocess, "Popen", return_value=process),
+                    self.assertRaises(validation.CLIError) as failure,
+                ):
+                    validation.Azure(10)(["rest", "--method", "get"])
+                self.assertEqual(failure.exception.category, expected)
+
+    def test_removing_final_filter_tag_accepts_null_tags(self):
+        target = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.Network/trafficManagerProfiles/profile"
+        self.lab.az = Mock(side_effect=[None, {"id": target, "tags": None}])
+        self.lab.tag(target, False)
+        self.assertEqual(self.lab.state["operations"][-1]["status"], "complete")
+
+    def test_function_host_key_is_private_and_drain_waits_for_zero_invocations(self):
+        self.lab.config["mode"] = "fa"
+        target = (
+            self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.Web/sites/resources-task-abc"
+        )
+        self.lab.state["tasks"] = {"resources_task": target}
+        states = iter(
+            [
+                {
+                    "state": "InProgress",
+                    "outstandingInvocations": 1,
+                    "outstandingRetries": 0,
+                },
+                {
+                    "state": "Completed",
+                    "outstandingInvocations": 0,
+                    "outstandingRetries": 0,
+                },
+            ]
+        )
+
+        def az(args):
+            if args[:2] == ["functionapp", "show"]:
+                return {"defaultHostName": "resources-task-abc.azurewebsites.net"}
+            if args[:3] == ["functionapp", "keys", "list"]:
+                return {"masterKey": "HOST_KEY_CANARY"}
+            if args[:2] == ["rest", "--method"]:
+                headers = Path(args[args.index("--headers") + 1].removeprefix("@"))
+                self.assertEqual(headers.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(
+                    json.loads(headers.read_text()),
+                    {"x-functions-key": "HOST_KEY_CANARY"},
+                )
+                self.assertNotIn("HOST_KEY_CANARY", str(args))
+                return next(states) if args[2] == "get" else None
+            self.fail(f"Unexpected command: {args}")
+
+        outcomes = []
+
+        def wait(probe, seconds):
+            outcomes.extend([probe(), probe()])
+            self.assertTrue(outcomes[-1])
+
+        self.lab.az = az
+        with patch.object(self.lab, "wait", side_effect=wait):
+            self.lab.drain_function("resources_task")
+        self.assertEqual(outcomes, [False, True])
+        self.assertFalse(list(self.root.glob(".parameters-host-*")))
+        self.assertNotIn("HOST_KEY_CANARY", self.lab.path.read_text())
+        self.assertEqual(self.lab.state["operations"][-1]["status"], "complete")
+
+    def test_task_telemetry_excludes_late_old_records_and_blocks_authorization_errors(
+        self,
+    ):
+        self.lab.state["control_plane_id"] = "abc123"
+
+        def event(event_id, emitted_at, level, message):
+            return {
+                "id": event_id,
+                "attributes": {
+                    "status": level,
+                    "message": message,
+                    "attributes": {"execution_id": event_id, "time": emitted_at},
+                },
+            }
+
+        old = event("old-execution", "2026-12-04T00:00:00+00:00", "info", "old")
+        fresh = event(
+            "new-execution",
+            "2026-12-04T00:02:00+00:00",
+            "info",
+            "Collected 403 resources; AccountKey=CANARY",
+        )
+        forbidden = event(
+            "failed-execution",
+            "2026-12-04T00:02:00+00:00",
+            "warning",
+            "AuthorizationFailed 403",
+        )
+        with patch.object(self.lab, "datadog_search", return_value={"data": [old, fresh]}):
+            records = self.lab.task_telemetry("resources_task", "2026-12-04T00:01:00+00:00")
+        self.assertEqual([record["execution_id"] for record in records], ["new-execution"])
+        self.assertNotIn("CANARY", json.dumps(records))
+        with (
+            patch.object(self.lab, "datadog_search", return_value={"data": [forbidden]}),
+            self.assertRaisesRegex(validation.ValidationError, "Runtime task reported an error"),
+        ):
+            self.lab.task_telemetry("resources_task", "2026-12-04T00:01:00+00:00")
+
+    def test_controlled_job_waits_for_the_exact_execution_to_succeed(self):
+        target = (
+            self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+            + "/providers/Microsoft.App/jobs/resources-task"
+        )
+        self.lab.state.update(tasks={"resources_task": target}, paused=True)
+        self.lab.az = Mock(return_value={"name": "owned-execution"})
+        executions = [
+            [
+                {"name": "other-execution", "properties": {"status": "Succeeded"}},
+                {"name": "owned-execution", "properties": {"status": "Running"}},
+            ],
+            [{"name": "owned-execution", "properties": {"status": "Succeeded"}}],
+        ]
+        outcomes = []
+
+        def wait(probe, seconds):
+            outcomes.extend([probe(), probe()])
+            self.assertTrue(outcomes[-1])
+
+        with (
+            patch.object(self.lab, "wait_for_quiescence"),
+            patch.object(self.lab, "job_executions", side_effect=executions),
+            patch.object(
+                self.lab,
+                "task_telemetry",
+                return_value=[{"execution_id": "runtime-id", "event_id": "event"}],
+            ),
+            patch.object(self.lab, "wait", side_effect=wait),
+        ):
+            self.lab.run_task_once("resources_task", "candidate-discovery")
+        self.assertEqual(outcomes, [False, True])
+        self.assertTrue(self.lab.state["paused"])
+        self.assertTrue(any(key.startswith("task-barrier-") for key in self.lab.state["evidence"]))
+
+    def test_constraint_preflight_checks_relevant_capacity_not_unrelated_zero_skus(
+        self,
+    ):
+        self.lab.context()
+
+        def az(args):
+            if args[:2] == ["rest", "--method"]:
+                namespace = "Microsoft.Web" if "Microsoft.Web" in args[args.index("--url") + 1] else "Microsoft.App"
+                rows = (
+                    [
+                        {"name": {"value": "B1"}, "currentValue": 5, "limit": 6},
+                        {"name": {"value": "Y1"}, "currentValue": 0, "limit": 0},
+                    ]
+                    if namespace == "Microsoft.Web"
+                    else [
+                        {
+                            "name": {"value": "ManagedEnvironmentCount"},
+                            "currentValue": 15,
+                            "limit": 50,
+                        }
+                    ]
+                )
+                return {"value": rows}
+            if args[:3] == ["policy", "assignment", "list"]:
+                return [
+                    {
+                        "id": "/policy",
+                        "parameters": {"secret": "CANARY"},
+                        "policyDefinitionId": "/definition",
+                    }
+                ]
+            self.fail(f"Unexpected command: {args}")
+
+        self.lab.az = az
+        observations = self.lab.observe_constraints()
+        self.assertEqual(observations[self.lab.sub_a]["quotas"]["Microsoft.Web"][1]["limit"], 0)
+        self.assertNotIn("CANARY", self.lab.path.read_text())
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def test_exhausted_basic_quota_fails_before_any_creation(self):
+        self.lab.context()
+        self.lab.az = Mock(
+            side_effect=[
+                {"value": [{"name": {"value": "B1"}, "currentValue": 6, "limit": 6}]},
+                {
+                    "value": [
+                        {
+                            "name": {"value": "ManagedEnvironmentCount"},
+                            "currentValue": 15,
+                            "limit": 50,
+                        }
+                    ]
+                },
+            ]
+        )
+        with self.assertRaisesRegex(validation.ValidationError, "No existing quota headroom for B1"):
+            self.lab.observe_constraints()
+        self.assertEqual(self.lab.state["operations"], [])
+
     def test_subscription_and_group_case_aliases_are_rejected(self):
         config = copy.deepcopy(self.config)
         subscription = "abcdefab-cdef-abcd-efab-cdefabcdefab"
@@ -197,12 +464,37 @@ class TestLab(unittest.TestCase):
         with self.assertRaisesRegex(validation.ValidationError, "distinct"):
             validation.validate_config(config)
 
+    def test_periodic_resume_cannot_hide_failed_controlled_discovery(self):
+        source = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.Network/trafficManagerProfiles/global"
+        self.lab.state.update(
+            phase="baseline",
+            sources={source: {"subscription": self.lab.sub_a, "kind": "tm"}},
+        )
+        with (
+            patch.object(self.lab, "delivery"),
+            patch.object(self.lab, "pause"),
+            patch.object(self.lab, "stage_tasks"),
+            patch.object(self.lab, "capture_grants"),
+            patch.object(self.lab, "run_task_once") as run_task,
+            patch.object(self.lab, "cache", return_value={}),
+            patch.object(self.lab, "resume_periodic") as resume,
+            self.assertRaisesRegex(validation.ValidationError, "Controlled discovery did not publish"),
+        ):
+            self.lab.verify()
+        run_task.assert_called_once_with("resources_task", "candidate-discovery")
+        resume.assert_not_called()
+        self.assertEqual(self.lab.state["phase"], "candidate-transition")
+
     def test_interrupted_candidate_switch_cannot_be_retried_as_baseline(self):
         self.lab.state["phase"] = "baseline"
         with (
             patch.object(self.lab, "delivery") as delivery,
             patch.object(self.lab, "pause"),
-            patch.object(self.lab, "stage_tasks", side_effect=validation.ValidationError("interrupted")),
+            patch.object(
+                self.lab,
+                "stage_tasks",
+                side_effect=validation.ValidationError("interrupted"),
+            ),
         ):
             with self.assertRaisesRegex(validation.ValidationError, "interrupted"):
                 self.lab.verify()
@@ -231,7 +523,10 @@ class TestLab(unittest.TestCase):
             patch.object(self.lab, "down") as down,
             patch("sys.stderr"),
         ):
-            self.assertEqual(validation.main(["run", "--config", str(config_path), "--run-dir", str(self.root)]), 1)
+            self.assertEqual(
+                validation.main(["run", "--config", str(config_path), "--run-dir", str(self.root)]),
+                1,
+            )
         up.assert_not_called()
         down.assert_not_called()
 
@@ -242,7 +537,10 @@ class TestLab(unittest.TestCase):
         configurations = iter(["Schedule", "Manual", "Manual", "Manual", "Manual"])
         self.lab.az = Mock(
             side_effect=lambda args: {
-                "properties": {"configuration": {"triggerType": next(configurations)}, "provisioningState": "Succeeded"}
+                "properties": {
+                    "configuration": {"triggerType": next(configurations)},
+                    "provisioningState": "Succeeded",
+                }
             }
         )
         executions = [
@@ -275,7 +573,10 @@ class TestLab(unittest.TestCase):
                 [self.config["node_runtime"]],
             ]
         )
-        env = {self.config["datadog_api_key_env"]: "API_CANARY", self.config["datadog_app_key_env"]: "APP_CANARY"}
+        env = {
+            self.config["datadog_api_key_env"]: "API_CANARY",
+            self.config["datadog_app_key_env"]: "APP_CANARY",
+        }
         denied = urllib.error.HTTPError("https://api.example/", 403, "forbidden", Message(), None)
         with (
             patch.object(self.lab, "context"),
@@ -298,14 +599,22 @@ class TestLab(unittest.TestCase):
             if calls == 2:
                 self.assertTrue(probe())
 
-        event = {"id": "correlated-event", "attributes": {"message": "marker AccountKey=CANARY sig=CANARY"}}
+        event = {
+            "id": "correlated-event",
+            "attributes": {"message": "marker AccountKey=CANARY sig=CANARY"},
+        }
         with (
             patch.object(self.lab, "wait", side_effect=wait),
             patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
             patch.object(self.lab, "datadog_search", return_value={"data": [event]}),
         ):
             self.lab.observe_blob_and_datadog(
-                "source", "account", self.lab.sub_a, "marker", "2026-12-04T00:00:00+00:00", False
+                "source",
+                "account",
+                self.lab.sub_a,
+                "marker",
+                "2026-12-04T00:00:00+00:00",
+                False,
             )
         self.assertNotIn("CANARY", self.lab.path.read_text())
         self.assertIn("correlated-event", self.lab.path.read_text())
@@ -313,7 +622,10 @@ class TestLab(unittest.TestCase):
     def test_baseline_rejects_stale_global_assignments_and_exports(self):
         source = "/subscriptions/sub/resourceGroups/group/providers/Microsoft.Network/trafficManagerProfiles/profile"
         sub = self.lab.sub_a
-        self.lab.state.update(sources={source: {"kind": "tm", "subscription": sub}}, setting_name="owned-setting")
+        self.lab.state.update(
+            sources={source: {"kind": "tm", "subscription": sub}},
+            setting_name="owned-setting",
+        )
         stale = {sub: {"westus": {"resources": {source.lower(): "configuration"}}}}
         with (
             patch.object(self.lab, "cache", side_effect=[{}, stale]),
@@ -467,14 +779,19 @@ class TestLab(unittest.TestCase):
         target = f"/subscriptions/{self.lab.sub_a}/providers/Microsoft.Authorization/roleAssignments/owned"
         self.lab.state["deployment_targets"] = [target]
         self.lab.state["operations"] = [
-            {"target": target, "label": "delete owned assignment", "status": "uncertain"},
+            {
+                "target": target,
+                "label": "delete owned assignment",
+                "status": "uncertain",
+            },
             {"target": target, "label": "unresolved create", "status": "uncertain"},
         ]
         self.lab.context()
         self.lab.az = Mock(side_effect=validation.CLIError("not-found"))
         self.lab.delete_grants()
         self.assertEqual(
-            [operation["status"] for operation in self.lab.state["operations"]], ["resolved-by-absence", "uncertain"]
+            [operation["status"] for operation in self.lab.state["operations"]],
+            ["resolved-by-absence", "uncertain"],
         )
 
     def test_preexisting_role_guid_is_protected_across_scope_spellings(self):
@@ -615,7 +932,10 @@ class TestLab(unittest.TestCase):
                     "value": [
                         {
                             "properties": {
-                                "targetResource": {"id": child, "resourceType": "Microsoft.Resources/deployments"}
+                                "targetResource": {
+                                    "id": child,
+                                    "resourceType": "Microsoft.Resources/deployments",
+                                }
                             }
                         }
                         for child in children
@@ -655,7 +975,9 @@ class TestLab(unittest.TestCase):
         owned_grant = f"/subscriptions/{sub}/providers/Microsoft.Authorization/roleAssignments/owned"
         sentinel_grant = f"/subscriptions/{sub}/providers/Microsoft.Authorization/roleAssignments/sentinel"
         self.lab.state.update(
-            root_deployment="/owned-deployment", control_plane_id="abc123", setting_name="datadog_log_forwarding_abc123"
+            root_deployment="/owned-deployment",
+            control_plane_id="abc123",
+            setting_name="datadog_log_forwarding_abc123",
         )
         self.lab.state["evidence"]["preflight"] = {
             "inventories": {subscription: {"grants": [], "roles": []} for subscription in self.config["subscriptions"]}
@@ -677,17 +999,33 @@ class TestLab(unittest.TestCase):
                 return []
             if args[:2] == ["resource", "list"]:
                 return (
-                    [{"id": parent, "type": "Microsoft.Cdn/profiles", "sku": {"name": "Standard_Microsoft"}}]
+                    [
+                        {
+                            "id": parent,
+                            "type": "Microsoft.Cdn/profiles",
+                            "sku": {"name": "Standard_Microsoft"},
+                        }
+                    ]
                     if args[-1] == sub
                     else []
                 )
             if args[:2] == ["provider", "show"]:
-                return {"resourceTypes": [{"resourceType": "profiles/endpoints", "apiVersions": ["2025-01-01"]}]}
+                return {
+                    "resourceTypes": [
+                        {
+                            "resourceType": "profiles/endpoints",
+                            "apiVersions": ["2025-01-01"],
+                        }
+                    ]
+                }
             if args[:2] == ["rest", "--method"]:
                 return {"value": [{"id": child}]}
             if args[:3] == ["monitor", "diagnostic-settings", "list"]:
                 return (
-                    [{"name": "datadog_log_forwarding_abc123"}, {"name": "sentinel-setting"}]
+                    [
+                        {"name": "datadog_log_forwarding_abc123"},
+                        {"name": "sentinel-setting"},
+                    ]
                     if args[-1] == child
                     else [{"name": "sentinel-setting"}]
                 )
@@ -701,10 +1039,17 @@ class TestLab(unittest.TestCase):
 
     def test_probe_proof_rejects_initial_up_as_recovery(self):
         source = "/subscriptions/sub/providers/Microsoft.Network/trafficManagerProfiles/source"
-        window = {"down_requested_at": "2026-12-04T00:01:00+00:00", "up_requested_at": "2026-12-04T00:02:00+00:00"}
+        window = {
+            "down_requested_at": "2026-12-04T00:01:00+00:00",
+            "up_requested_at": "2026-12-04T00:02:00+00:00",
+        }
 
         def event(time, status):
-            return {"time": time, "resourceId": source, "properties": {"endpoint": "unique-endpoint", "status": status}}
+            return {
+                "time": time,
+                "resourceId": source,
+                "properties": {"endpoint": "unique-endpoint", "status": status},
+            }
 
         initial = event("2026-12-04T00:00:30+00:00", "Up")
         down = event("2026-12-04T00:01:30+00:00", "Down")
@@ -720,7 +1065,10 @@ class TestLab(unittest.TestCase):
     def test_probe_proof_keeps_both_blob_identities_and_ingested_transitions(self):
         source = "/subscriptions/sub/providers/Microsoft.Network/trafficManagerProfiles/source"
         marker = "unique-endpoint"
-        window = {"down_requested_at": "2026-12-04T00:01:00+00:00", "up_requested_at": "2026-12-04T00:02:00+00:00"}
+        window = {
+            "down_requested_at": "2026-12-04T00:01:00+00:00",
+            "up_requested_at": "2026-12-04T00:02:00+00:00",
+        }
         down = {
             "time": "2026-12-04T00:01:30+00:00",
             "resourceId": source,
@@ -745,16 +1093,29 @@ class TestLab(unittest.TestCase):
 
         self.lab.az = az
         events = [
-            {"id": record["properties"]["status"], "attributes": {"message": json.dumps(record)}}
+            {
+                "id": record["properties"]["status"],
+                "attributes": {"message": json.dumps(record)},
+            }
             for record in (down, up)
         ]
         with (
             patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
             patch.object(self.lab, "datadog_search", return_value={"data": events}),
-            patch.object(self.lab, "wait", side_effect=lambda probe, seconds: self.assertTrue(probe())),
+            patch.object(
+                self.lab,
+                "wait",
+                side_effect=lambda probe, seconds: self.assertTrue(probe()),
+            ),
         ):
             self.lab.observe_blob_and_datadog(
-                source, "account", self.lab.sub_a, marker, "2026-12-04T00:00:00+00:00", True, window
+                source,
+                "account",
+                self.lab.sub_a,
+                marker,
+                "2026-12-04T00:00:00+00:00",
+                True,
+                window,
             )
         evidence = self.lab.state["evidence"]
         blob = next(value for key, value in evidence.items() if key.startswith("blob-"))

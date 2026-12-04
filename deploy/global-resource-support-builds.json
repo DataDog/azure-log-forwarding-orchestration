@@ -107,7 +107,7 @@
       },
       "qa_artifact_id": null,
       "qa_download_digest_verification": false,
-      "local_verification": "focused behavior, admission probe, and all packaged Python syntax passed; see verify-recovery.log",
+      "local_verification": "Actual digest-matched recovery resources_task.zip rejects every supported global type/case; explicit mixed-case shared-environment cleanup test passed. See verify-recovery-rejection-explicit.log and verify-recovery-cleanup-explicit.log. Original 114-test run excluded only four initial_run tests.",
       "full_stamped_suite": "not used: existing status fixtures hardcode unknown version; see verify-candidate-stamped-suite.log",
       "full_source_suite": "408 passed before version stamping, aligned with CI"
     }
