@@ -3063,6 +3063,7 @@ class TestLab(unittest.TestCase):
     def test_delayed_writer_uses_owned_assignment_and_the_forwarder_json_line_contract(self):
         (_, source), _, _ = self.export_stop_fixture()
         config_id = "123456abcdef"
+        self.lab.state["control_plane_id"] = "123456abcdef"
         self.lab.state["sources"] = {source: {"kind": "tm", "subscription": self.lab.sub_b}}
         self.lab.cache = Mock(
             return_value={self.lab.sub_b: {self.config["region"]: {"resources": {source.lower(): config_id}}}}
@@ -3086,7 +3087,12 @@ class TestLab(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 raw = path.read_text()
                 self.assertEqual(len(raw.splitlines()), 1)
-                saved.update(raw=raw, record=json.loads(raw), blob=args[args.index("--name") + 1])
+                saved.update(
+                    raw=raw,
+                    record=json.loads(raw),
+                    blob=args[args.index("--name") + 1],
+                    container=args[args.index("--container-name") + 1],
+                )
                 self.assertEqual(args[args.index("--overwrite") + 1], "false")
                 return {}
             if args[:3] == ["storage", "blob", "show"]:
@@ -3095,11 +3101,26 @@ class TestLab(unittest.TestCase):
 
         self.lab.az = az
         self.lab.storage_auth = Mock(return_value=contextlib.nullcontext())
-        self.lab.datadog_search = Mock(
-            side_effect=lambda payload: {
-                "data": [{"id": "forwarded", "attributes": {"message": saved["record"]["properties"]["message"]}}]
+
+        def search(payload):
+            expected_tags = ["forwarder:lfo", "control_plane_id:123456abcdef", "config_id:123456abcdef"]
+            event = {
+                "id": "forwarded",
+                "attributes": {
+                    "message": saved["record"]["properties"]["message"],
+                    "tags": expected_tags,
+                    "attributes": {"originContainer": saved["container"], "originBlob": saved["blob"]},
+                },
             }
-        )
+            foreign = copy.deepcopy(event)
+            foreign["id"] = "foreign-forwarder"
+            foreign["attributes"]["tags"][1] = "control_plane_id:000000000000"
+            wrong_blob = copy.deepcopy(event)
+            wrong_blob["id"] = "another-blob"
+            wrong_blob["attributes"]["attributes"]["originBlob"] = "another.json"
+            return {"data": [foreign, wrong_blob, event]}
+
+        self.lab.datadog_search = Mock(side_effect=search)
         self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         proof = self.lab.rehearse_delayed_buffer(account)
         self.assertEqual(proof["datadog_event_ids"], ["forwarded"])

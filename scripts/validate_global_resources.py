@@ -5377,11 +5377,20 @@ class Lab:
                 raise ValidationError("Delayed test write length differs from storage readback")
             checksum = file_digest(path)
         event_ids: list[str] = []
+        required_tags = {
+            "forwarder:lfo",
+            "control_plane_id:" + self.state["control_plane_id"],
+            "config_id:" + account["config_id"],
+        }
 
         def delivered() -> bool:
             result = self.datadog_search(
                 {
-                    "filter": {"from": started.isoformat(), "to": "now", "query": f'"{marker}"'},
+                    "filter": {
+                        "from": started.isoformat(),
+                        "to": "now",
+                        "query": f'"{marker}" ' + " ".join(sorted(required_tags)),
+                    },
                     "page": {"limit": 100},
                 }
             )
@@ -5389,7 +5398,8 @@ class Lab:
                 {
                     item["id"]
                     for item in result["data"]
-                    if isinstance(item.get("id"), str) and marker in json.dumps(item)
+                    if isinstance(item.get("id"), str)
+                    and delivery_event_matches(item, marker, required_tags, {(container, blob)})
                 }
             )
             return bool(event_ids)
@@ -5406,6 +5416,7 @@ class Lab:
             "marker": marker,
             "injected_at": started.isoformat(),
             "datadog_event_ids": event_ids,
+            "forwarder_tags": sorted(required_tags),
             "observed_at": datetime.now(UTC).isoformat(),
         }
         self.evidence("delayed-buffer-rehearsal", proof)
