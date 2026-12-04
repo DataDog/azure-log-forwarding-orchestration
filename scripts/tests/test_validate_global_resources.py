@@ -2116,6 +2116,8 @@ class TestLab(unittest.TestCase):
 
     def datadog_delivery_fixture(self):
         self.lab.state["control_plane_id"] = "123456abcdef"
+        self.lab.state["sources"] = {"source": {"kind": "regional", "host": "owned.example"}}
+        self.lab.http = Mock(return_value=True)
         container = "insights-logs-http"
         blob = "observed.json"
 
@@ -2130,9 +2132,9 @@ class TestLab(unittest.TestCase):
         return {
             "id": "correlated-event",
             "attributes": {
-                "message": "marker AccountKey=CANARY sig=CANARY",
+                "message": "HTTP request received AccountKey=CANARY sig=CANARY",
                 "tags": ["forwarder:lfo", "control_plane_id:123456abcdef", "config_id:123456abcdef"],
-                "attributes": {"originContainer": container, "originBlob": blob},
+                "attributes": {"originContainer": container, "originBlob": blob, "properties": "/marker/marker"},
             },
         }
 
@@ -2154,6 +2156,7 @@ class TestLab(unittest.TestCase):
         self.assertNotIn("CANARY", self.lab.path.read_text())
         self.assertIn("correlated-event", self.lab.path.read_text())
         query = search.call_args.args[0]["filter"]["query"]
+        self.assertTrue(query.startswith('*:"marker" '))
         for tag in event["attributes"]["tags"]:
             self.assertIn(tag, query)
 
@@ -2185,6 +2188,87 @@ class TestLab(unittest.TestCase):
             )
         self.assertFalse(any(key.startswith("datadog-") for key in self.lab.state["evidence"]))
 
+    def test_fresh_scaling_preserves_replayed_assignments_after_reset(self):
+        sources, _, assignments = self.delivery_fixture()
+        source = next(key for key, info in sources.items() if info["kind"] == "regional")
+        sub = sources[source]["subscription"]
+        region = self.lab.config["region"]
+        baseline = copy.deepcopy(assignments)
+        baseline[sub][region]["resources"][source] = "000000000000"
+        fresh = copy.deepcopy(assignments)
+        self.lab.config["scenario"] = "fresh"
+        self.lab.state.update(phase="fresh-transition")
+        self.lab.state["evidence"].update(
+            {"assignments-baseline": baseline, "fresh-initial-run": {"assignments": fresh}}
+        )
+        self.lab.context = Mock()
+        self.lab.fresh_replay = Mock()
+        self.lab.capture_grants = Mock()
+
+        def run(task, label, *, phase):
+            if label == "candidate-diagnostics":
+                raise RuntimeError("reached diagnostics after assignment preservation")
+
+        self.lab.run_task_once = Mock(side_effect=run)
+        with self.assertRaisesRegex(RuntimeError, "reached diagnostics"):
+            self.lab.verify()
+        assignments[sub][region]["resources"][source] = "ffffffffffff"
+        with self.assertRaisesRegex(validation.ValidationError, "changed an established regional assignment"):
+            self.lab.verify()
+        self.assertEqual(baseline[sub][region]["resources"][source], "000000000000")
+        self.assertEqual(fresh[sub][region]["resources"][source], "123456abcdef")
+
+    def test_fixture_marker_is_recorded_and_repeated_until_export_exists(self):
+        event = self.datadog_delivery_fixture()
+        self.lab.state["sources"] = {"source": {"kind": "regional", "host": "owned.example"}}
+        original_az = self.lab.az
+        reads = 0
+
+        def az(args):
+            nonlocal reads
+            if args[:3] == ["storage", "container", "list"]:
+                reads += 1
+                if reads == 1:
+                    return []
+            return original_az(args)
+
+        def http(host, path):
+            stimulus = next(value for key, value in self.lab.state["evidence"].items() if key.startswith("stimulus-"))
+            self.assertEqual((stimulus["source"], stimulus["marker"]), ("source", "marker"))
+            self.assertIsNone(stimulus["attempts"][-1]["succeeded"])
+            self.assertIn("marker", self.lab.path.read_text())
+            self.assertEqual((host, path), ("owned.example", "/marker/marker"))
+            return True
+
+        waits = 0
+
+        def wait(probe, seconds):
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                self.assertFalse(probe())
+            self.assertTrue(probe())
+
+        self.lab.az = az
+        self.lab.http = Mock(side_effect=http)
+        with (
+            patch.object(self.lab, "wait", side_effect=wait),
+            patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
+            patch.object(self.lab, "datadog_search", return_value={"data": [event]}),
+        ):
+            self.lab.observe_blob_and_datadog(
+                "source",
+                "ddlogstorage123456abcdef",
+                self.lab.sub_a,
+                "marker",
+                "2026-12-04T00:00:00+00:00",
+                False,
+            )
+        self.assertEqual(self.lab.http.call_count, 2)
+        blob = next(value for key, value in self.lab.state["evidence"].items() if key.startswith("blob-"))
+        self.assertEqual(len(blob["stimulus"]["attempts"]), 2)
+        self.assertTrue(all(attempt["succeeded"] for attempt in blob["stimulus"]["attempts"]))
+
     def test_delivery_event_requires_owned_tags_and_observed_export_origin(self):
         original = self.datadog_delivery_fixture()
         tags = set(original["attributes"]["tags"])
@@ -2203,6 +2287,7 @@ class TestLab(unittest.TestCase):
                     event["attributes"]["attributes"][key] += "-foreign"
                 else:
                     event["attributes"]["message"] = "different stimulus"
+                    event["attributes"]["attributes"]["properties"] = "different stimulus"
                 self.assertFalse(validation.delivery_event_matches(event, "marker", tags, origins))
 
     def test_baseline_rejects_stale_global_assignments_and_exports(self):

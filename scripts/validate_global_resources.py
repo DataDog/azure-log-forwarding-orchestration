@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import copy
 import fcntl
 import hashlib
 import json
@@ -3981,8 +3982,6 @@ class Lab:
             if info["kind"] == "tm":
                 probe_window = self.probes(source, info)
                 marker = info["endpoint_name"]
-            elif not self.http(info["host"], "/marker/" + marker):
-                raise ValidationError("Fixture marker request failed")
             self.observe_blob_and_datadog(
                 source,
                 storage["name"],
@@ -4124,6 +4123,16 @@ class Lab:
             "control_plane_id:" + self.state["control_plane_id"],
             "config_id:" + account.removeprefix("ddlogstorage"),
         }
+        stimulus: dict[str, Any] | None = None
+        stimulus_key = "stimulus-" + digest(marker + started_at)[:12]
+        if not probe:
+            stimulus = {
+                "source": source,
+                "marker": marker,
+                "started_at": started_at,
+                "host": self.state["sources"][source]["host"],
+                "attempts": [],
+            }
 
         def matches(text: str) -> bool:
             nonlocal current_records
@@ -4145,6 +4154,15 @@ class Lab:
             return bool(current_records)
 
         def blob_arrived() -> bool:
+            if stimulus is not None:
+                attempt: dict[str, Any] = {"requested_at": datetime.now(UTC).isoformat(), "succeeded": None}
+                stimulus["attempts"].append(attempt)
+                self.evidence(stimulus_key, copy.deepcopy(stimulus))
+                attempt["succeeded"] = self.http(stimulus["host"], "/marker/" + marker)
+                attempt["completed_at"] = datetime.now(UTC).isoformat()
+                self.evidence(stimulus_key, copy.deepcopy(stimulus))
+                if not attempt["succeeded"]:
+                    return False
             containers = self.az(
                 [
                     "storage",
@@ -4222,6 +4240,7 @@ class Lab:
                         "probe_window": probe_window,
                         "proofs": list(blob_proofs.values()),
                         "stimulus_started_at": started_at,
+                        "stimulus": copy.deepcopy(stimulus),
                         "observed_at": observed_at.isoformat(),
                         "observed_export_latency_seconds": (observed_at - requested_at).total_seconds(),
                     },
@@ -4237,7 +4256,7 @@ class Lab:
                 "filter": {
                     "from": started_at,
                     "to": "now",
-                    "query": f'"{marker}" ' + " ".join(sorted(required_tags)),
+                    "query": f'*:"{marker}" ' + " ".join(sorted(required_tags)),
                 },
                 "page": {"limit": 100},
             }
@@ -4515,7 +4534,11 @@ class Lab:
             for source, info in self.state["sources"].items()
         ):
             raise ValidationError("Controlled scaling did not assign the expected sources")
-        baseline = self.state["evidence"]["assignments-baseline"]
+        baseline = (
+            self.state["evidence"]["fresh-initial-run"]["assignments"]
+            if self.config["scenario"] == "fresh"
+            else self.state["evidence"]["assignments-baseline"]
+        )
         if any(
             assignments[info["subscription"]][self.config["region"]]["resources"].get(source.lower())
             != baseline[info["subscription"]][self.config["region"]]["resources"].get(source.lower())
@@ -5389,7 +5412,7 @@ class Lab:
                     "filter": {
                         "from": started.isoformat(),
                         "to": "now",
-                        "query": f'"{marker}" ' + " ".join(sorted(required_tags)),
+                        "query": f'*:"{marker}" ' + " ".join(sorted(required_tags)),
                     },
                     "page": {"limit": 100},
                 }
