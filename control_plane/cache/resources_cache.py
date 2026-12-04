@@ -59,10 +59,10 @@ class ResourceMetadata(TypedDict, total=True):
 
 
 RegionToResourcesDict: TypeAlias = dict[str, dict[str, ResourceMetadata]]
-"mapping of region name to dict where key=resource_id and value=resource metadata"
+"Source-location buckets during discovery; physical-region buckets after ResourcesTask placement."
 
 ResourceCache: TypeAlias = dict[str, RegionToResourcesDict]
-"mapping of subscription_id to RegionToResourcesDict"
+"Published mapping of source subscription to physical forwarding regions and resource metadata."
 
 ResourceCacheV1: TypeAlias = dict[str, dict[str, set[str]]]
 "mapping of subscription_id to region to set of resource_id strings"

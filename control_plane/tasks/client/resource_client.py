@@ -93,9 +93,9 @@ def should_ignore_resource(region: str, resource_type: str, resource_name: str) 
     """Determines if we should ignore the resource"""
     name = resource_name.lower()
     return (
-        # we must be able to put a storage account in the same region
+        # regional sources need co-located storage; global sources are placed by ResourcesTask
         # https://learn.microsoft.com/en-us/azure/azure-monitor/essentials/diagnostic-settings#destination-limitations
-        region.lower() not in ALLOWED_STORAGE_ACCOUNT_REGIONS
+        (region.lower() != "global" and region.lower() not in ALLOWED_STORAGE_ACCOUNT_REGIONS)
         # ignore resources that are managed by the control plane
         or any(name.startswith(prefix) for prefix in IGNORED_LFO_PREFIXES)
         # only certain resource types have diagnostic settings, this is a confirmation that the filter worked

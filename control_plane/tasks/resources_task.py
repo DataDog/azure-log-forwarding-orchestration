@@ -23,6 +23,7 @@ from cache.env import (
 )
 from cache.resources_cache import (
     RESOURCE_CACHE_BLOB,
+    RegionToResourcesDict,
     ResourceCache,
     ResourceProviderConfigs,
     deserialize_monitored_subscriptions,
@@ -39,12 +40,27 @@ from tasks.task import Task, task_main
 RESOURCES_TASK_NAME = "resources_task"
 
 
+def place_global_resources(
+    resources_by_location: RegionToResourcesDict, destination_region: str
+) -> RegionToResourcesDict:
+    """Place global sources in a physical region without changing discovery results."""
+    placed = {region: dict(resources) for region, resources in resources_by_location.items() if region != "global"}
+    globals_ = resources_by_location.get("global", {})
+    if globals_:
+        destination = destination_region.lower()
+        if not destination or destination == "global":
+            raise ValueError(f"Invalid control-plane region for global placement: {destination_region!r}")
+        placed[destination] = {**globals_, **placed.get(destination, {})}
+    return placed
+
+
 class ResourcesTask(Task):
     NAME = RESOURCES_TASK_NAME
 
     def __init__(self, resource_cache_state: str, execution_id: str = "", is_initial_run: bool = False) -> None:
         super().__init__(is_initial_run=is_initial_run, execution_id=execution_id)
-        self.base_url = get_azure_mgmt_url(get_config_option(CONTROL_PLANE_REGION_SETTING))
+        self.control_plane_region = get_config_option(CONTROL_PLANE_REGION_SETTING).lower()
+        self.base_url = get_azure_mgmt_url(self.control_plane_region)
         self.monitored_subscriptions = deserialize_monitored_subscriptions(
             getenv(MONITORED_SUBSCRIPTIONS_SETTING) or ""
         )
@@ -131,7 +147,7 @@ class ResourcesTask(Task):
             resource_provider_configs=resource_provider_configs,
         ) as client:
             try:
-                self.resource_cache[subscription_id] = await client.get_resources_per_region()
+                discovered = await client.get_resources_per_region()
             except HttpResponseError as e:
                 self.log.error("Failed to list resources for subscription %s", subscription_id)
                 await self.submit_status_update(
@@ -140,6 +156,26 @@ class ResourcesTask(Task):
                     f"Failed to list resources for subscription {subscription_id}. Reason: {e}",
                 )
                 return
+
+        global_count = len(discovered.get("global", {}))
+        try:
+            placed = place_global_resources(discovered, self.control_plane_region)
+        except ValueError:
+            message = (
+                f"Invalid control-plane region for global placement: target={self.control_plane_region!r}, "
+                f"subscription={subscription_id}, global_count={global_count}"
+            )
+            self.log.error(message)
+            await self.submit_status_update("resources_list", StatusCode.DESERIALIZATION_ERROR, message)
+            raise
+        self.resource_cache[subscription_id] = placed
+        if global_count:
+            self.log.info(
+                "Subscription %s: placed %s global resources in %s",
+                subscription_id,
+                global_count,
+                self.control_plane_region,
+            )
 
     async def write_caches(self, is_schema_upgrade: bool = False) -> None:
         if is_schema_upgrade:

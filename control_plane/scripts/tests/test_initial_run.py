@@ -3,10 +3,14 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
 # stdlib
+from json import dumps
 from os import environ
+
+from cache.resources_cache import ResourceMetadata
 
 # project
 from scripts.initial_run import main
+from tasks.resources_task import place_global_resources
 from tasks.tests.common import AsyncMockClient, AsyncTestCase
 
 
@@ -169,3 +173,23 @@ class TestMain(AsyncTestCase):
         self.assertEqual(call_kwargs["base_url"], "https://management.usgovcloudapi.net")
         self.assertEqual(call_kwargs["credential_scopes"], ["https://management.usgovcloudapi.net/.default"])
         self.container_apps_client.jobs.begin_start.assert_awaited()
+
+    async def test_placement_failure_stops_before_scaling(self):
+        self.is_initial_deploy.return_value = True
+        self.resources_task.run.side_effect = ValueError("Invalid control-plane region for global placement")
+        with self.assertRaisesRegex(ValueError, "global placement"):
+            await main()
+        self.scaling_task.run.assert_not_awaited()
+        self.diagnostic_settings_task.run.assert_not_awaited()
+        self.container_apps_client.jobs.begin_start.assert_awaited_once()
+
+    async def test_scaling_consumes_placed_in_memory_cache(self):
+        self.is_initial_deploy.return_value = True
+        self.scaling_task.assignment_cache = {}
+        placed = {"subscription": place_global_resources({"global": {"g": ResourceMetadata(include=True)}}, "EastUS")}
+        self.resources_task.resource_cache = placed
+        factory = self.patch_path("scripts.initial_run.ScalingTask", return_value=self.scaling_task)
+        await main()
+        self.assertEqual(factory.call_count, 2)
+        for invocation in factory.call_args_list:
+            self.assertEqual(invocation.args[0], dumps(placed))

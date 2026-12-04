@@ -65,6 +65,12 @@ High-performance log processing engines optimized for throughput:
 - **Azure-Native**: Uses Azure Container Apps, Storage Accounts, and Managed Identity
 - **Datadog Integration**: Optimized for Datadog's ingestion APIs with proper batching and compression
 
+## Global resources
+
+Resources with `location=global` are eligible when their ARM type is already supported by discovery. Their forwarding destination stays in the source subscription and uses the configured control-plane region. Existing provider and tag filters still apply. A service must expose exportable diagnostic log categories to send logs.
+
+Global and regional sources share the destination region's forwarding capacity. This change adds no runtime permissions, customer setting, or feature flag. See the [global-resource validation and release procedure](deploy/global-resource-support.md) for the outstanding live-validation and recovery gates.
+
 ## Quick Start
 
 ### One-Click Deployment

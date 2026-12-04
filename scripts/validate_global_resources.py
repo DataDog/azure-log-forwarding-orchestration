@@ -1,0 +1,1904 @@
+#!/usr/bin/env python3
+# Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2 License.
+# Copyright 2026 Datadog, Inc.
+"""Create isolated global-source fixtures and inspect actual LFO delivery with Azure CLI.
+
+State is private, durable, and external to the checkout. Unknown ownership and
+incomplete observations fail validation. This tool never changes runtime grants.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+import zipfile
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+SCHEMA = 1
+PINS = {"caj": "490c63e95cc46db09a5d27eff22bc546dc0af20b", "fa": "2e79fab6378ef62fe395f7e3468cda31ef0c94c2"}
+TERMINAL = {"Succeeded", "Failed", "Canceled", "Cancelled", "Stopped"}
+TASKS = ("resources_task", "scaling_task", "diagnostic_settings_task")
+SECRET_KEYS = re.compile(r"secret|password|token|connectionstring|connection_string|accountkey|api.?key|sas", re.I)
+
+
+class ValidationError(Exception):
+    pass
+
+
+class CLIError(ValidationError):
+    def __init__(self, category: str, returncode: int = 1):
+        super().__init__(f"Azure CLI failed ({category}, exit {returncode}); raw output withheld")
+        self.category = category
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def redact(value: Any) -> Any:
+    if isinstance(value, dict):
+        secret_value = bool(SECRET_KEYS.search(str(value.get("name", ""))))
+        return {
+            k: "<redacted>" if SECRET_KEYS.search(k) or (secret_value and k in {"value", "secureValue"}) else redact(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if isinstance(value, str):
+        return re.sub(r"https://[^\s\"']+\?[^\s\"']+", "<redacted-url>", value)
+    return value
+
+
+def atomic_json(path: Path, data: Any) -> None:
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".state-")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+class Azure:
+    def __init__(self, timeout: int):
+        self.timeout = timeout
+
+    def __call__(self, args: list[str]) -> Any:
+        try:
+            process = subprocess.Popen(
+                ["az", *args, "--only-show-errors", "--output", "json"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            raise CLIError("Azure CLI unavailable") from None
+        try:
+            stdout, stderr = process.communicate(timeout=self.timeout)
+        except BaseException as exc:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise CLIError("timeout") from None
+            raise
+        if process.returncode:
+            category = (
+                "forbidden"
+                if re.search(r"AuthorizationFailed|Forbidden|\b403\b", stderr, re.I)
+                else "not-found"
+                if re.search(
+                    r"\((?:ResourceNotFound|ResourceGroupNotFound|DeploymentNotFound|RoleAssignmentNotFound|RoleDefinitionDoesNotExist)\)",
+                    stderr,
+                )
+                else "command-error"
+            )
+            raise CLIError(category, process.returncode)
+        try:
+            return json.loads(stdout) if stdout.strip() else None
+        except ValueError:
+            raise CLIError("non-JSON response") from None
+
+
+def validate_config(config: dict[str, Any]) -> None:
+    required = {
+        "cloud",
+        "tenant_id",
+        "management_group",
+        "subscriptions",
+        "region",
+        "fixture_groups",
+        "control_plane_group",
+        "mode",
+        "scenario",
+        "installer_checkout",
+        "baseline",
+        "candidate",
+        "operator",
+        "release_owner",
+        "cli_version",
+        "extensions",
+        "node_runtime",
+        "deadlines",
+        "datadog_site",
+        "datadog_api_key_env",
+        "datadog_app_key_env",
+    }
+    if missing := required - config.keys():
+        raise ValidationError(f"Missing configuration fields: {', '.join(sorted(missing))}")
+    if unknown := config.keys() - required - {"recovery"}:
+        raise ValidationError(f"Unknown configuration fields: {sorted(unknown)}")
+    for key in ("tenant_id",):
+        uuid.UUID(config[key])
+    subscriptions = config["subscriptions"]
+    if len(subscriptions) != 2 or len(set(subscriptions)) != 2:
+        raise ValidationError("Provide exactly two distinct source subscriptions")
+    for sub in subscriptions:
+        uuid.UUID(sub)
+    if config["mode"] not in PINS or config["scenario"] not in {"upgrade", "fresh", "recovery"}:
+        raise ValidationError("Invalid mode or scenario")
+    if config["scenario"] == "recovery" and "recovery" not in config:
+        raise ValidationError("Recovery scenarios require an immutable recovery artifact")
+    if len(config["fixture_groups"]) != 2 or len(set(config["fixture_groups"])) != 2:
+        raise ValidationError("Provide distinct fixture groups for A and B")
+    for name in [config["management_group"], config["control_plane_group"], *config["fixture_groups"]]:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{2,62}", name):
+            raise ValidationError("Invalid management group or resource group name")
+    if config["control_plane_group"] in config["fixture_groups"]:
+        raise ValidationError("Keep fixture and control-plane resource groups distinct")
+    if not re.fullmatch(r"[a-z0-9]+", config["region"]) or config["region"] == "global":
+        raise ValidationError("Provide a lowercase physical lab region")
+    for deadline in ("command", "provision", "export", "delete"):
+        value = config["deadlines"].get(deadline)
+        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 14400:
+            raise ValidationError("Deadlines must be finite seconds between 1 and 14400")
+    for key in ("datadog_api_key_env", "datadog_app_key_env"):
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", config[key]):
+            raise ValidationError("Credentials must be environment-variable references")
+    if config["datadog_site"] not in {
+        "datadoghq.com",
+        "datadoghq.eu",
+        "us3.datadoghq.com",
+        "us5.datadoghq.com",
+        "ap1.datadoghq.com",
+        "ap2.datadoghq.com",
+        "ddog-gov.com",
+    }:
+        raise ValidationError("Unsupported Datadog site")
+    for phase in ("baseline", "candidate", *(["recovery"] if config["scenario"] == "recovery" else [])):
+        artifacts = config[phase]
+        if not re.fullmatch(r"[a-f0-9]{40}", artifacts["revision"]):
+            raise ValidationError("Artifacts require an exact source revision")
+        for item in [artifacts["initial_run"], *artifacts.get("zips", {}).values()]:
+            if not re.fullmatch(r"[a-f0-9]{64}", item["sha256"]):
+                raise ValidationError("Artifacts require SHA-256 digests")
+        if config["mode"] == "caj":
+            if set(artifacts.get("images", {})) != set(TASKS):
+                raise ValidationError("Supply all three task images")
+            for image in artifacts["images"].values():
+                if not re.fullmatch(r"[a-z0-9./:_-]+@sha256:[a-f0-9]{64}", image):
+                    raise ValidationError("Task images must be pinned by digest")
+        elif set(artifacts.get("zips", {})) != set(TASKS):
+            raise ValidationError("Supply all three Function App zips")
+
+
+@contextlib.contextmanager
+def locked_run(run_dir: Path) -> Iterator[None]:
+    repo = Path(__file__).resolve().parents[1]
+    run_dir = run_dir.resolve()
+    if run_dir == repo or repo in run_dir.parents:
+        raise ValidationError("Keep run state outside the repository")
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if run_dir.stat().st_mode & 0o077:
+        raise ValidationError("Run directory must be private (chmod 700)")
+    with (run_dir / "lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValidationError("Another process owns this run") from None
+        yield
+
+
+class Lab:
+    def __init__(
+        self, run_dir: Path, config: dict[str, Any] | None = None, az: Callable[[list[str]], Any] | None = None
+    ):
+        self.root = run_dir
+        self.path = run_dir / "state.json"
+        if self.path.exists():
+            self.state = json.loads(self.path.read_text())
+            if self.state["schema"] != SCHEMA or digest(self.state["config"]) != self.state["config_digest"]:
+                raise ValidationError("Invalid or changed run state")
+            if config is not None and digest(config) != self.state["config_digest"]:
+                raise ValidationError("Run directory is sealed to a different configuration")
+        else:
+            if config is None:
+                raise ValidationError("No recorded run")
+            validate_config(config)
+            self.state = {
+                "schema": SCHEMA,
+                "run_id": uuid.uuid4().hex[:12],
+                "config": config,
+                "config_digest": digest(config),
+                "operations": [],
+                "evidence": {},
+                "groups": {},
+                "sources": {},
+                "phase": "new",
+            }
+            self.save()
+        validate_config(self.state["config"])
+        self.config = self.state["config"]
+        self.az = az or Azure(self.config["deadlines"]["command"])
+        self.sub_a, self.sub_b = self.config["subscriptions"]
+        self.run_id = self.state["run_id"]
+
+    def save(self) -> None:
+        atomic_json(self.path, self.state)
+
+    def evidence(self, name: str, value: Any) -> None:
+        self.state["evidence"][name] = redact(value)
+        self.save()
+
+    def mutate(self, label: str, target: str, args: list[str]) -> Any:
+        operation = {"label": label, "target": target, "started": datetime.now(UTC).isoformat(), "status": "intent"}
+        self.state["operations"].append(operation)
+        self.save()
+        try:
+            result = self.az(args)
+        except BaseException:
+            operation["status"] = "uncertain"
+            self.save()
+            raise
+        operation["status"] = "complete"
+        operation["finished"] = datetime.now(UTC).isoformat()
+        if isinstance(result, dict) and isinstance(result.get("id"), str):
+            operation["returned_id"] = result["id"]
+        self.save()
+        return result
+
+    def context(self) -> None:
+        cloud = self.az(["cloud", "show"])
+        if cloud["name"] != self.config["cloud"]:
+            raise ValidationError("Azure cloud differs from the recorded run")
+        for sub in self.config["subscriptions"]:
+            account = self.az(["account", "show", "--subscription", sub])
+            if (
+                account["id"].lower() != sub.lower()
+                or account["tenantId"].lower() != self.config["tenant_id"].lower()
+                or account.get("state") != "Enabled"
+                or account["user"] != self.config["operator"]
+            ):
+                raise ValidationError("Azure tenant, subscription, or operator differs from the recorded run")
+        self.cloud = cloud
+
+    def group_ids(self) -> list[str]:
+        groups = [
+            self.rg(sub, group) for sub, group in zip(self.config["subscriptions"], self.config["fixture_groups"])
+        ]
+        return list(
+            dict.fromkeys(
+                [
+                    self.rg(self.sub_b, self.config["control_plane_group"]),
+                    self.rg(self.sub_a, self.config["control_plane_group"]),
+                    *groups,
+                ]
+            )
+        )
+
+    @staticmethod
+    def rg(subscription: str, name: str) -> str:
+        return f"/subscriptions/{subscription}/resourceGroups/{name}"
+
+    def exists(self, resource_id: str) -> bool:
+        try:
+            if re.fullmatch(r"/subscriptions/[^/]+/resourceGroups/[^/]+", resource_id, re.I):
+                self.az(
+                    ["group", "show", "--subscription", resource_id.split("/")[2], "--name", resource_id.split("/")[-1]]
+                )
+            else:
+                self.az(["resource", "show", "--ids", resource_id])
+            return True
+        except CLIError as exc:
+            if exc.category == "not-found":
+                return False
+            raise
+
+    def wait(self, probe: Callable[[], bool], seconds: int) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            if probe():
+                return
+            if time.monotonic() >= deadline:
+                raise ValidationError("Observation deadline expired")
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+
+    def artifact(self, phase: str, kind: str, task: str | None = None) -> Path:
+        item = self.config[phase][kind]
+        if task:
+            item = item[task]
+        path = Path(item["path"]).resolve(strict=True)
+        if file_digest(path) != item["sha256"]:
+            raise ValidationError(f"Artifact digest mismatch: {phase}/{kind}/{task}")
+        return path
+
+    def installer(self) -> Path:
+        checkout = Path(self.config["installer_checkout"]).resolve(strict=True)
+        result = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        )
+        if result.stdout.strip() != PINS[self.config["mode"]]:
+            raise ValidationError("Installer checkout does not match the mode's pinned revision")
+        dirty = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(checkout),
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--",
+                "azure/logging_install/bicep",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        if dirty.stdout:
+            raise ValidationError("Installer templates must be unmodified")
+        return checkout / "azure/logging_install/bicep"
+
+    def preflight(self) -> None:
+        self.context()
+        if self.state["phase"] not in {"new", "preflight"}:
+            raise ValidationError("Use down to reconcile an existing lab before another up")
+        if self.config["scenario"] != "upgrade":
+            raise ValidationError(
+                "Fresh-state and recovery automation are not validated. Follow the release runbook; this tool currently executes the preserved-state upgrade cell only."
+            )
+        if not self.config["release_owner"] or self.config["release_owner"].startswith("SET_"):
+            raise ValidationError("Name the executing release owner before cloud writes")
+        version = self.az(["version"])
+        if version["azure-cli"] != self.config["cli_version"]:
+            raise ValidationError("Azure CLI version differs from the frozen configuration")
+        if tuple(map(int, version["azure-cli"].split("."))) < (2, 85, 0):
+            raise ValidationError("AFD routes require Azure CLI >= 2.85.0")
+        extensions = {v["name"]: v["version"] for v in self.az(["extension", "list"])}
+        if extensions != self.config["extensions"] or "cdn" not in extensions:
+            raise ValidationError("Install and freeze the tested extensions before running")
+        runtimes = self.az(["webapp", "list-runtimes", "--os-type", "linux", "--subscription", self.sub_a])
+        if self.config["node_runtime"] not in runtimes:
+            raise ValidationError("Configured Node runtime is unavailable")
+        self.installer()
+        for phase in ("baseline", "candidate", *(["recovery"] if "recovery" in self.config else [])):
+            self.artifact(phase, "initial_run")
+            if self.config["mode"] == "fa":
+                for task in TASKS:
+                    self.artifact(phase, "zips", task)
+        for key in ("datadog_api_key_env", "datadog_app_key_env"):
+            if not os.environ.get(self.config[key]):
+                raise ValidationError("Missing existing Datadog credential reference")
+        inventories = {}
+        for sub in self.config["subscriptions"]:
+            inventories[sub] = {
+                "resources": self.az(["resource", "list", "--subscription", sub]),
+                "grants": self.az(
+                    [
+                        "role",
+                        "assignment",
+                        "list",
+                        "--all",
+                        "--include-inherited",
+                        "--fill-principal-name",
+                        "false",
+                        "--fill-role-definition-name",
+                        "false",
+                        "--subscription",
+                        sub,
+                    ]
+                ),
+                "roles": self.az(["role", "definition", "list", "--subscription", sub]),
+                "deployments": self.az(["deployment", "sub", "list", "--subscription", sub]),
+            }
+            for namespace in (
+                "Microsoft.Web",
+                "Microsoft.Cdn",
+                "Microsoft.Network",
+                "Microsoft.App",
+                "Microsoft.Storage",
+                "Microsoft.ManagedIdentity",
+                "Microsoft.Resources",
+            ):
+                provider = self.az(["provider", "show", "--namespace", namespace, "--subscription", sub])
+                if provider["registrationState"] != "Registered":
+                    raise ValidationError(f"Provider {namespace} is not already registered")
+            for resource in inventories[sub]["resources"]:
+                if resource.get("tags", {}).get("lfo_validation_run") == self.run_id:
+                    raise ValidationError("An existing source already matches this run's filter")
+        for group in self.group_ids():
+            if self.exists(group):
+                raise ValidationError("Validation groups must be absent before this run")
+        self.evidence(
+            "preflight",
+            {
+                "versions": version,
+                "extensions": extensions,
+                "inventories": inventories,
+                "installer_pin": PINS[self.config["mode"]],
+                "time": datetime.now(UTC).isoformat(),
+            },
+        )
+        self.state["phase"] = "preflight"
+        self.save()
+
+    def create_group(self, sub: str, name: str) -> str:
+        target = self.rg(sub, name)
+        if target in self.state["groups"]:
+            raise ValidationError("Use down before attempting to recreate a partially created lab")
+        if self.exists(target):
+            raise ValidationError("Refusing to adopt an existing resource group")
+        self.state["groups"][target] = {"absent_before": True, "confirmed": False}
+        self.save()
+        result = self.mutate(
+            "create fixture group",
+            target,
+            [
+                "group",
+                "create",
+                "--subscription",
+                sub,
+                "--name",
+                name,
+                "--location",
+                self.config["region"],
+                "--tags",
+                f"lfo_validation_run={self.run_id}",
+            ],
+        )
+        if result["id"].lower() != target.lower():
+            raise ValidationError("Created group ID differs from its recorded target")
+        self.state["groups"][target]["confirmed"] = True
+        self.save()
+        return target
+
+    def create(self, label: str, target: str, args: list[str], sub: str) -> dict[str, Any]:
+        result = self.mutate(label, target, [*args, "--subscription", sub])
+        if not isinstance(result, dict) or result.get("id", "").lower() != target.lower():
+            raise ValidationError(f"Unexpected created resource ID for {label}")
+        return result
+
+    def tag(self, resource_id: str, include: bool) -> None:
+        sub = resource_id.split("/")[2]
+        self.mutate(
+            "include source" if include else "exclude source",
+            resource_id,
+            [
+                "tag",
+                "update",
+                "--subscription",
+                sub,
+                "--resource-id",
+                resource_id,
+                "--operation",
+                "Merge" if include else "Delete",
+                "--tags",
+                f"lfo_validation_run={self.run_id}",
+            ],
+        )
+        result = self.az(["resource", "show", "--ids", resource_id])
+        if (result.get("tags", {}).get("lfo_validation_run") == self.run_id) != include:
+            raise ValidationError("Source tag mutation was not observed")
+
+    def fixtures(self) -> None:
+        a_group, b_group = self.config["fixture_groups"]
+        a_id = self.create_group(self.sub_a, a_group)
+        self.create_group(self.sub_b, b_group)
+        name = f"lfoval{self.run_id}"
+        plan_id = a_id + f"/providers/Microsoft.Web/serverfarms/{name}"
+        self.create(
+            "B1 origin plan",
+            plan_id,
+            [
+                "appservice",
+                "plan",
+                "create",
+                "--name",
+                name,
+                "--resource-group",
+                a_group,
+                "--location",
+                self.config["region"],
+                "--is-linux",
+                "--sku",
+                "B1",
+            ],
+            self.sub_a,
+        )
+        app_id = a_id + f"/providers/Microsoft.Web/sites/{name}"
+        app = self.create(
+            "regional origin",
+            app_id,
+            [
+                "webapp",
+                "create",
+                "--name",
+                name,
+                "--resource-group",
+                a_group,
+                "--plan",
+                name,
+                "--runtime",
+                self.config["node_runtime"],
+            ],
+            self.sub_a,
+        )
+        self.tag(app_id, True)
+        fixture_zip = self.root / "origin.zip"
+        with zipfile.ZipFile(fixture_zip, "w") as archive:
+            archive.write(Path(__file__).parent / "global_resource_fixtures/server.js", "server.js")
+        self.mutate(
+            "deploy origin",
+            app_id,
+            [
+                "webapp",
+                "deploy",
+                "--subscription",
+                self.sub_a,
+                "--resource-group",
+                a_group,
+                "--name",
+                name,
+                "--src-path",
+                str(fixture_zip),
+                "--type",
+                "zip",
+            ],
+        )
+        self.mutate(
+            "origin startup",
+            app_id,
+            [
+                "webapp",
+                "config",
+                "set",
+                "--subscription",
+                self.sub_a,
+                "--resource-group",
+                a_group,
+                "--name",
+                name,
+                "--startup-file",
+                "node server.js",
+            ],
+        )
+        self.mutate(
+            "origin HTTP logging",
+            app_id,
+            [
+                "webapp",
+                "log",
+                "config",
+                "--subscription",
+                self.sub_a,
+                "--resource-group",
+                a_group,
+                "--name",
+                name,
+                "--web-server-logging",
+                "filesystem",
+            ],
+        )
+        host = app["defaultHostName"]
+        self.state["sources"][app_id] = {"kind": "regional", "host": host, "subscription": self.sub_a}
+        self.save()
+        self.wait(lambda: self.http(host, "/health"), self.config["deadlines"]["provision"])
+        profile = name + "afd"
+        profile_id = a_id + f"/providers/Microsoft.Cdn/profiles/{profile}"
+        self.create(
+            "AFD Standard",
+            profile_id,
+            [
+                "afd",
+                "profile",
+                "create",
+                "--profile-name",
+                profile,
+                "--resource-group",
+                a_group,
+                "--sku",
+                "Standard_AzureFrontDoor",
+            ],
+            self.sub_a,
+        )
+        self.tag(profile_id, True)
+        endpoint_id = profile_id + f"/afdEndpoints/{name}"
+        endpoint = self.create(
+            "AFD endpoint",
+            endpoint_id,
+            [
+                "afd",
+                "endpoint",
+                "create",
+                "--profile-name",
+                profile,
+                "--endpoint-name",
+                name,
+                "--resource-group",
+                a_group,
+                "--enabled-state",
+                "Enabled",
+            ],
+            self.sub_a,
+        )
+        origin_group = profile_id + "/originGroups/origin"
+        self.create(
+            "AFD origin group",
+            origin_group,
+            [
+                "afd",
+                "origin-group",
+                "create",
+                "--profile-name",
+                profile,
+                "--origin-group-name",
+                "origin",
+                "--resource-group",
+                a_group,
+                "--probe-request-type",
+                "GET",
+                "--probe-protocol",
+                "Https",
+                "--probe-path",
+                "/health",
+                "--probe-interval-in-seconds",
+                "30",
+            ],
+            self.sub_a,
+        )
+        self.create(
+            "AFD origin",
+            origin_group + "/origins/origin",
+            [
+                "afd",
+                "origin",
+                "create",
+                "--profile-name",
+                profile,
+                "--origin-group-name",
+                "origin",
+                "--origin-name",
+                "origin",
+                "--resource-group",
+                a_group,
+                "--host-name",
+                host,
+                "--origin-host-header",
+                host,
+                "--https-port",
+                "443",
+                "--enabled-state",
+                "Enabled",
+                "--priority",
+                "1",
+                "--weight",
+                "1000",
+            ],
+            self.sub_a,
+        )
+        self.create(
+            "AFD route",
+            endpoint_id + "/routes/default",
+            [
+                "afd",
+                "route",
+                "create",
+                "--profile-name",
+                profile,
+                "--endpoint-name",
+                name,
+                "--route-name",
+                "default",
+                "--resource-group",
+                a_group,
+                "--origin-group",
+                origin_group,
+                "--supported-protocols",
+                "Https",
+                "--patterns-to-match",
+                "/*",
+                "--forwarding-protocol",
+                "HttpsOnly",
+                "--link-to-default-domain",
+                "Enabled",
+            ],
+            self.sub_a,
+        )
+        self.state["sources"][profile_id] = {"kind": "afd", "host": endpoint["hostName"], "subscription": self.sub_a}
+        self.save()
+        self.wait(lambda: self.http(endpoint["hostName"], "/health"), self.config["deadlines"]["provision"])
+        self.traffic_manager(self.sub_a, a_group, host, "a")
+        self.traffic_manager(self.sub_b, b_group, host, "b")
+
+    @staticmethod
+    def http(host: str, path: str) -> bool:
+        if not re.fullmatch(r"[a-zA-Z0-9.-]+", host):
+            raise ValidationError("Invalid fixture host")
+        try:
+            with urllib.request.urlopen(f"https://{host}{path}", timeout=30) as response:
+                return response.status == 200
+        except (urllib.error.URLError, TimeoutError):
+            return False
+
+    def traffic_manager(self, sub: str, group: str, host: str, suffix: str) -> str:
+        name = f"lfoval{self.run_id}{suffix}"
+        endpoint_name = f"origin-{self.run_id}-{suffix}"
+        resource_id = self.rg(sub, group) + f"/providers/Microsoft.Network/trafficManagerProfiles/{name}"
+        self.create(
+            "Traffic Manager",
+            resource_id,
+            [
+                "network",
+                "traffic-manager",
+                "profile",
+                "create",
+                "--name",
+                name,
+                "--resource-group",
+                group,
+                "--routing-method",
+                "Priority",
+                "--unique-dns-name",
+                name,
+                "--protocol",
+                "HTTPS",
+                "--port",
+                "443",
+                "--path",
+                "/health",
+                "--interval",
+                "30",
+                "--timeout",
+                "10",
+                "--max-failures",
+                "3",
+            ],
+            sub,
+        )
+        self.tag(resource_id, True)
+        self.create(
+            "Traffic Manager endpoint",
+            resource_id + "/externalEndpoints/" + endpoint_name,
+            [
+                "network",
+                "traffic-manager",
+                "endpoint",
+                "create",
+                "--profile-name",
+                name,
+                "--resource-group",
+                group,
+                "--name",
+                endpoint_name,
+                "--type",
+                "externalEndpoints",
+                "--target",
+                host,
+                "--priority",
+                "1",
+                "--always-serve",
+                "Disabled",
+            ],
+            sub,
+        )
+        self.state["sources"][resource_id] = {
+            "kind": "tm",
+            "subscription": sub,
+            "group": group,
+            "name": name,
+            "endpoint_name": endpoint_name,
+        }
+        self.save()
+        return resource_id
+
+    @contextlib.contextmanager
+    def parameters(self, values: dict[str, Any]) -> Iterator[str]:
+        fd, name = tempfile.mkstemp(dir=self.root, prefix=".parameters-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w") as handle:
+                json.dump({"parameters": {k: {"value": v} for k, v in values.items()}}, handle)
+            yield "@" + name
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    def up(self) -> None:
+        self.preflight()
+        self.fixtures()
+        # Record all template-created group targets before submitting the root deployment.
+        for target in self.group_ids()[:2]:
+            if self.exists(target):
+                raise ValidationError("An installer target appeared after preflight")
+            self.state["groups"][target] = {"absent_before": True, "confirmed": False, "installer": True}
+        self.save()
+        self.install_baseline()
+        self.state["phase"] = "baseline"
+        self.save()
+
+    def stage_script(self, phase: str) -> tuple[str, str]:
+        group = self.config["fixture_groups"][0]
+        account = f"lfostg{self.run_id}"
+        resource_id = self.rg(self.sub_a, group) + f"/providers/Microsoft.Storage/storageAccounts/{account}"
+        if "staging_account" not in self.state:
+            self.create(
+                "private script account",
+                resource_id,
+                [
+                    "storage",
+                    "account",
+                    "create",
+                    "--resource-group",
+                    group,
+                    "--name",
+                    account,
+                    "--location",
+                    self.config["region"],
+                    "--sku",
+                    "Standard_LRS",
+                    "--kind",
+                    "StorageV2",
+                    "--allow-blob-public-access",
+                    "false",
+                    "--https-only",
+                    "true",
+                    "--min-tls-version",
+                    "TLS1_2",
+                ],
+                self.sub_a,
+            )
+            self.state["staging_account"] = resource_id
+            self.save()
+            self.mutate(
+                "private script container",
+                resource_id + "/blobServices/default/containers/lfo",
+                [
+                    "storage",
+                    "container",
+                    "create",
+                    "--subscription",
+                    self.sub_a,
+                    "--account-name",
+                    account,
+                    "--name",
+                    "lfo",
+                    "--auth-mode",
+                    "login",
+                    "--public-access",
+                    "off",
+                ],
+            )
+        script = self.artifact(phase, "initial_run")
+        self.mutate(
+            f"stage {phase} script {file_digest(script)}",
+            resource_id,
+            [
+                "storage",
+                "blob",
+                "upload",
+                "--subscription",
+                self.sub_a,
+                "--account-name",
+                account,
+                "--auth-mode",
+                "login",
+                "--container-name",
+                "lfo",
+                "--name",
+                "initial_run.sh",
+                "--file",
+                str(script),
+                "--overwrite",
+                "true",
+            ],
+        )
+        # User-delegation SAS uses the operator's existing authority, never runtime grants.
+        expiry = datetime.fromtimestamp(time.time() + self.config["deadlines"]["provision"] + 600, UTC).strftime(
+            "%Y-%m-%dT%H:%MZ"
+        )
+        sas = self.mutate(
+            "bounded script read SAS",
+            resource_id,
+            [
+                "storage",
+                "blob",
+                "generate-sas",
+                "--subscription",
+                self.sub_a,
+                "--account-name",
+                account,
+                "--auth-mode",
+                "login",
+                "--as-user",
+                "--container-name",
+                "lfo",
+                "--name",
+                "initial_run.sh",
+                "--permissions",
+                "r",
+                "--https-only",
+                "--expiry",
+                expiry,
+            ],
+        )
+        self.evidence(f"script-{phase}", {"sha256": file_digest(script), "expiry": expiry, "account_id": resource_id})
+        return f"https://{account}.blob.{self.cloud['suffixes']['storageEndpoint']}", sas
+
+    def install_baseline(self) -> None:
+        url, sas = self.stage_script("baseline")
+        values = {
+            "monitoredSubscriptions": json.dumps(self.config["subscriptions"]),
+            "controlPlaneLocation": self.config["region"],
+            "controlPlaneSubscriptionId": self.sub_b,
+            "controlPlaneResourceGroupName": self.config["control_plane_group"],
+            "datadogApiKey": os.environ[self.config["datadog_api_key_env"]],
+            "datadogSite": self.config["datadog_site"],
+            "resourceTagFilters": f"lfo_validation_run:{self.run_id}",
+            "storageAccountUrl": url,
+            "storageAccountSas": sas,
+        }
+        name = "lfoval-" + self.run_id
+        deployment_id = f"/providers/Microsoft.Management/managementGroups/{self.config['management_group']}/providers/Microsoft.Resources/deployments/{name}"
+        self.state["root_deployment"] = deployment_id
+        self.save()
+        with self.parameters(values) as parameters:
+            self.mutate(
+                "install pinned baseline",
+                deployment_id,
+                [
+                    "deployment",
+                    "mg",
+                    "create",
+                    "--management-group-id",
+                    self.config["management_group"],
+                    "--location",
+                    self.config["region"],
+                    "--name",
+                    name,
+                    "--template-file",
+                    str(self.installer() / "azuredeploy.bicep"),
+                    "--parameters",
+                    parameters,
+                ],
+            )
+        self.deployment_tree(deployment_id)
+        for target, record in self.state["groups"].items():
+            if record.get("installer"):
+                record["confirmed"] = target.lower() in {v.lower() for v in self.state.get("deployment_targets", [])}
+                if not record["confirmed"]:
+                    raise ValidationError("Installer group lacks deployment-operation provenance")
+        self.save()
+        self.discover_tasks()
+        self.pause()
+        self.capture_grants("baseline")
+        self.stage_tasks("baseline")
+        self.resume_periodic()
+
+    def discover_tasks(self) -> None:
+        group = self.config["control_plane_group"]
+        resources = self.az(["resource", "list", "--subscription", self.sub_b, "--resource-group", group])
+        tasks = {}
+        for task in (*TASKS, "deployer_task"):
+            prefix = (
+                "diag-settings-task-"
+                if task == "diagnostic_settings_task" and self.config["mode"] == "caj"
+                else task.replace("_", "-") + "-"
+            )
+            matches = [r for r in resources if r["name"].startswith(prefix)]
+            if len(matches) != 1:
+                raise ValidationError(f"Expected one installed {task}")
+            tasks[task] = matches[0]["id"]
+        self.state["tasks"] = tasks
+        control_plane_id = tasks["resources_task"].rsplit("-", 1)[-1]
+        if not re.fullmatch(r"[a-f0-9]{12}", control_plane_id):
+            raise ValidationError("Unexpected installed control-plane ID")
+        self.state["control_plane_id"] = control_plane_id
+        self.state["setting_name"] = "datadog_log_forwarding_" + control_plane_id
+        storage = [
+            r
+            for r in resources
+            if r["type"].lower() == "microsoft.storage/storageaccounts" and r["name"].startswith("lfostorage")
+        ]
+        if len(storage) != 1:
+            raise ValidationError("Cannot identify control-plane storage")
+        self.state["cache_account"] = storage[0]["name"]
+        self.save()
+
+    def job_executions(self, job_id: str) -> list[dict[str, Any]]:
+        return self.az(
+            [
+                "containerapp",
+                "job",
+                "execution",
+                "list",
+                "--subscription",
+                self.sub_b,
+                "--resource-group",
+                self.config["control_plane_group"],
+                "--name",
+                job_id.split("/")[-1],
+            ]
+        )
+
+    def pause(self) -> None:
+        for task, task_id in self.state.get("tasks", {}).items():
+            if task == "deployer_task" or self.config["mode"] == "caj":
+                url = self.cloud["endpoints"]["resourceManager"].rstrip("/") + task_id + "?api-version=2026-01-01"
+                job = self.az(["rest", "--method", "get", "--url", url])
+                current = job["properties"]["configuration"]
+                original = {
+                    k: current[k]
+                    for k in ("triggerType", "scheduleTriggerConfig", "manualTriggerConfig", "eventTriggerConfig")
+                    if k in current
+                }
+                self.state.setdefault("task_configurations", {}).setdefault(task, original)
+                self.save()
+                configuration = {
+                    "triggerType": "Manual",
+                    "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
+                }
+                body = self.root / ".job-patch.json"
+                atomic_json(body, {"properties": {"configuration": configuration}})
+                try:
+                    self.mutate(
+                        "pause job " + task,
+                        task_id,
+                        ["rest", "--method", "patch", "--url", url, "--body", "@" + str(body)],
+                    )
+                finally:
+                    body.unlink(missing_ok=True)
+                executions = self.job_executions(task_id)
+                self.evidence("executions-before-pause-" + task, executions)
+                if any(e["properties"]["status"] not in TERMINAL for e in executions):
+                    self.mutate(
+                        "stop job " + task,
+                        task_id,
+                        [
+                            "containerapp",
+                            "job",
+                            "stop",
+                            "--subscription",
+                            self.sub_b,
+                            "--resource-group",
+                            self.config["control_plane_group"],
+                            "--name",
+                            task_id.split("/")[-1],
+                        ],
+                    )
+                self.wait(
+                    lambda tid=task_id: all(e["properties"]["status"] in TERMINAL for e in self.job_executions(tid)),
+                    self.config["deadlines"]["provision"],
+                )
+            else:
+                self.mutate(
+                    "stop Function App " + task,
+                    task_id,
+                    ["functionapp", "stop", "--ids", task_id],
+                )
+                self.wait(
+                    lambda tid=task_id: self.az(["resource", "show", "--ids", tid])["properties"]["state"] == "Stopped",
+                    self.config["deadlines"]["provision"],
+                )
+        self.state["paused"] = True
+        self.save()
+
+    def stage_tasks(self, phase: str) -> None:
+        if not self.state.get("paused"):
+            raise ValidationError("Pause all writers and the updater before staging")
+        # Safe consumers must be installed before resources_task can admit globals.
+        for task in ("scaling_task", "diagnostic_settings_task", "resources_task"):
+            task_id = self.state["tasks"][task]
+            if self.config["mode"] == "caj":
+                self.mutate(
+                    f"stage {phase} {task}",
+                    task_id,
+                    [
+                        "containerapp",
+                        "job",
+                        "update",
+                        "--subscription",
+                        self.sub_b,
+                        "--resource-group",
+                        self.config["control_plane_group"],
+                        "--name",
+                        task_id.split("/")[-1],
+                        "--image",
+                        self.config[phase]["images"][task],
+                    ],
+                )
+                job = self.az(["resource", "show", "--ids", task_id])
+                if job["properties"]["template"]["containers"][0]["image"] != self.config[phase]["images"][task]:
+                    raise ValidationError("Staged image digest was not observed")
+            else:
+                path = self.artifact(phase, "zips", task)
+                self.mutate(
+                    f"stage {phase} {task}",
+                    task_id,
+                    [
+                        "functionapp",
+                        "deployment",
+                        "source",
+                        "config-zip",
+                        "--subscription",
+                        self.sub_b,
+                        "--resource-group",
+                        self.config["control_plane_group"],
+                        "--name",
+                        task_id.split("/")[-1],
+                        "--src",
+                        str(path),
+                        "--build-remote",
+                        "true",
+                    ],
+                )
+                if self.az(["resource", "show", "--ids", task_id])["properties"]["state"] != "Stopped":
+                    raise ValidationError("Function App reactivated during paused upload")
+        self.evidence(
+            "staged-" + phase,
+            {"artifacts": self.config[phase], "consumer_first": True, "time": datetime.now(UTC).isoformat()},
+        )
+
+    def resume_periodic(self) -> None:
+        for task in TASKS:
+            task_id = self.state["tasks"][task]
+            if self.config["mode"] == "fa":
+                self.mutate(
+                    "start Function App " + task,
+                    task_id,
+                    ["functionapp", "start", "--ids", task_id],
+                )
+            else:
+                body = self.root / ".job-patch.json"
+                atomic_json(body, {"properties": {"configuration": self.state["task_configurations"][task]}})
+                try:
+                    url = self.cloud["endpoints"]["resourceManager"].rstrip("/") + task_id + "?api-version=2026-01-01"
+                    self.mutate(
+                        "resume job " + task,
+                        task_id,
+                        ["rest", "--method", "patch", "--url", url, "--body", "@" + str(body)],
+                    )
+                finally:
+                    body.unlink(missing_ok=True)
+        self.state["paused"] = False
+        self.save()
+
+    def capture_grants(self, phase: str) -> None:
+        grants = {}
+        for sub in self.config["subscriptions"]:
+            grants[sub] = self.az(
+                [
+                    "role",
+                    "assignment",
+                    "list",
+                    "--all",
+                    "--include-inherited",
+                    "--fill-principal-name",
+                    "false",
+                    "--fill-role-definition-name",
+                    "false",
+                    "--subscription",
+                    sub,
+                ]
+            )
+        self.evidence("grants-" + phase, grants)
+        baseline = self.state["evidence"].get("grants-baseline")
+        if baseline is not None and digest(grants) != digest(baseline):
+            raise ValidationError("Effective-grant inventory changed after baseline")
+
+    def cache(self, name: str) -> dict[str, Any]:
+        account = self.state["cache_account"]
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            destination = Path(tmp) / "cache.json"
+            self.az(
+                [
+                    "storage",
+                    "blob",
+                    "download",
+                    "--subscription",
+                    self.sub_b,
+                    "--account-name",
+                    account,
+                    "--auth-mode",
+                    "login",
+                    "--container-name",
+                    "control-plane-cache",
+                    "--name",
+                    name,
+                    "--file",
+                    str(destination),
+                    "--overwrite",
+                    "true",
+                ]
+            )
+            return json.loads(destination.read_text())
+
+    def delivery(self, phase: str, globals_expected: bool) -> None:
+        resources = self.cache("resources.json")
+        assignments = self.cache("assignments.json")
+        for cache in (resources, assignments):
+            if any(region.lower() == "global" for regions in cache.values() for region in regions):
+                raise ValidationError("A global bucket reached a published cache")
+        self.evidence("resources-" + phase, resources)
+        self.evidence("assignments-" + phase, assignments)
+        for source, info in self.state["sources"].items():
+            started_at = datetime.now(UTC).isoformat()
+            sub = info["subscription"]
+            bucket = resources.get(sub, {}).get(self.config["region"], {})
+            if info["kind"] != "regional" and not globals_expected:
+                if source.lower() in bucket:
+                    raise ValidationError("Baseline unexpectedly admitted a global fixture")
+                continue
+            if source.lower() not in bucket:
+                raise ValidationError("Runtime discovery has not placed the source")
+            config_id = assignments[sub][self.config["region"]]["resources"][source.lower()]
+            destination = (
+                self.rg(sub, self.config["control_plane_group"])
+                + f"/providers/Microsoft.Storage/storageAccounts/ddlogstorage{config_id}"
+            )
+            storage = self.az(["resource", "show", "--ids", destination])
+            if storage["location"].lower() != self.config["region"]:
+                raise ValidationError("Destination differs from the physical control-plane region")
+            categories = self.az(
+                ["monitor", "diagnostic-settings", "categories", "list", "--subscription", sub, "--resource", source]
+            )
+            settings = self.az(["monitor", "diagnostic-settings", "list", "--subscription", sub, "--resource", source])
+            settings = settings.get("value", []) if isinstance(settings, dict) else settings
+            owned = [s for s in settings if s["name"].lower() == self.state["setting_name"]]
+            if len(owned) != 1 or owned[0].get("storageAccountId", "").lower() != destination.lower():
+                raise ValidationError("Actual runtime-owned diagnostic setting is absent or misrouted")
+            self.evidence(
+                "setting-" + phase + "-" + digest(source)[:12],
+                {"source": source, "destination": destination, "categories": categories, "setting": owned[0]},
+            )
+            marker = f"{self.run_id}-{phase}-{uuid.uuid4().hex}"
+            if info["kind"] == "tm":
+                self.probes(source, info)
+                marker = info["endpoint_name"]
+            elif not self.http(info["host"], "/marker/" + marker):
+                raise ValidationError("Fixture marker request failed")
+            self.observe_blob_and_datadog(source, storage["name"], sub, marker, started_at, info["kind"] == "tm")
+
+    def probes(self, source: str, info: dict[str, Any]) -> None:
+        def status(expected: str) -> bool:
+            result = self.az(
+                [
+                    "network",
+                    "traffic-manager",
+                    "endpoint",
+                    "show",
+                    "--subscription",
+                    info["subscription"],
+                    "--resource-group",
+                    info["group"],
+                    "--profile-name",
+                    info["name"],
+                    "--name",
+                    info["endpoint_name"],
+                    "--type",
+                    "externalEndpoints",
+                ]
+            )
+            return result.get("endpointMonitorStatus") == expected
+
+        for path, expected in (("/health", "Online"), ("/missing", "Degraded"), ("/health", "Online")):
+            self.mutate(
+                "Traffic Manager probe " + path,
+                source,
+                [
+                    "network",
+                    "traffic-manager",
+                    "profile",
+                    "update",
+                    "--subscription",
+                    info["subscription"],
+                    "--resource-group",
+                    info["group"],
+                    "--name",
+                    info["name"],
+                    "--path",
+                    path,
+                ],
+            )
+            self.wait(lambda expected=expected: status(expected), self.config["deadlines"]["export"])
+        self.evidence(
+            "probe-" + digest(source)[:12],
+            {"source": source, "transitions": ["Online", "Degraded", "Online"], "time": datetime.now(UTC).isoformat()},
+        )
+
+    def observe_blob_and_datadog(
+        self, source: str, account: str, sub: str, marker: str, started_at: str, probe: bool
+    ) -> None:
+        observed_statuses: set[str] = set()
+
+        def matches(text: str) -> bool:
+            # TM profile names repeat across phases. Require this phase's unique endpoint
+            # plus both fresh health transitions, rather than accepting a DNS request.
+            if marker not in text:
+                return False
+            if not probe:
+                return True
+            try:
+                documents = []
+                decoder = json.JSONDecoder()
+                remaining = text.lstrip()
+                while remaining:
+                    document, end = decoder.raw_decode(remaining)
+                    documents.extend(document.get("records", [document]) if isinstance(document, dict) else document)
+                    remaining = remaining[end:].lstrip()
+            except ValueError:
+                return False
+            for document in documents:
+                payload = json.dumps(document).replace('\\"', '"')
+                timestamp = str(document.get("time", document.get("timestamp", "")))
+                if (
+                    not timestamp
+                    or datetime.fromisoformat(timestamp.replace("Z", "+00:00")) < datetime.fromisoformat(started_at)
+                    or marker not in payload
+                ):
+                    continue
+                for status in ("Down", "Up"):
+                    if re.search(r'"status"\s*:\s*"' + status + '"', payload, re.I):
+                        observed_statuses.add(status)
+            return observed_statuses == {"Down", "Up"}
+
+        def blob_arrived() -> bool:
+            containers = self.az(
+                [
+                    "storage",
+                    "container",
+                    "list",
+                    "--subscription",
+                    sub,
+                    "--account-name",
+                    account,
+                    "--auth-mode",
+                    "login",
+                ]
+            )
+            for container in containers:
+                if not container["name"].startswith("insights-logs-"):
+                    continue
+                blobs = self.az(
+                    [
+                        "storage",
+                        "blob",
+                        "list",
+                        "--subscription",
+                        sub,
+                        "--account-name",
+                        account,
+                        "--auth-mode",
+                        "login",
+                        "--container-name",
+                        container["name"],
+                        "--prefix",
+                        "resourceId=" + source.upper(),
+                    ]
+                )
+                for blob in blobs:
+                    with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                        path = Path(tmp) / "export.json"
+                        self.az(
+                            [
+                                "storage",
+                                "blob",
+                                "download",
+                                "--subscription",
+                                sub,
+                                "--account-name",
+                                account,
+                                "--auth-mode",
+                                "login",
+                                "--container-name",
+                                container["name"],
+                                "--name",
+                                blob["name"],
+                                "--file",
+                                str(path),
+                                "--overwrite",
+                                "true",
+                            ]
+                        )
+                        if matches(path.read_text()):
+                            self.evidence(
+                                "blob-" + digest(marker)[:12],
+                                {
+                                    "source": source,
+                                    "account": account,
+                                    "container": container["name"],
+                                    "blob": blob["name"],
+                                    "marker": marker,
+                                    "sha256": file_digest(path),
+                                },
+                            )
+                            return True
+            return False
+
+        self.wait(blob_arrived, self.config["deadlines"]["export"])
+
+        def datadog_arrived() -> bool:
+            payload = {
+                "filter": {"from": started_at, "to": "now", "query": f'"{marker}"'},
+                "page": {"limit": 100},
+            }
+            request = urllib.request.Request(
+                f"https://api.{self.config['datadog_site']}/api/v2/logs/events/search",
+                data=json.dumps(payload).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "DD-API-KEY": os.environ[self.config["datadog_api_key_env"]],
+                    "DD-APPLICATION-KEY": os.environ[self.config["datadog_app_key_env"]],
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    result = json.load(response)
+            except urllib.error.HTTPError:
+                raise ValidationError("Datadog observation request failed; raw output withheld") from None
+            data = result.get("data", [])
+            if probe:
+                payloads = [json.dumps(item).replace('\\"', '"') for item in data]
+                enough = all(
+                    any(
+                        marker in item and re.search(r'"status"\s*:\s*"' + status + '"', item, re.I)
+                        for item in payloads
+                    )
+                    for status in ("Down", "Up")
+                )
+            else:
+                enough = bool(data)
+            if enough:
+                self.evidence(
+                    "datadog-" + digest(marker)[:12], {"source": source, "marker": marker, "events": result["data"]}
+                )
+                return True
+            return False
+
+        self.wait(datadog_arrived, self.config["deadlines"]["export"])
+
+    def verify(self) -> None:
+        self.context()
+        if self.state["phase"] != "baseline":
+            raise ValidationError("Verify requires a completely installed baseline")
+        self.delivery("baseline", globals_expected=False)
+        self.pause()
+        self.stage_tasks("candidate")
+        self.capture_grants("candidate")
+        self.resume_periodic()
+
+        # Poll discovery without treating task success as forwarding evidence.
+        def discovered() -> bool:
+            resources = self.cache("resources.json")
+            return all(
+                source.lower() in resources.get(info["subscription"], {}).get(self.config["region"], {})
+                for source, info in self.state["sources"].items()
+            )
+
+        self.wait(discovered, self.config["deadlines"]["export"])
+        self.delivery("candidate", globals_expected=True)
+        regional = next(info for info in self.state["sources"].values() if info["kind"] == "regional")
+        self.traffic_manager(self.sub_b, self.config["fixture_groups"][1], regional["host"], "late")
+        self.wait(discovered, self.config["deadlines"]["export"])
+        self.delivery("late", globals_expected=True)
+        self.capture_grants("final")
+        # A successful delivery is necessary but insufficient for the full release matrix.
+        self.state["phase"] = "delivery-observed"
+        self.save()
+        raise ValidationError(
+            "Delivery observed; fresh-state replay, filter/mixed-case cleanup, recovery drain, and artifact/runtime identity proofs still require the release runbook. Full acceptance remains gated."
+        )
+
+    def rest_url(self, resource_id: str, api_version: str) -> str:
+        if not resource_id.startswith("/") or "?" in resource_id or "#" in resource_id:
+            raise ValidationError("Expected an exact ARM resource ID")
+        return self.cloud["endpoints"]["resourceManager"].rstrip("/") + resource_id + "?api-version=" + api_version
+
+    def deployment_tree(self, deployment_id: str, visited: set[str] | None = None) -> None:
+        visited = set() if visited is None else visited
+        if deployment_id.lower() in visited:
+            return
+        visited.add(deployment_id.lower())
+        deployments = self.state.setdefault("deployments", [])
+        targets = self.state.setdefault("deployment_targets", [])
+        if deployment_id not in deployments:
+            deployments.append(deployment_id)
+            self.save()
+        url = self.rest_url(deployment_id + "/operations", "2022-09-01")
+        while url:
+            if not url.startswith(self.cloud["endpoints"]["resourceManager"].rstrip("/") + "/"):
+                raise ValidationError("Deployment pagination left the recorded ARM endpoint")
+            page = self.az(["rest", "--method", "get", "--url", url])
+            for operation in page.get("value", []):
+                properties = operation.get("properties", {})
+                target = properties.get("targetResource", {})
+                resource_id = target.get("id")
+                if not resource_id:
+                    continue
+                if not any(
+                    resource_id.lower().startswith("/subscriptions/" + sub.lower() + "/")
+                    for sub in self.config["subscriptions"]
+                ):
+                    raise ValidationError("Installer operation left the recorded subscriptions")
+                # Only successful creates/updates establish cleanup provenance.
+                if (
+                    properties.get("provisioningOperation") == "Create"
+                    and properties.get("provisioningState") == "Succeeded"
+                    and resource_id not in targets
+                ):
+                    targets.append(resource_id)
+                    self.save()
+                if target.get("resourceType", "").lower() == "microsoft.resources/deployments":
+                    self.deployment_tree(resource_id, visited)
+            url = page.get("nextLink")
+
+    def reconcile_group_create(self, target: str, record: dict[str, Any]) -> bool:
+        if record["confirmed"]:
+            return True
+        operations = [
+            o for o in self.state["operations"] if o["target"] == target and o["label"] == "create fixture group"
+        ]
+        if not operations:
+            return False
+        group = self.az(["group", "show", "--subscription", target.split("/")[2], "--name", target.split("/")[-1]])
+        if group.get("tags", {}).get("lfo_validation_run") != self.run_id:
+            return False
+        events = self.az(
+            [
+                "monitor",
+                "activity-log",
+                "list",
+                "--subscription",
+                target.split("/")[2],
+                "--resource-id",
+                target,
+                "--start-time",
+                operations[-1]["started"],
+                "--max-events",
+                "1000",
+            ]
+        )
+        if len(events) >= 1000:
+            raise ValidationError("Group creation provenance may be truncated")
+        for event in events:
+            if (
+                event.get("resourceId", "").lower() == target.lower()
+                and event.get("operationName", {}).get("value", "").lower()
+                == "microsoft.resources/subscriptions/resourcegroups/write"
+                and event.get("status", {}).get("value") == "Succeeded"
+                and event.get("caller", "").lower() == self.config["operator"]["name"].lower()
+            ):
+                record["confirmed"] = True
+                record["create_event_id"] = event["eventDataId"]
+                self.save()
+                return True
+        return False
+
+    def cancel_deployments(self) -> None:
+        root = self.state.get("root_deployment")
+        if not root:
+            return
+        deadline = time.monotonic() + self.config["deadlines"]["delete"]
+        previous: set[str] | None = None
+        while time.monotonic() < deadline:
+            # Cancel the root before expanding it, then recursively stop child work.
+            deployments = list(dict.fromkeys([root, *self.state.get("deployments", [])]))
+            for deployment in deployments:
+                url = self.rest_url(deployment, "2022-09-01")
+                try:
+                    result = self.az(["rest", "--method", "get", "--url", url])
+                except CLIError as exc:
+                    if exc.category == "not-found":
+                        continue
+                    raise
+                if result["properties"]["provisioningState"] not in TERMINAL:
+                    self.mutate(
+                        "cancel owned deployment",
+                        deployment,
+                        ["rest", "--method", "post", "--url", self.rest_url(deployment + "/cancel", "2022-09-01")],
+                    )
+                    self.wait(
+                        lambda url=url: self.az(["rest", "--method", "get", "--url", url])["properties"][
+                            "provisioningState"
+                        ]
+                        in TERMINAL,
+                        max(1, int(deadline - time.monotonic())),
+                    )
+            try:
+                self.deployment_tree(root)
+            except CLIError as exc:
+                if exc.category != "not-found":
+                    raise
+            current = set(self.state.get("deployments", []))
+            if current == previous:
+                return
+            previous = current
+        raise ValidationError("Nested ARM deployments did not reach a stable terminal boundary")
+
+    def delete_grants(self) -> None:
+        targets = self.state.get("deployment_targets", [])
+        baseline = self.state["evidence"].get("preflight", {}).get("inventories", {})
+        existing = {
+            item["id"].lower()
+            for inventory in baseline.values()
+            for kind in ("grants", "roles")
+            for item in inventory[kind]
+        }
+        grants = [t for t in targets if "/providers/microsoft.authorization/roleassignments/" in t.lower()]
+        roles = [t for t in targets if "/providers/microsoft.authorization/roledefinitions/" in t.lower()]
+        for target in [*grants, *roles]:
+            if target.lower() in existing:
+                raise ValidationError("Refusing to delete a grant/role that predates this lab")
+            try:
+                record = self.az(["rest", "--method", "get", "--url", self.rest_url(target, "2022-04-01")])
+            except CLIError as exc:
+                if exc.category == "not-found":
+                    continue
+                raise
+            props = record["properties"]
+            if target in roles:
+                scopes = props.get("assignableScopes", [])
+                cp_scope = self.rg(self.sub_b, self.config["control_plane_group"])
+                if (
+                    props.get("roleName") != "ContainerAppStartRole" + self.state["control_plane_id"]
+                    or [v.lower() for v in scopes] != [cp_scope.lower()]
+                    or props.get("permissions")
+                    != [
+                        {
+                            "actions": ["Microsoft.App/jobs/start/action"],
+                            "notActions": [],
+                            "dataActions": [],
+                            "notDataActions": [],
+                        }
+                    ]
+                ):
+                    raise ValidationError(
+                        "Custom role ownership or permission definition differs from the pinned installer"
+                    )
+                references = self.az(
+                    [
+                        "role",
+                        "assignment",
+                        "list",
+                        "--subscription",
+                        self.sub_b,
+                        "--role",
+                        target,
+                        "--all",
+                        "--include-inherited",
+                        "--fill-principal-name",
+                        "false",
+                        "--fill-role-definition-name",
+                        "false",
+                    ]
+                )
+                if references:
+                    raise ValidationError("A custom role still has references; retain its scope")
+                self.mutate(
+                    "delete owned custom role",
+                    target,
+                    [
+                        "role",
+                        "definition",
+                        "delete",
+                        "--subscription",
+                        self.sub_b,
+                        "--name",
+                        target.split("/")[-1],
+                        "--scope",
+                        scopes[0],
+                    ],
+                )
+            else:
+                if props.get("description") != "ddlfo" + self.state["control_plane_id"]:
+                    raise ValidationError("Assignment ownership differs from the pinned installer")
+                self.mutate("delete owned assignment", target, ["role", "assignment", "delete", "--ids", target])
+            try:
+                self.az(["rest", "--method", "get", "--url", self.rest_url(target, "2022-04-01")])
+            except CLIError as exc:
+                if exc.category == "not-found":
+                    continue
+                raise
+            raise ValidationError("Deleted grant/role is still present")
+
+    def down(self) -> None:
+        self.context()
+        # Clean up any secret parameter files left by SIGKILL before reading more state.
+        for pattern in (".parameters-*", ".job-patch.json"):
+            for path in self.root.glob(pattern):
+                path.unlink(missing_ok=True)
+        residuals: list[dict[str, str]] = []
+        try:
+            self.cancel_deployments()
+        except ValidationError as exc:
+            residuals.append({"id": self.state.get("root_deployment", ""), "status": "unknown", "reason": str(exc)})
+        if self.state.get("root_deployment") and "tasks" not in self.state:
+            with contextlib.suppress(ValidationError, CLIError):
+                self.discover_tasks()
+        with contextlib.suppress(ValidationError):
+            self.pause()
+        try:
+            self.delete_grants()
+        except (ValidationError, KeyError) as exc:
+            residuals.append(
+                {
+                    "id": self.rg(self.sub_b, self.config["control_plane_group"]),
+                    "status": "retained",
+                    "reason": str(exc),
+                }
+            )
+        targets = {v.lower() for v in self.state.get("deployment_targets", [])}
+        for target in self.group_ids():
+            record = self.state["groups"].get(target)
+            try:
+                if not self.exists(target):
+                    continue
+                confirmed = (
+                    record is not None
+                    and record["absent_before"]
+                    and (
+                        record["confirmed"]
+                        or (record.get("installer") and target.lower() in targets)
+                        or self.reconcile_group_create(target, record)
+                    )
+                )
+                if not confirmed:
+                    residuals.append({"id": target, "status": "unknown", "reason": "No confirmed create provenance"})
+                    continue
+                if residuals:
+                    residuals.append(
+                        {
+                            "id": target,
+                            "status": "retained",
+                            "reason": "Resolve earlier cleanup failures before deleting scopes",
+                        }
+                    )
+                    continue
+                self.mutate(
+                    "delete owned group",
+                    target,
+                    [
+                        "group",
+                        "delete",
+                        "--subscription",
+                        target.split("/")[2],
+                        "--name",
+                        target.split("/")[-1],
+                        "--yes",
+                        "--no-wait",
+                    ],
+                )
+                self.wait(lambda target=target: not self.exists(target), self.config["deadlines"]["delete"])
+            except ValidationError as exc:
+                residuals.append({"id": target, "status": "unknown", "reason": str(exc)})
+        # Delete metadata only after effects have been reconciled and disposed.
+        if not residuals:
+            for deployment in reversed(self.state.get("deployments", [])):
+                try:
+                    url = self.rest_url(deployment, "2022-09-01")
+                    self.mutate(
+                        "delete owned deployment record", deployment, ["rest", "--method", "delete", "--url", url]
+                    )
+                    self.wait(lambda url=url: self.rest_absent(url), self.config["deadlines"]["delete"])
+                except CLIError as exc:
+                    if exc.category != "not-found":
+                        residuals.append({"id": deployment, "status": "unknown", "reason": str(exc)})
+                except ValidationError as exc:
+                    residuals.append({"id": deployment, "status": "unknown", "reason": str(exc)})
+        for target in [
+            *self.group_ids(),
+            *([self.state["staging_account"]] if "staging_account" in self.state else []),
+        ]:
+            try:
+                if self.exists(target):
+                    residuals.append({"id": target, "status": "retained", "reason": "Present on final read"})
+            except ValidationError as exc:
+                residuals.append({"id": target, "status": "unknown", "reason": str(exc)})
+        if not residuals:
+            for operation in self.state["operations"]:
+                if operation["status"] in {"intent", "uncertain"}:
+                    # A disposed target is now authoritative evidence for a lost create response.
+                    operation["status"] = "resolved-by-disposal"
+        atomic_json(self.root / "residuals.json", residuals)
+        self.state["phase"] = "cleanup-failed" if residuals else "disposed"
+        self.save()
+        if residuals:
+            raise ValidationError("Cleanup has retained or unknown resources; inspect residuals.json and retry down")
+
+    def rest_absent(self, url: str) -> bool:
+        try:
+            self.az(["rest", "--method", "get", "--url", url])
+        except CLIError as exc:
+            if exc.category == "not-found":
+                return True
+            raise
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("preflight", "up", "verify", "down", "run"))
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if args.command in {"preflight", "up", "run"} and args.config is None:
+        parser.error("this command requires --config")
+    config = json.loads(args.config.read_text()) if args.config else None
+
+    def interrupted(signum: int, frame: Any) -> None:
+        raise ValidationError(f"Interrupted by signal {signum}; run down with the same run directory")
+
+    previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with locked_run(args.run_dir):
+            lab = Lab(args.run_dir, config)
+            if args.command == "run":
+                try:
+                    lab.up()
+                    lab.verify()
+                finally:
+                    for sig in previous:
+                        signal.signal(sig, signal.SIG_IGN)
+                    lab.down()
+            else:
+                if args.command == "down":
+                    for sig in previous:
+                        signal.signal(sig, signal.SIG_IGN)
+                getattr(lab, args.command)()
+    except (ValidationError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        # Arbitrary subprocess/credential-bearing error text is never emitted.
+        print(
+            str(exc)
+            if isinstance(exc, ValidationError)
+            else f"Validation failed ({type(exc).__name__}); inspect the private run journal",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

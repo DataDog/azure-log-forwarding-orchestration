@@ -62,7 +62,7 @@ LOG_FORWARDER_CLIENT_SETTINGS: dict[str, str] = {
     "DD_API_KEY": "123123",
     "DD_SITE": "datadoghq.com",
     "FORWARDER_IMAGE": "ddlfo.azurecr.io/blobforwarder:latest",
-    "CONTROL_PLANE_REGION": EAST_US,
+    "CONTROL_PLANE_REGION": "EastUS",
     "CONTROL_PLANE_ID": "e90ecb54476d",
     "SHOULD_SUBMIT_METRICS": "True",
 }

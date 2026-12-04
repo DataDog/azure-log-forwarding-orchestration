@@ -177,7 +177,7 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
         self.forwarder_image = get_config_option(FORWARDER_IMAGE_SETTING)
         self.dd_api_key = get_config_option(DD_API_KEY_SETTING)
         self.dd_site = get_config_option(DD_SITE_SETTING)
-        self.control_plane_region = get_config_option(CONTROL_PLANE_REGION_SETTING)
+        self.control_plane_region = get_config_option(CONTROL_PLANE_REGION_SETTING).lower()
         self.control_plane_id = get_config_option(CONTROL_PLANE_ID_SETTING)
         self.log = log
         self.resource_group = resource_group

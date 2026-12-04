@@ -3,8 +3,10 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
 # stdlib
+from copy import deepcopy
 from json import dumps
 from typing import Any
+from unittest import TestCase
 from unittest.mock import Mock, call
 from uuid import uuid4
 
@@ -19,6 +21,7 @@ from cache.env import (
 )
 from cache.resources_cache import (
     RESOURCE_CACHE_BLOB,
+    RegionToResourcesDict,
     ResourceCache,
     ResourceCacheV1,
     ResourceMetadata,
@@ -26,7 +29,7 @@ from cache.resources_cache import (
     _deserialize_v2_resource_cache,
 )
 from tasks.client.datadog_api_client import StatusCode
-from tasks.resources_task import RESOURCES_TASK_NAME, ResourcesTask
+from tasks.resources_task import RESOURCES_TASK_NAME, ResourcesTask, place_global_resources
 from tasks.tests.common import AsyncMockClient, TaskTestCase, UnexpectedException, async_generator, mock
 from tasks.version import VERSION
 
@@ -86,6 +89,52 @@ class TestResourcesTask(TaskTestCase):
     @property
     def cache(self) -> ResourceCache:
         return self.cache_value(RESOURCE_CACHE_BLOB, _deserialize_v2_resource_cache)
+
+    async def test_global_placement_is_visible_before_publication_and_stable(self):
+        self.env[CONTROL_PLANE_REGION_SETTING] = "EastUS"
+        self.resource_client_mapping = {
+            sub_id1: {"global": {"global-a": included_metadata}, "eastus": {"regional": included_metadata}},
+            sub_id2: {
+                "global": {"global-b": ResourceMetadata(include=False)},
+                "westus": {"regional-b": included_metadata},
+            },
+        }
+        expected: ResourceCache = {
+            sub_id1: {"eastus": {"global-a": included_metadata, "regional": included_metadata}},
+            sub_id2: {
+                "eastus": {"global-b": ResourceMetadata(include=False)},
+                "westus": {"regional-b": included_metadata},
+            },
+        }
+        for initial in (False, True):
+            self.sub_client.subscriptions.list = Mock(return_value=async_generator(sub1, sub2))
+            async with ResourcesTask("{}", is_initial_run=initial) as task:
+                await task.run()
+                self.assertEqual(task.resource_cache, expected)
+            self.assertEqual(self.cache, expected)
+            self.write_cache.reset_mock()
+            self.sub_client.subscriptions.list = Mock(return_value=async_generator(sub1, sub2))
+            await self.run_resources_task(expected, is_initial_run=initial)
+            self.write_cache.assert_not_called()
+
+    async def test_invalid_global_target_aborts_without_replacing_cache(self):
+        for target in ("global", ""):
+            for initial in (False, True):
+                with self.subTest(target=target, initial=initial):
+                    self.env[CONTROL_PLANE_REGION_SETTING] = target
+                    self.patch("get_config_option", return_value=target)
+                    self.sub_client.subscriptions.list = Mock(return_value=async_generator(sub1))
+                    self.resource_client_mapping = {sub_id1: {"global": {"g": included_metadata}}}
+                    status = self.patch("ResourcesTask.submit_status_update")
+                    self.write_cache.reset_mock()
+                    with self.assertRaisesRegex(ValueError, "Invalid control-plane region"):
+                        await self.run_resources_task(
+                            {sub_id1: {"eastus": {"previous": included_metadata}}}, is_initial_run=initial
+                        )
+                    self.write_cache.assert_not_called()
+                    message = f"Invalid control-plane region for global placement: target={target!r}, subscription={sub_id1}, global_count=1"
+                    status.assert_any_await("resources_list", StatusCode.DESERIALIZATION_ERROR, message)
+                    self.log.error.assert_called_with(message)
 
     async def test_invalid_cache(self):
         self.sub_client.subscriptions.list = Mock(return_value=async_generator(sub1, sub2))
@@ -455,3 +504,50 @@ class TestResourcesTask(TaskTestCase):
 
         status_client.assert_has_calls(expected_calls)
         self.assertEqual(status_client.call_count, len(expected_calls))
+
+
+class TestGlobalPlacement(TestCase):
+    def test_placement_merges_without_mutating_discovery(self):
+        regional = ResourceMetadata(include=True)
+        excluded = ResourceMetadata(include=False)
+        discovered: RegionToResourcesDict = {
+            "eastus": {"r": regional, "duplicate": regional},
+            "global": {"g": excluded, "duplicate": excluded},
+            "westus": {"w": regional},
+        }
+        before = deepcopy(discovered)
+        placed = place_global_resources(discovered, "EastUS")
+        self.assertEqual(
+            placed, {"eastus": {"r": regional, "g": excluded, "duplicate": regional}, "westus": {"w": regional}}
+        )
+        self.assertEqual(discovered, before)
+        for region in placed:
+            self.assertIsNot(placed[region], discovered[region])
+
+    def test_new_installed_region_does_not_need_discovery_allowlist_membership(self):
+        self.assertEqual(
+            place_global_resources({"global": {"g": included_metadata}}, "InstalledFutureRegion"),
+            {"installedfutureregion": {"g": included_metadata}},
+        )
+
+    def test_empty_globals_do_not_validate_or_create_destination(self):
+        for discovered in (
+            {},
+            {"global": {}},
+            {"eastus": {"r": included_metadata}},
+            {"global": {}, "eastus": {"r": included_metadata}},
+        ):
+            for destination in ("", "GLOBAL", "eastus"):
+                with self.subTest(discovered=discovered, destination=destination):
+                    self.assertEqual(
+                        place_global_resources(discovered, destination),
+                        {k: v for k, v in discovered.items() if k != "global"},
+                    )
+
+    def test_nonempty_globals_require_physical_target(self):
+        for destination in ("", "global", "Global", "GLOBAL"):
+            with (
+                self.subTest(destination=destination),
+                self.assertRaisesRegex(ValueError, "Invalid control-plane region"),
+            ):
+                place_global_resources({"global": {"g": included_metadata}}, destination)

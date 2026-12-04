@@ -56,7 +56,8 @@ class TestResourceClientHelpers(TestCase):
         # invalid regions
         self.assertTrue(should_ignore_resource(UNSUPPORTED_REGION, resource_type, resource_name))
         self.assertTrue(should_ignore_resource("nonsense region that doesn't exist", resource_type, resource_name))
-        self.assertTrue(should_ignore_resource("global", resource_type, resource_name))
+        for location in ("global", "Global", "GLOBAL"):
+            self.assertFalse(should_ignore_resource(location, resource_type, resource_name))
 
     def test_should_ignore_resource_by_type(self):
         # valid types
@@ -131,16 +132,67 @@ class TestResourceClient(IsolatedAsyncioTestCase):
         for client in self.MOCKED_CLIENTS:
             self.mock_clients[client].__aexit__.assert_awaited_once()
 
-    async def test_global_resource_ignored(self):
-        self.mock_clients["ResourceManagementClient"].resources.list = mock(
-            return_value=async_generator(
-                mock(id="res1", location="global", type="Microsoft.Network/loadBalancers"),
-                mock(id="res2", location="global", type="Microsoft.Network/applicationGateways"),
-            )
+    async def test_global_resources_keep_source_grouping(self):
+        for location in ("global", "Global", "GLOBAL"):
+            with self.subTest(location=location):
+                self.mock_clients["ResourceManagementClient"].resources.list = mock(
+                    return_value=async_generator(
+                        mock(
+                            id="/frontdoor", name="fd", location=location, type="Microsoft.Network/frontDoors", tags={}
+                        ),
+                        mock(
+                            id="/trafficmanager",
+                            name="tm",
+                            location=location,
+                            type="Microsoft.Network/trafficManagerProfiles",
+                            tags={},
+                        ),
+                    )
+                )
+                async with ResourceClient(self.log, self.cred, [], sub_id1) as client:
+                    resources = await client.get_resources_per_region()
+                self.assertEqual(
+                    resources, {"global": {"/frontdoor": included_metadata, "/trafficmanager": included_metadata}}
+                )
+
+    async def test_global_nested_sources_inherit_filters_and_survive_child_failure(self):
+        parent = mock(
+            id="/subscriptions/s/resourceGroups/rg/providers/Microsoft.Cdn/profiles/cdn",
+            name="cdn",
+            resource_group="rg",
+            location="Global",
+            type="Microsoft.Cdn/profiles",
+            tags={"logs": "yes"},
+        )
+        for tags, providers, included in (
+            ([], ResourceProviderConfigs({}, True), True),
+            (["logs:no"], ResourceProviderConfigs({}, True), False),
+            ([], ResourceProviderConfigs({"microsoft.cdn": False}, True), False),
+        ):
+            with self.subTest(tags=tags, providers=providers):
+                self.mock_clients["ResourceManagementClient"].resources.list = mock(
+                    return_value=async_generator(parent)
+                )
+                self.mock_clients["CdnManagementClient"].endpoints.list_by_profile = mock(
+                    return_value=async_generator(mock(id=parent.id + "/endpoints/child"))
+                )
+                async with ResourceClient(
+                    self.log, self.cred, tags, sub_id1, resource_provider_configs=providers
+                ) as client:
+                    resources = await client.get_resources_per_region()
+                metadata = ResourceMetadata(include=included)
+                self.assertEqual(
+                    resources,
+                    {"global": {parent.id.lower(): metadata, (parent.id + "/endpoints/child").lower(): metadata}},
+                )
+        self.mock_clients["ResourceManagementClient"].resources.list = mock(return_value=async_generator(parent))
+        self.mock_clients["CdnManagementClient"].endpoints.list_by_profile = mock(
+            return_value=async_generator(ResourceNotFoundError("nested listing failed"))
         )
         async with ResourceClient(self.log, self.cred, [], sub_id1) as client:
-            resources = await client.get_resources_per_region()
-        self.assertEqual(resources, {})
+            self.assertEqual(
+                await client.get_resources_per_region(), {"global": {parent.id.lower(): included_metadata}}
+            )
 
     async def test_unsupported_resource_types_ignored(self):
         self.mock_clients["ResourceManagementClient"].resources.list = mock(

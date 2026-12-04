@@ -70,6 +70,8 @@ build-backend = "setuptools.build_meta"
 exclude = ["**/__pycache__", "*.egg-info", ".*/", "config", "build"]
 
 [tool.pyright]
+# The standalone validation tool and control plane both have a scripts package.
+executionEnvironments = [{root = "../scripts", extraPaths = [".."]}, {root = "."}]
 exclude = ["**/__pycache__", "*.egg-info", ".*/", "config", "build"]
 
 reportMissingImports = "error"

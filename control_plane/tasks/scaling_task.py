@@ -141,7 +141,7 @@ class ScalingTask(Task):
         super().__init__(is_initial_run=is_initial_run, execution_id=execution_id)
         self.resource_group = get_config_option(RESOURCE_GROUP_SETTING)
         self.scaling_percentage = parse_config_option(SCALING_PERCENTAGE_SETTING, float, DEFAULT_SCALING_PERCENTAGE)
-        self.control_plane_region = get_config_option(CONTROL_PLANE_REGION_SETTING)
+        self.control_plane_region = get_config_option(CONTROL_PLANE_REGION_SETTING).lower()
 
         self.wait_on_envs = wait_on_envs
         self.now = datetime.now()

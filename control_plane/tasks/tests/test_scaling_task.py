@@ -43,6 +43,7 @@ from cache.metric_blob_cache import MetricBlobEntry
 from cache.resources_cache import ResourceCache, ResourceMetadata
 from tasks.client.datadog_api_client import StatusCode
 from tasks.client.log_forwarder_client import ManagedEnvironmentState
+from tasks.resources_task import place_global_resources
 from tasks.scaling_task import (
     METRIC_COLLECTION_PERIOD_MINUTES,
     SCALING_METRIC_PERIOD_MINUTES,
@@ -173,6 +174,68 @@ class TestScalingTask(TaskTestCase):
         ) as task:
             await task.run()
         return task
+
+    async def test_placed_globals_provision_in_each_source_subscription_and_converge(self):
+        self.env[CONTROL_PLANE_REGION_SETTING] = "EastUS"
+        second_sub = "77602a31-36b2-4417-a27c-9071107ca3e6"
+        placed = {
+            sub: place_global_resources({"global": {f"{sub}/g": included_metadata}}, "EastUS")
+            for sub in (SUB_ID1, second_sub)
+        }
+        factory = self.patch("LogForwarderClient", return_value=self.client)
+        await self.run_scaling_task(placed, {})
+        first = self.cache
+        self.assertEqual({args.args[2] for args in factory.call_args_list}, {SUB_ID1, second_sub})
+        for sub in placed:
+            self.assertEqual(first[sub][EAST_US]["resources"], {f"{sub}/g": NEW_LOG_FORWARDER_ID})
+        for invocation in self.client.create_log_forwarder.await_args_list:
+            self.assertEqual(invocation.args[0], EAST_US)
+        self.client.create_log_forwarder.reset_mock()
+        self.client.collect_forwarder_metrics.return_value = generate_metrics(2, {})
+        await self.run_scaling_task(placed, first)
+        self.assertEqual(self.cache, first)
+        self.client.create_log_forwarder.assert_not_awaited()
+
+    async def test_global_merge_reuses_regional_assignment(self):
+        placed = {
+            SUB_ID1: place_global_resources(
+                {EAST_US: {"regional": included_metadata}, "global": {"global": included_metadata}}, "eastus"
+            )
+        }
+        existing: AssignmentCache = {
+            SUB_ID1: {
+                EAST_US: {
+                    "resources": {"regional": OLD_LOG_FORWARDER_ID},
+                    "configurations": {OLD_LOG_FORWARDER_ID: STORAGE_ACCOUNT_TYPE},
+                }
+            }
+        }
+        self.client.collect_forwarder_metrics.return_value = generate_metrics(2, {"regional": 100})
+        await self.run_scaling_task(placed, existing)
+        self.assertEqual(
+            self.cache[SUB_ID1][EAST_US]["resources"],
+            {"regional": OLD_LOG_FORWARDER_ID, "global": OLD_LOG_FORWARDER_ID},
+        )
+        self.client.create_log_forwarder.assert_not_awaited()
+
+    async def test_excluded_globals_do_not_provision_destination(self):
+        placed = {SUB_ID1: place_global_resources({"global": {"g": excluded_metadata}}, "EastUS")}
+        await self.run_scaling_task(placed, {})
+        self.client.create_log_forwarder.assert_not_awaited()
+        self.client.create_log_forwarder_managed_environment.assert_not_awaited()
+
+    async def test_global_removal_keeps_shared_environment_with_mixed_case_config(self):
+        self.env[CONTROL_PLANE_REGION_SETTING] = "EastUS"
+        placed = {SUB_ID1: place_global_resources({"global": {"g": included_metadata}}, "EastUS")}
+        await self.run_scaling_task(placed, {})
+        self.client.collect_forwarder_metrics.return_value = generate_metrics(2, {})
+        await self.run_scaling_task({}, self.cache)
+        intermediate = self.cache
+        self.assertEqual(intermediate[SUB_ID1][EAST_US], {"resources": {}, "configurations": {}})
+        await self.run_scaling_task({}, intermediate)
+        self.assertEqual(self.cache, {SUB_ID1: {}})
+        self.client.delete_log_forwarder.assert_awaited_once_with(NEW_LOG_FORWARDER_ID)
+        self.client.delete_log_forwarder_env.assert_not_awaited()
 
     async def test_scaling_task_fails_without_valid_resource_cache(self):
         with self.assertRaises(InvalidCacheError):

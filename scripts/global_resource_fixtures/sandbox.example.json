@@ -1,0 +1,61 @@
+{
+  "cloud": "AzureCloud",
+  "tenant_id": "00000000-0000-0000-0000-000000000001",
+  "management_group": "existing-lab-management-group",
+  "subscriptions": [
+    "00000000-0000-0000-0000-00000000000a",
+    "00000000-0000-0000-0000-00000000000b"
+  ],
+  "region": "eastus",
+  "fixture_groups": [
+    "fresh-fixtures-a",
+    "fresh-fixtures-b"
+  ],
+  "control_plane_group": "fresh-lfo-control-plane",
+  "mode": "caj",
+  "scenario": "upgrade",
+  "installer_checkout": "/absolute/path/integrations-management-at-pin",
+  "baseline": {
+    "revision": "0000000000000000000000000000000000000000",
+    "initial_run": {
+      "path": "/absolute/path/initial_run.sh",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "images": {
+      "resources_task": "lfoqa.azurecr.io/resources-task@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "scaling_task": "lfoqa.azurecr.io/scaling-task@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "diagnostic_settings_task": "lfoqa.azurecr.io/diagnostic-settings-task@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "candidate": {
+    "revision": "0000000000000000000000000000000000000000",
+    "initial_run": {
+      "path": "/absolute/path/initial_run.sh",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "images": {
+      "resources_task": "lfoqa.azurecr.io/resources-task@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "scaling_task": "lfoqa.azurecr.io/scaling-task@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "diagnostic_settings_task": "lfoqa.azurecr.io/diagnostic-settings-task@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "operator": {
+    "name": "00000000-0000-0000-0000-000000000002",
+    "type": "servicePrincipal"
+  },
+  "release_owner": "SET_EXISTING_RELEASE_OWNER",
+  "cli_version": "2.94.0",
+  "extensions": {
+    "cdn": "FREEZE_INSTALLED_VERSION"
+  },
+  "node_runtime": "NODE:22-lts",
+  "deadlines": {
+    "command": 300,
+    "provision": 3600,
+    "export": 7200,
+    "delete": 3600
+  },
+  "datadog_site": "datadoghq.com",
+  "datadog_api_key_env": "DD_API_KEY",
+  "datadog_app_key_env": "DD_APP_KEY"
+}

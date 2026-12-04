@@ -19,7 +19,7 @@ from cache.assignment_cache import AssignmentCache
 from cache.common import STORAGE_ACCOUNT_TYPE, InvalidCacheError
 from cache.diagnostic_settings_cache import DIAGNOSTIC_SETTINGS_COUNT, SENT_EVENT, DiagnosticSettingsCache, EventDict
 from cache.env import CONTROL_PLANE_ID_SETTING
-from cache.resources_cache import INCLUDE_KEY, ResourceCache, ResourceCacheV1
+from cache.resources_cache import INCLUDE_KEY, ResourceCache, ResourceCacheV1, ResourceMetadata
 from cache.tests import TEST_EVENT_HUB_NAME
 from tasks.client.datadog_api_client import StatusCode
 from tasks.diagnostic_settings_task import (
@@ -28,6 +28,7 @@ from tasks.diagnostic_settings_task import (
     MAX_DIAGNOSTIC_SETTINGS,
     DiagnosticSettingsTask,
 )
+from tasks.resources_task import place_global_resources
 from tasks.tests.common import AsyncMockClient, AzureModelMatcher, TaskTestCase, async_generator, mock
 from tasks.version import VERSION
 
@@ -93,6 +94,61 @@ class TestDiagnosticSettingsTask(TaskTestCase):
         ) as task:
             await task.run()
         return task
+
+    async def test_placed_global_sources_use_dynamic_categories_and_source_destinations(self):
+        sources = {
+            "subscription-a": "/subscriptions/subscription-a/resourcegroups/fixtures/providers/microsoft.cdn/profiles/afd",
+            "subscription-b": "/subscriptions/subscription-b/resourcegroups/fixtures/providers/microsoft.network/trafficmanagerprofiles/tm",
+        }
+        categories = {
+            resource: category
+            for resource, category in zip(sources.values(), ("FrontDoorAccessLog", "ProbeHealthStatusEvents"))
+        }
+        placed = {
+            sub: place_global_resources({"global": {rid: ResourceMetadata(include=True)}}, "EastUS")
+            for sub, rid in sources.items()
+        }
+        assignments: AssignmentCache = {
+            sub: {"eastus": {"resources": {rid: config_id1}, "configurations": {config_id1: STORAGE_ACCOUNT_TYPE}}}
+            for sub, rid in sources.items()
+        }
+        self.list_diagnostic_settings.side_effect = lambda *_: async_generator()
+        self.list_diagnostic_settings_categories.side_effect = lambda rid: async_generator(
+            mock(name=categories[rid], category_type=CategoryType.LOGS)
+        )
+        await self.run_diagnostic_settings_task(placed, assignments, None)
+        for sub, rid in sources.items():
+            self.create_or_update_setting.assert_any_await(
+                rid,
+                DIAGNOSTIC_SETTING_NAME,
+                AzureModelMatcher(
+                    {
+                        "logs": [{"category": categories[rid], "enabled": True}],
+                        "storage_account_id": f"/subscriptions/{sub}/resourcegroups/lfo/providers/microsoft.storage/storageaccounts/ddlogstorage{config_id1}",
+                    }
+                ),
+            )
+        self.assertEqual(self.create_or_update_setting.await_count, 2)
+
+    async def test_same_region_error_is_not_diagnostic_creation_success(self):
+        self.list_diagnostic_settings.return_value = async_generator()
+        self.list_diagnostic_settings_categories.return_value = async_generator(
+            mock(name="logs", category_type=CategoryType.LOGS)
+        )
+        self.create_or_update_setting.side_effect = HttpResponseError("Resources should be in the same region")
+        task = await self.run_diagnostic_settings_task(
+            {sub_id1: {region1: {resource_id1: ResourceMetadata(include=True)}}},
+            {
+                sub_id1: {
+                    region1: {
+                        "resources": {resource_id1: config_id1},
+                        "configurations": {config_id1: STORAGE_ACCOUNT_TYPE},
+                    }
+                }
+            },
+            None,
+        )
+        self.assertEqual(task.event_cache[sub_id1][resource_id1][DIAGNOSTIC_SETTINGS_COUNT], 0)
 
     def test_malformed_resources_cache_errors_in_constructor(self):
         with self.assertRaises(InvalidCacheError) as e:
