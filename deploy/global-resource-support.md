@@ -47,6 +47,8 @@ The tool currently prepares the preserved-state upgrade cell, including B1 Web A
 
 This is incomplete acceptance automation. `verify` returns a failure after recording observed delivery because the remaining release gates are unmet. Fresh-state and recovery scenarios are rejected before writes. Do not treat a fixture deployment, task exit, operator-created setting, or successful cleanup as a passing acceptance cell.
 
+Before the filter rehearsal, the verifier samples every assigned destination's current input blobs, persisted byte cursors, dead-letter count, and forwarding-job executions. It reads all containers except those ignored by the actual forwarder source, checks inventory stability across the sample, and records pending bytes without saving dead-letter payloads. Snapshot/version ambiguity and cursors beyond the observed blob length fail the observation. This is a point-in-time buffer observation; it does not establish the delayed-write cutoff or drain completion required for reset or recovery.
+
 Before enabling those scenarios, implement and demonstrate the following against the owned lab:
 
 1. Verify the actual downloaded initial-run script digest, bootstrap image digests, installed task versions, initial-run identity, periodic task identities, forwarder identity, and deployer execution history. Record the private-artifact deployer's expected 403 separately from runtime source or LFO-resource-group failures. Runtime 403s fail acceptance.

@@ -2419,6 +2419,179 @@ class Lab:
             )
             return json.loads(destination.read_text())
 
+    def observe_buffers(self, label: str) -> dict[str, Any]:
+        """Observe all forwarder input bytes and persisted acknowledgements, without deleting anything."""
+        constants = (Path(__file__).resolve().parents[1] / "forwarder/internal/storage/constants.go").read_text()
+        declaration = re.search(r"var IgnoredContainers = \[\]string\{([^}]+)\}", constants)
+        if declaration is None:
+            raise ValidationError("Cannot derive the forwarder's ignored containers")
+        ignored = set(json.loads("[" + declaration[1] + "]"))
+        accounts = []
+        for sub, regions in self.cache("assignments.json").items():
+            if sub not in self.config["subscriptions"]:
+                raise ValidationError("Buffer inventory left the monitored subscriptions")
+            for region, assignment in regions.items():
+                if not re.fullmatch(r"[a-z0-9]+", region) or region == "global":
+                    raise ValidationError("Buffer inventory requires a physical region")
+                for config_id in assignment["configurations"]:
+                    if not re.fullmatch(r"[a-f0-9]{12}", config_id):
+                        raise ValidationError("Unrecognized forwarder configuration ID")
+                    account = "ddlogstorage" + config_id
+                    group = self.rg(sub, self.config["control_plane_group"])
+                    storage_id = group + "/providers/Microsoft.Storage/storageAccounts/" + account
+                    job_id = group + "/providers/Microsoft.App/jobs/dd-log-forwarder-" + config_id
+                    storage = self.az(["resource", "show", "--ids", storage_id])
+                    job = self.az(["resource", "show", "--ids", job_id])
+                    if (
+                        storage["id"].lower() != storage_id.lower()
+                        or storage["location"].lower() != region
+                        or job["id"].lower() != job_id.lower()
+                    ):
+                        raise ValidationError("Forwarder buffer resources differ from the observed assignments")
+                    with self.storage_auth(sub, self.config["control_plane_group"], account):
+                        common = ["--subscription", sub, "--account-name", account, "--auth-mode", "key"]
+
+                        def inventory(options: list[str]) -> list[dict[str, Any]]:
+                            rows = []
+                            containers = self.az(["storage", "container", "list", *options, "--num-results", "*"])
+                            for container in containers:
+                                if container["name"] in ignored:
+                                    continue
+                                blobs = self.az(
+                                    [
+                                        "storage",
+                                        "blob",
+                                        "list",
+                                        *options,
+                                        "--container-name",
+                                        container["name"],
+                                        "--num-results",
+                                        "*",
+                                        "--include",
+                                        "sv",
+                                    ]
+                                )
+                                for blob in blobs:
+                                    props = blob["properties"]
+                                    if blob.get("snapshot") or blob.get("versionId") or props.get("versionId"):
+                                        raise ValidationError(
+                                            "Versioned or snapshotted buffer cannot be reconciled with unversioned cursors"
+                                        )
+                                    size, modified, etag = (
+                                        props.get("contentLength"),
+                                        props.get("lastModified"),
+                                        props.get("etag"),
+                                    )
+                                    if (
+                                        type(size) is not int
+                                        or size < 0
+                                        or not isinstance(modified, str)
+                                        or not isinstance(etag, str)
+                                        or not etag
+                                    ):
+                                        raise ValidationError("Incomplete buffer blob metadata")
+                                    if datetime.fromisoformat(modified.replace("Z", "+00:00")).tzinfo is None:
+                                        raise ValidationError("Buffer write timestamp lacks a timezone")
+                                    rows.append(
+                                        {
+                                            "container": container["name"],
+                                            "blob": blob["name"],
+                                            "bytes": size,
+                                            "last_modified": modified,
+                                            "etag": etag,
+                                        }
+                                    )
+                            return sorted(rows, key=lambda entry: (entry["container"], entry["blob"]))
+
+                        before_executions = self.job_executions(job_id)
+                        before = inventory(common)
+                        progress = {}
+                        for filename, default in (("cursors.json", {}), ("deadletterqueue.json", [])):
+                            exists = self.az(
+                                [
+                                    "storage",
+                                    "blob",
+                                    "exists",
+                                    *common,
+                                    "--container-name",
+                                    "dd-forwarder",
+                                    "--name",
+                                    filename,
+                                ]
+                            )
+                            if type(exists.get("exists")) is not bool:
+                                raise ValidationError("Buffer progress existence is unknown")
+                            value = default
+                            if exists["exists"]:
+                                with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                                    path = Path(directory) / "progress.json"
+                                    path.touch(mode=0o600)
+                                    self.az(
+                                        [
+                                            "storage",
+                                            "blob",
+                                            "download",
+                                            *common,
+                                            "--container-name",
+                                            "dd-forwarder",
+                                            "--name",
+                                            filename,
+                                            "--file",
+                                            str(path),
+                                            "--overwrite",
+                                            "true",
+                                        ]
+                                    )
+                                    value = json.loads(path.read_text())
+                            progress[filename] = value
+                        cursors, deadletters = progress["cursors.json"], progress["deadletterqueue.json"]
+                        if (
+                            not isinstance(cursors, dict)
+                            or any(type(value) is not int or value < 0 for value in cursors.values())
+                            or (deadletters is not None and not isinstance(deadletters, list))
+                        ):
+                            raise ValidationError("Invalid persisted cursor or dead-letter state")
+                        after = inventory(common)
+                        after_executions = self.job_executions(job_id)
+                    for row in after:
+                        row["cursor"] = cursors.get(row["container"] + "/" + row["blob"], 0)
+                        if row["cursor"] > row["bytes"]:
+                            raise ValidationError("Forwarder cursor exceeds the actual blob length")
+                    executions = [
+                        {
+                            "name": item["name"],
+                            "status": item["properties"]["status"],
+                            "started_at": item["properties"].get("startTime"),
+                        }
+                        for item in after_executions
+                    ]
+                    accounts.append(
+                        {
+                            "subscription": sub,
+                            "region": region,
+                            "config_id": config_id,
+                            "storage_id": storage["id"],
+                            "job_id": job["id"],
+                            "observed_at": datetime.now(UTC).isoformat(),
+                            "stable_blobs": before
+                            == [{key: value for key, value in row.items() if key != "cursor"} for row in after],
+                            "stable_executions": before_executions == after_executions,
+                            "executions": executions,
+                            "pending_bytes": sum(row["bytes"] - row["cursor"] for row in after),
+                            "deadletter_count": len(deadletters or []),
+                            "blobs": after,
+                        }
+                    )
+        if not accounts:
+            raise ValidationError("No actual forwarder destinations were available for buffer observation")
+        observation = {
+            "observed_at": datetime.now(UTC).isoformat(),
+            "accounts": accounts,
+            "scope": "current visible buffers; not a delayed-write or lossless-drain claim",
+        }
+        self.evidence("buffers-" + label, observation)
+        return observation
+
     def routes_ready(self, globals_expected: bool) -> bool:
         resources = self.cache("resources.json")
         assignments = self.cache("assignments.json")
@@ -2853,6 +3026,7 @@ class Lab:
         self.traffic_manager(self.sub_b, self.config["fixture_groups"][1], regional["host"], "late")
         self.wait(discovered, self.config["deadlines"]["export"])
         self.delivery("late", globals_expected=True)
+        self.observe_buffers("candidate-before-filters")
         self.exercise_filters()
         self.capture_grants("final")
         # A successful delivery is necessary but insufficient for the full release matrix.

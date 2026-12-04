@@ -926,6 +926,80 @@ class TestLab(unittest.TestCase):
         )
         with self.assertRaisesRegex(validation.ValidationError, "Filter metadata differs"):
             self.lab.check_filter_effects({source}, "wrong-metadata")
+
+    def test_buffer_observation_counts_unacknowledged_bytes_without_persisting_deadletters(self):
+        config_id = "123456abcdef"
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_a: {self.config["region"]: {"configurations": {config_id: "container_app"}}}}
+        )
+        self.lab.storage_auth = Mock(return_value=contextlib.nullcontext())
+        self.lab.job_executions = Mock(
+            return_value=[
+                {"name": "run", "properties": {"status": "Succeeded", "startTime": "2026-12-04T00:00:00+00:00"}}
+            ]
+        )
+        cursor = 5
+        deadletters = [{"message": "AccountKey=PRIVATE_CANARY"}]
+        size = 12
+        grow_on_read = False
+
+        def az(args):
+            nonlocal size
+            if args[:2] == ["resource", "show"]:
+                return {"id": args[-1], "location": self.config["region"]}
+            if args[:3] == ["storage", "container", "list"]:
+                return [{"name": "dd-forwarder"}, {"name": "service-output"}]
+            if args[:3] == ["storage", "blob", "list"]:
+                self.assertEqual(args[args.index("--container-name") + 1], "service-output")
+                self.assertEqual(args[args.index("--num-results") + 1], "*")
+                self.assertEqual(args[args.index("--include") + 1], "sv")
+                return [
+                    {
+                        "name": "file.json",
+                        "properties": {
+                            "contentLength": size,
+                            "lastModified": "2026-12-04T00:01:00+00:00",
+                            "etag": str(size),
+                        },
+                    }
+                ]
+            if args[:3] == ["storage", "blob", "exists"]:
+                return {"exists": True}
+            if args[:3] == ["storage", "blob", "download"]:
+                name = args[args.index("--name") + 1]
+                path = Path(args[args.index("--file") + 1])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                path.write_text(
+                    json.dumps({"service-output/file.json": cursor} if name == "cursors.json" else deadletters)
+                )
+                if grow_on_read:
+                    size = 16
+                return None
+            self.fail(str(args))
+
+        self.lab.az = az
+        account = self.lab.observe_buffers("pending")["accounts"][0]
+        self.assertEqual((account["pending_bytes"], account["deadletter_count"]), (7, 1))
+        self.assertTrue(account["stable_blobs"])
+        self.assertNotIn("PRIVATE_CANARY", self.lab.path.read_text())
+        cursor, deadletters = 12, []
+        account = self.lab.observe_buffers("acked")["accounts"][0]
+        self.assertEqual((account["pending_bytes"], account["deadletter_count"]), (0, 0))
+        grow_on_read = True
+        account = self.lab.observe_buffers("late-write")["accounts"][0]
+        self.assertEqual(account["pending_bytes"], 4)
+        self.assertFalse(account["stable_blobs"])
+        cursor = 17
+        with self.assertRaisesRegex(validation.ValidationError, "cursor exceeds"):
+            self.lab.observe_buffers("invalid-cursor")
+        self.assertNotIn("buffers-invalid-cursor", self.lab.state["evidence"])
+
+    def test_buffer_observation_refuses_unmonitored_cache_entries_before_reads(self):
+        self.lab.cache = Mock(return_value={"unmonitored": {}})
+        self.lab.az = Mock()
+        with self.assertRaisesRegex(validation.ValidationError, "left the monitored subscriptions"):
+            self.lab.observe_buffers("foreign")
+        self.lab.az.assert_not_called()
         self.assertEqual(self.lab.state["operations"], [])
 
     def test_staged_initial_script_reports_its_actual_digest(self):
