@@ -565,6 +565,137 @@ class Lab:
             raise ValidationError(f"Artifact digest mismatch: {phase}/{kind}/{task}")
         return path
 
+    def qa(self) -> None:
+        self.context()
+        if self.config["cloud"] != "AzureCloud":
+            raise ValidationError("The existing lfoqa artifact store is in AzureCloud")
+        phases = ("candidate", *(["recovery"] if "recovery" in self.config else []))
+        for phase in phases:
+            self.evidence("qa-" + phase, {"complete": False, "attempt_started_at": datetime.now(UTC).isoformat()})
+        account_id = self.rg(self.sub_b, "lfo-qa") + "/providers/Microsoft.Storage/storageAccounts/lfoqa"
+        account = self.az(["storage", "account", "show", "--ids", account_id, "--subscription", self.sub_b])
+        if (
+            account.get("id", "").lower() != account_id.lower()
+            or account.get("primaryEndpoints", {}).get("blob") != "https://lfoqa.blob.core.windows.net/"
+        ):
+            raise ValidationError("QA storage differs from the existing lfoqa account")
+        for phase in phases:
+            artifacts = self.config[phase]
+            version = artifacts["revision"][:12] + "-" + phase
+            prefix = "global-resource-support/" + version
+            proof: dict[str, Any] = {
+                "source_revision": artifacts["revision"],
+                "version": version,
+                "account_id": account_id,
+                "complete": False,
+                "blobs": [],
+                "images": [],
+                "scope": "QA download/digest equality only; no publication or runtime acceptance claim",
+            }
+            self.evidence("qa-" + phase, proof)
+            files = [("initial_run.sh", self.artifact(phase, "initial_run"), artifacts["initial_run"]["sha256"])]
+            files += [
+                (task + ".zip", self.artifact(phase, "zips", task), artifacts["zips"][task]["sha256"])
+                for task in artifacts.get("zips", {})
+            ]
+            with self.storage_auth(self.sub_b, "lfo-qa", "lfoqa"):
+                for filename, local, expected in files:
+                    blob = prefix + "/" + filename
+                    args = [
+                        "--subscription",
+                        self.sub_b,
+                        "--account-name",
+                        "lfoqa",
+                        "--auth-mode",
+                        "key",
+                        "--container-name",
+                        "lfo",
+                        "--name",
+                        blob,
+                    ]
+                    detail = self.az(["storage", "blob", "show", *args])
+                    etag = detail.get("properties", {}).get("etag")
+                    if not isinstance(etag, str) or not etag or etag.strip() == "*":
+                        raise ValidationError("QA blob lacks an exact ETag")
+                    fd, name = tempfile.mkstemp(dir=self.root, prefix=".parameters-qa-", suffix=".artifact")
+                    os.close(fd)
+                    try:
+                        self.az(
+                            [
+                                "storage",
+                                "blob",
+                                "download",
+                                *args,
+                                "--if-match",
+                                etag,
+                                "--file",
+                                name,
+                                "--overwrite",
+                                "true",
+                            ]
+                        )
+                        observed = file_digest(Path(name))
+                        if observed != expected or file_digest(local) != expected:
+                            raise ValidationError("QA download differs from the sealed local artifact: " + filename)
+                    finally:
+                        Path(name).unlink(missing_ok=True)
+                    proof["blobs"].append(
+                        {
+                            "name": blob,
+                            "etag": etag,
+                            "sha256": observed,
+                            "observed_at": datetime.now(UTC).isoformat(),
+                        }
+                    )
+                    self.evidence("qa-" + phase, proof)
+            if artifacts.get("images"):
+                registry = self.az(["acr", "show", "--name", "lfoqa", "--subscription", self.sub_b])
+                if (
+                    registry.get("id", "").lower()
+                    != (
+                        self.rg(self.sub_b, "lfo-qa") + "/providers/Microsoft.ContainerRegistry/registries/lfoqa"
+                    ).lower()
+                    or registry.get("loginServer") != "lfoqa.azurecr.io"
+                ):
+                    raise ValidationError("QA registry differs from the existing lfoqa registry")
+                proof["registry"] = {
+                    "id": registry["id"],
+                    "login_server": registry["loginServer"],
+                    "anonymous_pull_enabled": registry.get("anonymousPullEnabled"),
+                }
+                for task, image in artifacts["images"].items():
+                    expected_repository = prefix + "/" + task.removesuffix("_task").replace("_", "-") + "-task"
+                    expected_prefix = "lfoqa.azurecr.io/" + expected_repository + "@sha256:"
+                    if not image.startswith(expected_prefix):
+                        raise ValidationError("QA images require the versioned candidate/recovery repository")
+                    expected_digest = image.rsplit("@", 1)[1]
+                    manifest = self.az(
+                        [
+                            "acr",
+                            "repository",
+                            "show",
+                            "--name",
+                            "lfoqa",
+                            "--subscription",
+                            self.sub_b,
+                            "--image",
+                            image.split("/", 1)[1],
+                        ]
+                    )
+                    if manifest.get("digest") != expected_digest:
+                        raise ValidationError("QA registry digest differs from the sealed runtime image")
+                    proof["images"].append(
+                        {
+                            "task": task,
+                            "image": image,
+                            "digest": expected_digest,
+                            "observed_at": datetime.now(UTC).isoformat(),
+                        }
+                    )
+                    self.evidence("qa-" + phase, proof)
+            proof.update(complete=True, observed_at=datetime.now(UTC).isoformat())
+            self.evidence("qa-" + phase, proof)
+
     def installer(self) -> Path:
         checkout = Path(self.config["installer_checkout"]).resolve(strict=True)
         result = subprocess.run(
@@ -3239,6 +3370,7 @@ class Lab:
         self.save()
         if self.config["scenario"] == "recovery":
             self.recover()
+        self.qa()
         raise ValidationError(
             "Scenario observations recorded; full artifact/runtime identity, QA and release-matrix acceptance remain gated."
         )
@@ -5409,7 +5541,7 @@ class Lab:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("preflight", "up", "verify", "down", "run"))
+    parser.add_argument("command", choices=("preflight", "up", "verify", "qa", "down", "run"))
     parser.add_argument("--config", type=Path)
     parser.add_argument("--run-dir", type=Path, required=True)
     args = parser.parse_args(argv)

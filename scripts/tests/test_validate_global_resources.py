@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.error
+import zipfile
 from email.message import Message
 from pathlib import Path
 from typing import Any
@@ -95,6 +96,135 @@ class TestLab(unittest.TestCase):
         self.config = example_config()
         self.azure = FakeAzure(self.config)
         self.lab = validation.Lab(self.root, self.config, self.azure)
+
+    def qa_fixture(self):
+        self.lab.context = Mock()
+        phase = self.lab.config["candidate"]
+        script = self.root / "initial_run.sh"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        phase["initial_run"] = {"path": str(script), "sha256": validation.file_digest(script)}
+        phase["zips"] = {}
+        prefix = "global-resource-support/" + phase["revision"][:12] + "-candidate"
+        payloads = {prefix + "/initial_run.sh": script.read_bytes()}
+        for task in validation.TASKS:
+            path = self.root / (task + ".zip")
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(task + "/task.py", "VERSION = 'sealed-test-version'\n")
+            phase["zips"][task] = {"path": str(path), "sha256": validation.file_digest(path)}
+            payloads[prefix + "/" + task + ".zip"] = path.read_bytes()
+            repository = prefix + "/" + task.removesuffix("_task").replace("_", "-") + "-task"
+            phase["images"][task] = "lfoqa.azurecr.io/" + repository + "@sha256:" + "a" * 64
+        mode = {"failure": None, "etag": "qa-etag"}
+        calls = []
+
+        def az(args):
+            calls.append(args)
+            if args[:3] == ["storage", "account", "show"]:
+                return {
+                    "id": args[args.index("--ids") + 1] if mode["failure"] != "account" else "/foreign/account",
+                    "primaryEndpoints": {"blob": "https://lfoqa.blob.core.windows.net/"},
+                }
+            if args[:4] == ["storage", "account", "keys", "list"]:
+                return [{"value": "QA_KEY_CANARY"}]
+            if args[:3] == ["storage", "blob", "show"]:
+                if mode["failure"] in {"forbidden", "not-found"}:
+                    raise validation.CLIError(mode["failure"])
+                return {"properties": {"etag": mode["etag"]}}
+            if args[:3] == ["storage", "blob", "download"]:
+                self.assertEqual(os.environ.get("AZURE_STORAGE_KEY"), "QA_KEY_CANARY")
+                self.assertEqual(args[args.index("--if-match") + 1], mode["etag"])
+                path = Path(args[args.index("--file") + 1])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                if mode["failure"] == "changed-etag":
+                    raise validation.CLIError("command-error")
+                if mode["failure"] == "local-drift":
+                    Path(phase["initial_run"]["path"]).write_bytes(b"changed bytes")
+                path.write_bytes(
+                    b"changed bytes"
+                    if mode["failure"] in {"bytes", "local-drift"}
+                    else payloads[args[args.index("--name") + 1]]
+                )
+                return {}
+            if args[:2] == ["acr", "show"]:
+                return {
+                    "id": self.lab.rg(self.lab.sub_b, "lfo-qa")
+                    + "/providers/Microsoft.ContainerRegistry/registries/lfoqa",
+                    "loginServer": "lfoqa.azurecr.io",
+                }
+            if args[:3] == ["acr", "repository", "show"]:
+                return {"digest": "sha256:" + ("b" if mode["failure"] == "image" else "a") * 64}
+            self.fail(str(args))
+
+        self.lab.az = az
+        return phase, payloads, mode, calls
+
+    def test_qa_downloads_bind_etags_bytes_and_runtime_image_digests_without_publishing(self):
+        phase, payloads, mode, calls = self.qa_fixture()
+        self.lab.config["recovery"] = copy.deepcopy(phase)
+        recovery = self.lab.config["recovery"]
+        recovery["images"] = {
+            task: image.replace("-candidate/", "-recovery/") for task, image in recovery["images"].items()
+        }
+        payloads.update({name.replace("-candidate/", "-recovery/"): value for name, value in list(payloads.items())})
+        previous = dict(os.environ)
+        self.lab.qa()
+        self.assertEqual(dict(os.environ), previous)
+        for name in ("candidate", "recovery"):
+            proof = self.lab.state["evidence"]["qa-" + name]
+            self.assertTrue(proof["complete"])
+            self.assertEqual(len(proof["blobs"]), 4)
+            self.assertEqual(len(proof["images"]), 3)
+            self.assertTrue(all(blob["etag"] == mode["etag"] for blob in proof["blobs"]))
+            self.assertTrue(all("@sha256:" in image["image"] for image in proof["images"]))
+        self.assertEqual(len([args for args in calls if args[:3] == ["storage", "blob", "download"]]), 8)
+        self.assertFalse(list(self.root.glob(".parameters-qa-*")))
+        self.assertEqual(self.lab.state.get("operations", []), [])
+        self.assertNotIn("QA_KEY_CANARY", self.lab.path.read_text())
+        self.assertNotIn("QA_KEY_CANARY", json.dumps(calls))
+
+    def test_qa_read_failures_changed_bytes_and_mismatched_images_never_retain_a_passing_receipt(self):
+        _, _, mode, _ = self.qa_fixture()
+        self.lab.qa()
+        for failure in ("account", "forbidden", "not-found", "changed-etag", "bytes", "image"):
+            with self.subTest(failure=failure):
+                mode["failure"] = failure
+                previous = dict(os.environ)
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.qa()
+                self.assertEqual(dict(os.environ), previous)
+                self.assertFalse(self.lab.state["evidence"]["qa-candidate"]["complete"])
+                self.assertFalse(list(self.root.glob(".parameters-qa-*")))
+                self.assertEqual(self.lab.state.get("operations", []), [])
+
+    def test_qa_scope_and_versioned_repository_guards_prevent_wrong_artifact_claims(self):
+        phase, _, mode, calls = self.qa_fixture()
+        mode["failure"] = "account"
+        with self.assertRaisesRegex(validation.ValidationError, "QA storage differs"):
+            self.lab.qa()
+        self.assertEqual(len(calls), 1)
+        mode["failure"] = None
+        phase["images"]["resources_task"] = "lfoqa.azurecr.io/resources-task@sha256:" + "a" * 64
+        with self.assertRaisesRegex(validation.ValidationError, "versioned candidate/recovery"):
+            self.lab.qa()
+        self.assertFalse(self.lab.state["evidence"]["qa-candidate"]["complete"])
+        self.assertFalse(any(args[:3] == ["acr", "repository", "show"] for args in calls))
+
+    def test_qa_download_cannot_follow_a_concurrent_local_artifact_change(self):
+        _, _, mode, _ = self.qa_fixture()
+        mode["failure"] = "local-drift"
+        with self.assertRaisesRegex(validation.ValidationError, "differs from the sealed"):
+            self.lab.qa()
+        self.assertFalse(self.lab.state["evidence"]["qa-candidate"]["complete"])
+        self.assertFalse(list(self.root.glob(".parameters-qa-*")))
+
+    def test_qa_requires_an_exact_etag_instead_of_a_wildcard(self):
+        _, _, mode, calls = self.qa_fixture()
+        for etag in (None, "", "*"):
+            with self.subTest(etag=etag):
+                mode["etag"] = etag
+                with self.assertRaisesRegex(validation.ValidationError, "exact ETag"):
+                    self.lab.qa()
+                self.assertFalse(any(args[:3] == ["storage", "blob", "download"] for args in calls))
 
     def test_changed_role_definition_fails_unchanged_grants_gate(self):
         resource_id = "/owned/resources-task"
