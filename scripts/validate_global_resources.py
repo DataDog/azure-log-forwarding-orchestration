@@ -2458,7 +2458,82 @@ class Lab:
             )
             return json.loads(destination.read_text())
 
-    def observe_buffers(self, label: str) -> dict[str, Any]:
+    def forwarder_catalog(self, label: str) -> dict[str, Any]:
+        """Include actual owned destinations even when they are absent from the latest assignments."""
+        if not self.state.get("paused"):
+            raise ValidationError("Owned destination inventory requires quiescent writers")
+        self.wait_for_quiescence()
+        catalog: dict[str, Any] = {}
+        resources = []
+        for sub in self.config["subscriptions"]:
+            group = self.rg(sub, self.config["control_plane_group"])
+            record = self.state["groups"].get(group)
+            if record is None or not self.group_owned(group, record):
+                raise ValidationError("Cannot inventory destinations outside a confirmed owned scope")
+            rows = self.az(
+                ["resource", "list", "--subscription", sub, "--resource-group", self.config["control_plane_group"]]
+            )
+            storage, jobs = {}, {}
+            for row in rows:
+                kind, name = row["type"].lower(), row["name"].lower()
+                prefix = (
+                    "ddlogstorage"
+                    if kind == "microsoft.storage/storageaccounts"
+                    else "dd-log-forwarder-"
+                    if kind == "microsoft.app/jobs"
+                    else None
+                )
+                if prefix is None or not name.startswith(prefix):
+                    continue
+                config_id = name[len(prefix) :]
+                if not re.fullmatch(r"[a-f0-9]{12}", config_id):
+                    raise ValidationError("An unrecognized forwarding resource prevents complete destination inventory")
+                expected = (
+                    group
+                    + "/providers/"
+                    + (
+                        "Microsoft.Storage/storageAccounts/"
+                        if kind == "microsoft.storage/storageaccounts"
+                        else "Microsoft.App/jobs/"
+                    )
+                    + name
+                )
+                if row["id"].lower() != expected.lower():
+                    raise ValidationError("Destination enumeration returned an unexpected ARM ID")
+                target = storage if kind == "microsoft.storage/storageaccounts" else jobs
+                if config_id in target:
+                    raise ValidationError("Duplicate forwarding destination identity")
+                target[config_id] = row
+            if storage.keys() != jobs.keys():
+                raise ValidationError("Unpaired forwarding storage/job requires reconciliation before full drain")
+            for config_id, account in storage.items():
+                region = account["location"].lower()
+                if not re.fullmatch(r"[a-z0-9]+", region) or region == "global":
+                    raise ValidationError("Owned forwarding storage lacks a physical region")
+                catalog.setdefault(sub, {}).setdefault(region, {"configurations": {}})["configurations"][config_id] = (
+                    "storageaccount"
+                )
+                resources.append({"storage_id": account["id"], "job_id": jobs[config_id]["id"], "region": region})
+        assigned = {
+            (sub, region, config_id)
+            for sub, regions in self.cache("assignments.json").items()
+            for region, assignment in regions.items()
+            for config_id in assignment["configurations"]
+        }
+        observed = {
+            (sub, region, config_id)
+            for sub, regions in catalog.items()
+            for region, assignment in regions.items()
+            for config_id in assignment["configurations"]
+        }
+        if assigned - observed:
+            raise ValidationError("An assigned destination is missing from the owned storage/job inventory")
+        self.evidence(
+            "owned-forwarder-catalog-" + label, {"catalog": catalog, "resources": resources, "complete": True}
+        )
+        return catalog
+
+    def observe_buffers(self, label: str, *, catalog: dict[str, Any] | None = None) -> dict[str, Any]:
         """Observe all forwarder input bytes and persisted acknowledgements, without deleting anything."""
         constants = (Path(__file__).resolve().parents[1] / "forwarder/internal/storage/constants.go").read_text()
         declaration = re.search(r"var IgnoredContainers = \[\]string\{([^}]+)\}", constants)
@@ -2466,7 +2541,7 @@ class Lab:
             raise ValidationError("Cannot derive the forwarder's ignored containers")
         ignored = set(json.loads("[" + declaration[1] + "]"))
         accounts = []
-        for sub, regions in self.cache("assignments.json").items():
+        for sub, regions in (self.cache("assignments.json") if catalog is None else catalog).items():
             if sub not in self.config["subscriptions"]:
                 raise ValidationError("Buffer inventory left the monitored subscriptions")
             for region, assignment in regions.items():
@@ -3673,8 +3748,8 @@ class Lab:
             self.evidence("exports-" + label, snapshot)
         return snapshot
 
-    def stop_feature_exports(self) -> dict[str, Any]:
-        """Stop only reconciled global exports; retain destinations until a separate drain gate."""
+    def stop_exports(self, *, all_lab: bool = False) -> dict[str, Any]:
+        """Stop reconciled exports; the full-lab scope is reserved for reset and final disposal."""
         if not self.state.get("paused"):
             raise ValidationError("Stopping exports requires quiescent writers and updater")
         self.state["evidence"].pop("drain-accepted", None)
@@ -3689,21 +3764,35 @@ class Lab:
             if snapshot.get("complete") is not True:
                 raise ValidationError("A complete post-quiescence export inventory is required")
             plan = self.state.get("export_stop")
+            scope = "owned-lab" if all_lab else "feature-global"
+            if plan is not None and (
+                plan.get("scope", "feature-global") != scope or (all_lab and plan.get("complete"))
+            ):
+                if plan.get("complete") is not True:
+                    raise ValidationError("Resolve the incomplete export-stop manifest before changing its scope")
+                self.state.setdefault("export_stop_history", []).append(plan)
+                plan = None
             if plan is None:
-                plan = {"snapshot": snapshot, "changes": [], "complete": False}
+                plan = {"snapshot": snapshot, "changes": [], "complete": False, "scope": scope}
                 for item in snapshot["sources"]:
-                    if item["location"].lower() != "global" or item["current"] == item["before"]:
+                    desired = None if all_lab else item["before"]
+                    if (not all_lab and item["location"].lower() != "global") or item["current"] == desired:
                         continue
                     if not item["controlled"]:
                         raise ValidationError("Cannot change an export outside the owned fixture inventory")
-                    for setting in (item["current"], item["before"]):
+                    if all_lab and not any(
+                        item["source_id"].lower().startswith(self.rg(sub, group).lower() + "/")
+                        for sub, group in zip((self.sub_a, self.sub_b), self.config["fixture_groups"], strict=True)
+                    ):
+                        raise ValidationError("Full export stopping is restricted to created fixture scopes")
+                    for setting in (item["current"], desired):
                         if setting is not None and setting["name"].lower() != self.state["setting_name"]:
                             raise ValidationError("Export name differs from the deployment's exact owned name")
                     plan["changes"].append(
                         {
                             "source_id": item["source_id"],
                             "expected": item["current"],
-                            "restore": item["before"],
+                            "restore": desired,
                         }
                     )
                 # Persist the complete intended change set before the first export mutation.
@@ -3794,14 +3883,14 @@ class Lab:
             self.evidence("exports-stopped", plan)
         return plan
 
-    def rehearse_delayed_buffer(self, account: dict[str, Any]) -> dict[str, Any]:
+    def rehearse_delayed_buffer(self, account: dict[str, Any], *, allow_regional: bool = False) -> dict[str, Any]:
         """Inject distinct test traffic after an apparently drained observation, using operator authority."""
         sub = account["subscription"]
         assignments = self.cache("assignments.json")
         candidates = [
             source
             for source, info in self.state["sources"].items()
-            if info["kind"] != "regional"
+            if (allow_regional or info["kind"] != "regional")
             and info["subscription"] == sub
             and assignments.get(sub, {}).get(account["region"], {}).get("resources", {}).get(source.lower())
             == account["config_id"]
@@ -3809,7 +3898,7 @@ class Lab:
         group = self.rg(sub, self.config["control_plane_group"])
         record = self.state["groups"].get(group)
         if not candidates or record is None or not self.group_owned(group, record):
-            raise ValidationError("Delayed-write rehearsal lacks an owned global destination")
+            raise ValidationError("Delayed-write rehearsal lacks an owned enrolled destination")
         name = "ddlogstorage" + account["config_id"]
         expected = group + "/providers/Microsoft.Storage/storageAccounts/" + name
         if account["storage_id"].lower() != expected.lower():
@@ -3897,28 +3986,43 @@ class Lab:
         self.evidence("delayed-buffer-rehearsal", proof)
         return proof
 
-    def drain_feature_buffers(self, *, preserve_regional: bool = True) -> dict[str, Any]:
+    def drain_feature_buffers(
+        self, *, preserve_regional: bool = True, catalog: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         self.state["evidence"].pop("drain-accepted", None)
         self.save()
         plan = self.state.get("export_stop")
         if not self.state.get("paused") or not plan or plan.get("complete") is not True:
             raise ValidationError("Drain requires completed export stopping and quiescent writers")
-        if set(self.state.get("cleanup_holds", {})) - {"export-drain", "preserved-regional-routes"}:
+        allowed_holds = {"export-drain", "preserved-regional-routes"}
+        if not preserve_regional and plan.get("scope") == "owned-lab":
+            allowed_holds.add("lab-shutdown")
+        if set(self.state.get("cleanup_holds", {})) - allowed_holds:
             raise ValidationError("Resolve incomplete ownership/export observations before drain")
         with self.cleanup_hold("export-drain", "Delayed-write and forwarding drain is incomplete"):
             self.wait_for_quiescence()
             global_sources = {
                 source.lower() for source, info in self.state["sources"].items() if info["kind"] != "regional"
             }
+            required_sources = (
+                global_sources
+                if preserve_regional
+                else {
+                    item["source_id"].lower()
+                    for manifest in [plan, *self.state.get("export_stop_history", [])]
+                    for item in manifest["snapshot"]["sources"]
+                    if item["controlled"] and item["current"] is not None
+                }
+            )
             latencies: dict[str, float] = {}
             for key, proof in self.state["evidence"].items():
-                if key.startswith("blob-") and proof.get("source", "").lower() in global_sources:
+                if key.startswith("blob-") and proof.get("source", "").lower() in required_sources:
                     latency = proof.get("observed_export_latency_seconds")
                     if type(latency) in {int, float} and 0 <= latency <= self.config["deadlines"]["export"]:
                         source = proof["source"].lower()
                         latencies[source] = max(latencies.get(source, 0), latency)
-            if set(latencies) != global_sources or not global_sources:
-                raise ValidationError("Every global fixture needs measured native export latency before drain")
+            if set(latencies) != required_sources or not required_sources:
+                raise ValidationError("Every exported fixture needs measured native export latency before drain")
             window = max(120, int(max(latencies.values()) * 2) + 1)
             if window * 2 >= self.config["deadlines"]["export"]:
                 raise ValidationError("Measured latency leaves insufficient time for a delayed-write drain rehearsal")
@@ -3951,7 +4055,11 @@ class Lab:
             def drained() -> bool:
                 nonlocal quiet_since, previous, destinations, delayed, count, final
                 self.wait_for_quiescence()
-                observation = self.observe_buffers("drain-" + str(count))
+                observation = (
+                    self.observe_buffers("drain-" + str(count), catalog=catalog)
+                    if catalog is not None
+                    else self.observe_buffers("drain-" + str(count))
+                )
                 count += 1
                 accounts = observation["accounts"]
                 current_destinations = sorted(account["storage_id"].lower() for account in accounts)
@@ -4031,7 +4139,7 @@ class Lab:
                         account
                         for account in accounts
                         if any(
-                            info["kind"] != "regional"
+                            (not preserve_regional or info["kind"] != "regional")
                             and info["subscription"] == account["subscription"]
                             and assignments.get(info["subscription"], {})
                             .get(account["region"], {})
@@ -4043,9 +4151,9 @@ class Lab:
                     ]
                     if not eligible:
                         raise ValidationError(
-                            "No assigned global destination is available for the delayed-write rehearsal"
+                            "No assigned enrolled destination is available for the delayed-write rehearsal"
                         )
-                    delayed = self.rehearse_delayed_buffer(eligible[0])
+                    delayed = self.rehearse_delayed_buffer(eligible[0], allow_regional=not preserve_regional)
                     quiet_since, previous = None, None
                     return False
                 matching = [
@@ -4085,14 +4193,17 @@ class Lab:
             self.wait(drained, self.config["deadlines"]["export"])
             snapshot = self.capture_exports("post-drain")
             if any(
-                item["location"].lower() == "global" and item["current"] != item["before"]
+                preserve_regional and item["location"].lower() == "global" and item["current"] != item["before"]
                 for item in snapshot["sources"]
             ):
                 raise ValidationError("A feature export remains after drain; retain destinations")
             if not preserve_regional and any(item["current"] is not None for item in snapshot["sources"]):
                 raise ValidationError("Full destination drain requires every inventoried owned export to be stopped")
             prior_regional = {
-                item["source_id"]: item["current"]
+                item["source_id"]: next(
+                    (change["restore"] for change in plan["changes"] if change["source_id"] == item["source_id"]),
+                    item["current"],
+                )
                 for item in plan["snapshot"]["sources"]
                 if item["location"].lower() != "global"
             }
@@ -4116,6 +4227,19 @@ class Lab:
             final["accepted_at"] = datetime.now(UTC).isoformat()
             self.evidence("drain-accepted", final)
         return final
+
+    def shutdown_lab(self) -> dict[str, Any]:
+        """Stop all owned fixture exports and drain actual destinations before reset or final disposal."""
+        with self.cleanup_hold("lab-shutdown", "Full owned-lab export and buffer shutdown is incomplete"):
+            self.pause()
+            catalog = self.forwarder_catalog("shutdown-before")
+            self.stop_exports(all_lab=True)
+            drain = self.drain_feature_buffers(preserve_regional=False, catalog=catalog)
+            if self.forwarder_catalog("shutdown-after") != catalog:
+                raise ValidationError("Owned destinations changed during full shutdown; retain scopes")
+            result = {"catalog": catalog, "drain": drain, "completed_at": datetime.now(UTC).isoformat()}
+            self.evidence("lab-shutdown", result)
+        return result
 
     def require_retained_drain(self, proof: dict[str, Any]) -> None:
         """Fence the first destructive scaler against writes since the accepted drain observation."""
@@ -4177,7 +4301,7 @@ class Lab:
         self.pause()
         self.stage_tasks("recovery")
         self.capture_grants("recovery-before")
-        plan = self.stop_feature_exports()
+        plan = self.stop_exports()
         drain = self.drain_feature_buffers()
         with self.cleanup_hold("recovery", "Completion-gated recovery has not finished"):
             before = self.cache("assignments.json")
@@ -4409,6 +4533,22 @@ class Lab:
                 self.discover_tasks()
         with contextlib.suppress(ValidationError):
             self.pause()
+        if (
+            self.state["evidence"].get("recovery-observed")
+            and self.state.get("cleanup_holds")
+            and not set(self.state["cleanup_holds"])
+            - {"preserved-regional-routes", "lab-shutdown", "export-drain", "export-stop", "export-inventory"}
+        ):
+            try:
+                self.shutdown_lab()
+            except ValidationError as exc:
+                residuals.append(
+                    {
+                        "id": self.rg(self.sub_b, self.config["control_plane_group"]),
+                        "status": "retained",
+                        "reason": str(exc),
+                    }
+                )
         if self.state.get("cleanup_holds"):
             for target in self.group_ids():
                 residuals.append(

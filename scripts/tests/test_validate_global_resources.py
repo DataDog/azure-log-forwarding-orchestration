@@ -1141,10 +1141,10 @@ class TestLab(unittest.TestCase):
 
         self.lab.az = deleted_before_timeout
         with self.assertRaises(validation.CLIError):
-            self.lab.stop_feature_exports()
+            self.lab.stop_exports()
         self.assertEqual(self.lab.state["operations"][-1]["status"], "uncertain")
         self.assertIn("export-stop", self.lab.state["cleanup_holds"])
-        plan = self.lab.stop_feature_exports()
+        plan = self.lab.stop_exports()
         self.assertTrue(plan["complete"])
         capture = self.lab.capture_exports
         assert isinstance(capture, Mock)
@@ -1160,11 +1160,11 @@ class TestLab(unittest.TestCase):
         (_, global_source), settings, snapshot = self.export_stop_fixture()
         snapshot["complete"] = False
         with self.assertRaisesRegex(validation.ValidationError, "complete post-quiescence"):
-            self.lab.stop_feature_exports()
+            self.lab.stop_exports()
         snapshot["complete"] = True
         settings[global_source]["storageAccountId"] = "/someone-else/destination"
         with self.assertRaisesRegex(validation.ValidationError, "changed after inventory"):
-            self.lab.stop_feature_exports()
+            self.lab.stop_exports()
         self.assertEqual(self.lab.state["operations"], [])
         self.assertIn("export-drain", self.lab.state["cleanup_holds"])
 
@@ -1191,7 +1191,7 @@ class TestLab(unittest.TestCase):
             settings[global_source] = copy.deepcopy(saved)
 
         self.lab.az = restore
-        self.assertTrue(self.lab.stop_feature_exports()["complete"])
+        self.assertTrue(self.lab.stop_exports()["complete"])
         self.assertEqual(settings[global_source], saved)
         self.assertEqual(self.lab.state["operations"][0]["label"], "restore inventoried owned export")
         self.assertIn("export-drain", self.lab.state["cleanup_holds"])
@@ -1203,6 +1203,7 @@ class TestLab(unittest.TestCase):
             "complete": True,
             "stopped_at": "2026-12-04T00:00:00+00:00",
             "snapshot": copy.deepcopy(snapshot),
+            "changes": [],
         }
         self.lab.state["cleanup_holds"] = {"export-drain": {"reason": "pending"}}
         self.lab.state["evidence"]["blob-global"] = {"source": source, "observed_export_latency_seconds": 60}
@@ -1225,7 +1226,7 @@ class TestLab(unittest.TestCase):
         self.lab.rehearse_delayed_buffer = Mock(return_value=delayed)
         reads = 0
 
-        def observe(label):
+        def observe(label, *, catalog=None):
             nonlocal reads
             reads += 1
             row = {"container": "insights-logs-real", "blob": "input.json", "bytes": 10, "cursor": 10, "etag": "a"}
@@ -1284,8 +1285,8 @@ class TestLab(unittest.TestCase):
         self.assertIn("drain-accepted", self.lab.state["evidence"])
         self.lab.require_retained_drain(proof)
 
-        def late_global_write(label):
-            observation = observe(label)
+        def late_global_write(label, *, catalog=None):
+            observation = observe(label, catalog=catalog)
             observation["accounts"][0]["blobs"][0]["bytes"] += 1
             return observation
 
@@ -1397,6 +1398,175 @@ class TestLab(unittest.TestCase):
         self.assertEqual(self.lab.state["operations"], [])
         self.assertNotIn("drain-accepted", self.lab.state["evidence"])
 
+    def test_full_owned_export_stop_includes_regional_and_preserves_prior_payloads(self):
+        sources, settings, snapshot = self.export_stop_fixture()
+
+        def delete(args):
+            self.assertEqual(args[:3], ["monitor", "diagnostic-settings", "delete"])
+            settings[args[args.index("--resource") + 1]] = None
+
+        self.lab.az = delete
+        plan = self.lab.stop_exports(all_lab=True)
+        self.assertEqual(plan["scope"], "owned-lab")
+        self.assertEqual({item["source_id"] for item in plan["changes"]}, set(sources))
+        self.assertTrue(all(setting is None for setting in settings.values()))
+        self.assertIsNotNone(plan["snapshot"]["sources"][0]["current"])
+        self.assertEqual(plan["snapshot"], snapshot)
+        self.assertIn("export-drain", self.lab.state["cleanup_holds"])
+
+    def test_full_export_stop_refuses_a_source_outside_created_fixture_scopes(self):
+        _, _, snapshot = self.export_stop_fixture()
+        snapshot["sources"][0]["source_id"] = (
+            self.lab.rg(self.lab.sub_a, "foreign") + "/providers/Microsoft.Web/sites/control"
+        )
+        with self.assertRaisesRegex(validation.ValidationError, "restricted to created fixture scopes"):
+            self.lab.stop_exports(all_lab=True)
+        self.assertEqual(self.lab.state["operations"], [])
+        self.assertIn("export-stop", self.lab.state["cleanup_holds"])
+
+    def test_owned_catalog_includes_unassigned_pairs_and_refuses_missing_or_unpaired_outputs(self):
+        self.lab.state["paused"] = True
+        for target in self.lab.installer_group_ids():
+            self.lab.state["groups"][target] = {"confirmed": True, "absent_before": True}
+        self.lab.group_owned = Mock(return_value=True)
+        self.lab.wait_for_quiescence = Mock()
+        active, orphan = "111111111111", "222222222222"
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_a: {self.config["region"]: {"configurations": {active: "storageaccount"}}}}
+        )
+        group = self.lab.rg(self.lab.sub_a, self.config["control_plane_group"])
+        rows = [
+            {
+                "id": group + "/providers/" + kind + "/" + name,
+                "type": kind,
+                "name": name,
+                "location": self.config["region"],
+            }
+            for cid in (active, orphan)
+            for kind, name in (
+                ("Microsoft.Storage/storageAccounts", "ddlogstorage" + cid),
+                ("Microsoft.App/jobs", "dd-log-forwarder-" + cid),
+            )
+        ]
+        self.lab.az = Mock(
+            side_effect=lambda args: rows if args[args.index("--subscription") + 1] == self.lab.sub_a else []
+        )
+        catalog = self.lab.forwarder_catalog("complete")
+        self.assertEqual(set(catalog[self.lab.sub_a][self.config["region"]]["configurations"]), {active, orphan})
+        removed = rows.pop()
+        with self.assertRaisesRegex(validation.ValidationError, "Unpaired"):
+            self.lab.forwarder_catalog("unpaired")
+        rows.append(removed)
+        rows[:] = [row for row in rows if not row["name"].endswith(active)]
+        with self.assertRaisesRegex(validation.ValidationError, "assigned destination is missing"):
+            self.lab.forwarder_catalog("missing-assigned")
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def test_full_shutdown_requires_all_export_and_destination_checks_before_releasing_hold(self):
+        events = []
+        catalog = {"owned": "catalog"}
+        self.lab.pause = Mock(side_effect=lambda: events.append("pause"))
+        self.lab.forwarder_catalog = Mock(side_effect=lambda label: events.append(label) or catalog)
+        stop = Mock(side_effect=lambda **kwargs: events.append("stop-all") or {})
+        drain = Mock(side_effect=lambda **kwargs: events.append("drain-all") or {"destination_cleanup_scope": "all"})
+        self.lab.stop_exports = stop
+        self.lab.drain_feature_buffers = drain
+        proof = self.lab.shutdown_lab()
+        self.assertEqual(events, ["pause", "shutdown-before", "stop-all", "drain-all", "shutdown-after"])
+        stop.assert_called_once_with(all_lab=True)
+        drain.assert_called_once_with(preserve_regional=False, catalog=catalog)
+        self.assertEqual(proof["drain"]["destination_cleanup_scope"], "all")
+        self.assertNotIn("cleanup_holds", self.lab.state)
+        self.lab.forwarder_catalog = Mock(side_effect=[catalog, {"different": "catalog"}])
+        with self.assertRaisesRegex(validation.ValidationError, "destinations changed"):
+            self.lab.shutdown_lab()
+        self.assertIn("lab-shutdown", self.lab.state["cleanup_holds"])
+
+    def test_full_drain_uses_baseline_regional_latency_and_requires_every_owned_export_stopped(self):
+        (regional, global_source), _, snapshot = self.export_stop_fixture()
+        snapshot["sources"][1]["current"] = None
+        self.lab.state["sources"] = {
+            regional: {"kind": "regional", "subscription": self.lab.sub_a},
+            global_source: {"kind": "tm", "subscription": self.lab.sub_b},
+        }
+        self.lab.state["export_stop"] = {
+            "scope": "owned-lab",
+            "complete": True,
+            "stopped_at": "2026-12-04T00:00:00+00:00",
+            "snapshot": copy.deepcopy(snapshot),
+            "changes": [{"source_id": regional, "restore": None}],
+        }
+        prior_regional = snapshot["sources"][0]["current"]
+        snapshot["sources"][0]["current"] = None
+        self.lab.state["cleanup_holds"] = {"preserved-regional-routes": {"reason": "regional active"}}
+        self.lab.state["evidence"]["blob-regional"] = {"source": regional, "observed_export_latency_seconds": 60}
+        config_id = "111111111111"
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_a: {self.config["region"]: {"resources": {regional.lower(): config_id}}}}
+        )
+        catalog = {self.lab.sub_a: {self.config["region"]: {"configurations": {config_id: "storageaccount"}}}}
+        storage = (
+            self.lab.rg(self.lab.sub_a, self.config["control_plane_group"])
+            + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage"
+            + config_id
+        )
+        delayed = {"storage_id": storage, "container": "validation", "blob": "delayed.json", "bytes": 20}
+        injection = Mock(return_value=delayed)
+        self.lab.rehearse_delayed_buffer = injection
+        reads = 0
+
+        def observe(label, *, catalog=None):
+            nonlocal reads
+            reads += 1
+            blobs = [{"container": "regional", "blob": "input.json", "bytes": 10, "cursor": 10}]
+            if reads >= 3:
+                blobs.append(
+                    {
+                        "container": delayed["container"],
+                        "blob": delayed["blob"],
+                        "bytes": 20,
+                        "cursor": 0 if reads == 3 else 20,
+                    }
+                )
+            return {
+                "accounts": [
+                    {
+                        "storage_id": storage,
+                        "subscription": self.lab.sub_a,
+                        "region": self.config["region"],
+                        "config_id": config_id,
+                        "blobs": blobs,
+                        "stable_blobs": True,
+                        "stable_executions": True,
+                        "deadletter_count": 0,
+                        "pending_bytes": sum(row["bytes"] - row["cursor"] for row in blobs),
+                        "executions": [{"status": "Succeeded", "started_at": "2026-12-04T00:05:00+00:00"}],
+                    }
+                ]
+            }
+
+        self.lab.observe_buffers = observe
+        clock = {"now": 0}
+
+        def wait(probe, seconds):
+            for index, now in enumerate((0, 121, 122, 243)):
+                clock["now"] = now
+                self.assertEqual(probe(), index == 3)
+
+        self.lab.wait = wait
+        with patch.object(validation.time, "monotonic", side_effect=lambda: clock["now"]):
+            proof = self.lab.drain_feature_buffers(preserve_regional=False, catalog=catalog)
+            self.assertEqual(proof["destination_cleanup_scope"], "all")
+            self.assertEqual(proof["measured_export_latencies"], [{"source": regional.lower(), "seconds": 60}])
+            self.assertNotIn("cleanup_holds", self.lab.state)
+            self.assertEqual(injection.call_args.kwargs, {"allow_regional": True})
+            reads = 0
+            snapshot["sources"][0]["current"] = prior_regional
+            with self.assertRaisesRegex(validation.ValidationError, "every inventoried owned export"):
+                self.lab.drain_feature_buffers(preserve_regional=False, catalog=catalog)
+        self.assertIn("export-drain", self.lab.state["cleanup_holds"])
+        self.assertNotIn("drain-accepted", self.lab.state["evidence"])
+
     def recovery_fixture(self, fault):
         config = copy.deepcopy(self.config)
         config.update(scenario="recovery", recovery=copy.deepcopy(config["baseline"]))
@@ -1453,7 +1623,7 @@ class TestLab(unittest.TestCase):
         self.lab.pause = Mock(side_effect=lambda: events.append("pause"))
         self.lab.stage_tasks = Mock(side_effect=lambda phase: events.append("stage-" + phase))
         self.lab.capture_grants = Mock()
-        self.lab.stop_feature_exports = Mock(side_effect=lambda: events.append("stop-exports") or plan)
+        self.lab.stop_exports = Mock(side_effect=lambda: events.append("stop-exports") or plan)
         self.lab.drain_feature_buffers = Mock(side_effect=lambda: events.append("drain") or {})
         self.lab.require_retained_drain = retained
         self.lab.http = Mock(side_effect=lambda host, path: events.append("regional-health") or True)
