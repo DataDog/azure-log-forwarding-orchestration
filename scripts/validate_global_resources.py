@@ -4142,6 +4142,65 @@ class Lab:
 
         self.wait(datadog_arrived, self.config["deadlines"]["export"])
 
+    def capture_periodic_artifacts(self) -> None:
+        key = "periodic-candidate-artifacts"
+        self.evidence(key, {"complete": False})
+        window = self.state["evidence"].get("periodic-candidate-window", {})
+        if (
+            not self.state.get("paused")
+            or window.get("run_id") != self.run_id
+            or window.get("config_digest") != self.state["config_digest"]
+            or self.state["evidence"].get("staged-candidate", {}).get("artifacts") != self.config["candidate"]
+        ):
+            raise ValidationError("Periodic observation requires paused writers and the candidate schedule window")
+        since = window["started_at"]
+        started = datetime.fromisoformat(since)
+        self.wait_for_quiescence()
+        observations = []
+        for task in TASKS:
+            artifact = self.controlled_task_artifact(task, "candidate")
+            executions = []
+            installed = None
+            if self.config["mode"] == "caj":
+                for execution in self.job_executions(artifact["id"]):
+                    properties = execution.get("properties") or {}
+                    if datetime.fromisoformat(properties["startTime"].replace("Z", "+00:00")) < started:
+                        continue
+                    executions.append(self.controlled_execution_artifact(execution, artifact))
+                if not executions:
+                    raise ValidationError("Candidate task has no successful scheduled execution: " + task)
+            else:
+                installed = self.verify_function_bytes(artifact["id"], task, self.artifact("candidate", "zips", task))
+                if installed["package_sha256"] != self.config["candidate"]["zips"][task]["sha256"]:
+                    raise ValidationError("Scheduled Function App package differs from the candidate")
+            records = self.task_telemetry(task, since)
+            if not records:
+                raise ValidationError("Candidate task has no scheduled runtime telemetry: " + task)
+            if self.controlled_task_artifact(task, "candidate") != artifact:
+                raise ValidationError("Scheduled task artifact changed during observation")
+            observations.append(
+                {
+                    "task": task,
+                    "runtime_artifact": artifact,
+                    "executions": executions,
+                    "installed": installed,
+                    "runtime_records": records,
+                }
+            )
+        self.wait_for_quiescence()
+        self.evidence(
+            key,
+            {
+                "complete": True,
+                "run_id": self.run_id,
+                "config_digest": self.state["config_digest"],
+                "collector_sha256": HARNESS_SHA256,
+                "window_sha256": digest(window),
+                "observations": observations,
+                "scope": "Candidate schedule window before filter-controlled runs; configured immutable task artifacts, actual executions, unchanged principals and runtime error checks",
+            },
+        )
+
     def verify(self) -> None:
         self.context()
         resume_fresh = self.config["scenario"] == "fresh" and (
@@ -4193,6 +4252,14 @@ class Lab:
         self.run_task_once("diagnostic_settings_task", "candidate-diagnostics", phase="candidate")
         if not self.routes_ready(globals_expected=True):
             raise ValidationError("Controlled diagnostics did not install the expected exports")
+        self.evidence(
+            "periodic-candidate-window",
+            {
+                "started_at": datetime.now(UTC).isoformat(),
+                "run_id": self.run_id,
+                "config_digest": self.state["config_digest"],
+            },
+        )
         self.resume_periodic()
 
         # Poll discovery without treating task success as forwarding evidence.
@@ -4210,6 +4277,8 @@ class Lab:
         self.wait(discovered, self.config["deadlines"]["export"])
         self.delivery("late", globals_expected=True)
         self.observe_buffers("candidate-before-filters")
+        self.pause()
+        self.capture_periodic_artifacts()
         self.exercise_filters()
         self.pause()
         self.capture_forwarder_artifacts("filters-reincluded")

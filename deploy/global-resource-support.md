@@ -109,6 +109,8 @@ The existing silent `Resources should be in the same region` response returns fa
 
 The evidence collector retains two narrowly identified diagnostic-task environment issues: the Datadog notification API's explicit v1-disabled response, and a failed lookup of an excluded source outside all owned scopes that an independent ARM read confirms is absent. A historically enrolled fixture cannot use this exception. The evidence preserves the original severity, event and execution IDs, and the independent absence observation. Permission failures, included or unreadable sources, and other errors still fail the runtime gate. These classifications establish neither successful notification nor log delivery; the setting, blob, cursor and Datadog receipt gates still apply.
 
+The candidate verification records a schedule window after the controlled task barriers and before restoring periodic execution. After late-source delivery, it pauses writers and checks every task's unchanged managed identity and artifact, recent successful execution templates for CAJ or installed candidate bytes for FA, and runtime telemetry from that window. Any failed recent execution or unclassified runtime error fails this observation. Filter-controlled runs occur afterward, so they cannot supply the scheduled-execution evidence. Receipts contain selected metadata and event IDs without environment values. This collector has local regression coverage; native qualification remains pending.
+
 ## Pause and restore controlled deployments
 
 Inventory exact resource IDs first. Keep forwarding jobs active through upgrade and recovery. These commands apply only to deployments operated by an authorized owner with existing access.

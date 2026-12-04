@@ -1473,6 +1473,133 @@ class TestLab(unittest.TestCase):
         with self.assertRaisesRegex(validation.ValidationError, "distinct"):
             validation.validate_config(config)
 
+    def periodic_artifact_fixture(self):
+        resource, execution, _ = self.controlled_job_fixture()
+        resources = {}
+        executions = {}
+        for task in validation.TASKS:
+            name = "diag-settings-task" if task == "diagnostic_settings_task" else task.replace("_", "-")
+            target = resource["id"].rsplit("/", 1)[0] + "/" + name + "-123456abcdef"
+            job = copy.deepcopy(resource)
+            job["id"] = target
+            job["properties"]["template"]["containers"][0].update(
+                name=name, image=self.lab.config["candidate"]["images"][task]
+            )
+            completed = copy.deepcopy(execution)
+            completed.update(name=target.rsplit("/", 1)[1] + "-scheduled")
+            completed["id"] = target + "/executions/" + completed["name"]
+            completed["properties"].update(
+                startTime="2026-12-04T01:00:00Z", template=copy.deepcopy(job["properties"]["template"])
+            )
+            self.lab.state["tasks"][task] = target
+            self.lab.state["runtime_principals"][target] = "recorded-principal"
+            resources[target.lower()] = job
+            executions[target.lower()] = [completed]
+        self.lab.state["evidence"]["periodic-candidate-window"] = {
+            "started_at": "2026-12-04T00:00:00+00:00",
+            "run_id": self.lab.run_id,
+            "config_digest": self.lab.state["config_digest"],
+        }
+        self.lab.az = lambda args: copy.deepcopy(resources[args[-1].lower()])
+        self.lab.job_executions = Mock(side_effect=lambda target: copy.deepcopy(executions[target.lower()]))
+        return resources, executions
+
+    def test_periodic_observation_binds_all_task_artifacts_and_runtime_records_without_values(self):
+        _, executions = self.periodic_artifact_fixture()
+        for rows in executions.values():
+            old = copy.deepcopy(rows[0])
+            old["properties"].update(startTime="2026-12-03T23:00:00Z", status="Failed")
+            rows.append(old)
+        self.lab.capture_periodic_artifacts()
+        proof = self.lab.state["evidence"]["periodic-candidate-artifacts"]
+        self.assertTrue(proof["complete"])
+        self.assertEqual({row["task"] for row in proof["observations"]}, set(validation.TASKS))
+        for row in proof["observations"]:
+            self.assertEqual(row["runtime_artifact"]["image"], self.lab.config["candidate"]["images"][row["task"]])
+            self.assertEqual(len(row["executions"]), 1)
+            self.assertTrue(row["runtime_records"])
+        self.assertNotIn("RUNTIME_SECRET_CANARY", json.dumps(proof))
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def test_periodic_observation_rejects_old_only_failed_foreign_and_wrong_image_executions(self):
+        for fault in ("old", "absent", "failed", "foreign", "image", "failed-after-success"):
+            with self.subTest(fault=fault):
+                _, executions = self.periodic_artifact_fixture()
+                rows = next(iter(executions.values()))
+                if fault == "old":
+                    rows[0]["properties"]["startTime"] = "2026-12-03T23:00:00Z"
+                elif fault == "absent":
+                    rows.clear()
+                elif fault == "failed":
+                    rows[0]["properties"]["status"] = "Failed"
+                elif fault == "foreign":
+                    rows[0]["id"] = "/foreign/executions/" + rows[0]["name"]
+                elif fault == "image":
+                    rows[0]["properties"]["template"]["containers"][0]["image"] = "foreign/image:latest"
+                else:
+                    failed = copy.deepcopy(rows[0])
+                    failed["properties"]["status"] = "Failed"
+                    rows.append(failed)
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.capture_periodic_artifacts()
+                self.assertFalse(self.lab.state["evidence"]["periodic-candidate-artifacts"]["complete"])
+
+    def test_periodic_observation_invalidates_success_on_runtime_error_or_identity_drift(self):
+        resources, _ = self.periodic_artifact_fixture()
+        self.lab.capture_periodic_artifacts()
+        telemetry = self.lab.task_telemetry
+        assert isinstance(telemetry, Mock)
+        telemetry.side_effect = validation.ValidationError("Runtime task reported an error")
+        with self.assertRaisesRegex(validation.ValidationError, "Runtime task reported"):
+            self.lab.capture_periodic_artifacts()
+        self.assertFalse(self.lab.state["evidence"]["periodic-candidate-artifacts"]["complete"])
+        telemetry.side_effect = None
+        next(iter(resources.values()))["identity"]["principalId"] = "changed"
+        with self.assertRaisesRegex(validation.ValidationError, "identity changed"):
+            self.lab.capture_periodic_artifacts()
+
+    def test_periodic_observation_requires_the_current_run_schedule_window_and_paused_writers(self):
+        for fault in ("running", "run", "config", "stage", "missing"):
+            with self.subTest(fault=fault):
+                self.periodic_artifact_fixture()
+                window = self.lab.state["evidence"]["periodic-candidate-window"]
+                if fault == "running":
+                    self.lab.state["paused"] = False
+                elif fault in {"run", "config"}:
+                    window["run_id" if fault == "run" else "config_digest"] = "foreign"
+                else:
+                    self.lab.state["evidence"].pop(
+                        "staged-candidate" if fault == "stage" else "periodic-candidate-window"
+                    )
+                with self.assertRaisesRegex(validation.ValidationError, "candidate schedule window"):
+                    self.lab.capture_periodic_artifacts()
+                jobs = self.lab.job_executions
+                assert isinstance(jobs, Mock)
+                jobs.assert_not_called()
+
+    def test_periodic_function_observation_requires_installed_candidate_bytes_and_runtime_telemetry(self):
+        self.periodic_artifact_fixture()
+        self.lab.config["mode"] = "fa"
+        self.lab.config["candidate"]["zips"] = {task: {"sha256": "a" * 64} for task in validation.TASKS}
+        self.lab.state["evidence"]["staged-candidate"] = {"artifacts": copy.deepcopy(self.lab.config["candidate"])}
+        self.lab.controlled_task_artifact = Mock(side_effect=lambda task, phase: {"id": task, "phase": phase})
+        self.lab.artifact = Mock(return_value=self.root / "sealed.zip")
+        self.lab.verify_function_bytes = Mock(
+            side_effect=lambda target, task, path: {
+                "package_sha256": self.lab.config["candidate"]["zips"][task]["sha256"]
+            }
+        )
+        self.lab.capture_periodic_artifacts()
+        self.assertTrue(self.lab.state["evidence"]["periodic-candidate-artifacts"]["complete"])
+        jobs = self.lab.job_executions
+        installed = self.lab.verify_function_bytes
+        assert isinstance(jobs, Mock) and isinstance(installed, Mock)
+        jobs.assert_not_called()
+        installed.side_effect = lambda *args: {"package_sha256": "wrong"}
+        with self.assertRaisesRegex(validation.ValidationError, "differs from the candidate"):
+            self.lab.capture_periodic_artifacts()
+        self.assertFalse(self.lab.state["evidence"]["periodic-candidate-artifacts"]["complete"])
+
     def test_periodic_resume_cannot_hide_failed_controlled_discovery(self):
         source = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.Network/trafficManagerProfiles/global"
         self.lab.state.update(
