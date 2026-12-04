@@ -716,10 +716,6 @@ class Lab:
         self.context()
         if self.state["phase"] not in {"new", "preflight"}:
             raise ValidationError("Use down to reconcile an existing lab before another up")
-        if self.config["scenario"] not in {"upgrade", "recovery"}:
-            raise ValidationError(
-                "Fresh-state reset automation is not validated. Follow the release runbook; use upgrade or recovery for preserved-state rehearsals."
-            )
         if not self.config["release_owner"] or self.config["release_owner"].startswith("SET_"):
             raise ValidationError("Name the executing release owner before cloud writes")
         version = self.az(["version"])
@@ -2458,7 +2454,7 @@ class Lab:
             )
             return json.loads(destination.read_text())
 
-    def forwarder_catalog(self, label: str) -> dict[str, Any]:
+    def forwarder_catalog(self, label: str, *, require_assigned: bool = True) -> dict[str, Any]:
         """Include actual owned destinations even when they are absent from the latest assignments."""
         if not self.state.get("paused"):
             raise ValidationError("Owned destination inventory requires quiescent writers")
@@ -2516,7 +2512,7 @@ class Lab:
                 resources.append({"storage_id": account["id"], "job_id": jobs[config_id]["id"], "region": region})
         assigned = {
             (sub, region, config_id)
-            for sub, regions in self.cache("assignments.json").items()
+            for sub, regions in (self.cache("assignments.json") if require_assigned else {}).items()
             for region, assignment in regions.items()
             for config_id in assignment["configurations"]
         }
@@ -3099,14 +3095,29 @@ class Lab:
 
     def verify(self) -> None:
         self.context()
-        if self.state["phase"] != "baseline":
+        resume_fresh = self.config["scenario"] == "fresh" and (
+            self.state["phase"] == "fresh-transition"
+            or (
+                self.state["phase"] == "cleanup-failed"
+                and "exports-baseline" in self.state["evidence"]
+                and bool(set(self.state.get("cleanup_holds", {})) & {"fresh-reset", "fresh-replay"})
+            )
+        )
+        if self.state["phase"] != "baseline" and not resume_fresh:
             raise ValidationError("Verify requires a completely installed baseline")
-        self.delivery("baseline", globals_expected=False)
-        self.state["phase"] = "candidate-transition"
-        self.save()
-        self.pause()
-        self.capture_exports("baseline")
-        self.stage_tasks("candidate")
+        if not resume_fresh:
+            self.delivery("baseline", globals_expected=False)
+            self.state["phase"] = "candidate-transition"
+            self.save()
+            self.pause()
+            self.capture_exports("baseline")
+        else:
+            self.state["phase"] = "fresh-transition"
+            self.save()
+        if self.config["scenario"] == "fresh":
+            self.fresh_replay()
+        else:
+            self.stage_tasks("candidate")
         self.capture_grants("candidate")
         self.run_task_once("resources_task", "candidate-discovery")
         placed = self.cache("resources.json")
@@ -3997,6 +4008,8 @@ class Lab:
         allowed_holds = {"export-drain", "preserved-regional-routes"}
         if not preserve_regional and plan.get("scope") == "owned-lab":
             allowed_holds.add("lab-shutdown")
+            if self.config["scenario"] == "fresh":
+                allowed_holds.update({"fresh-reset", "fresh-replay"})
         if set(self.state.get("cleanup_holds", {})) - allowed_holds:
             raise ValidationError("Resolve incomplete ownership/export observations before drain")
         with self.cleanup_hold("export-drain", "Delayed-write and forwarding drain is incomplete"):
@@ -4240,6 +4253,573 @@ class Lab:
             result = {"catalog": catalog, "drain": drain, "completed_at": datetime.now(UTC).isoformat()}
             self.evidence("lab-shutdown", result)
         return result
+
+    def cache_blob_inventory(self) -> list[dict[str, Any]]:
+        allowed = set()
+        for path in (Path(__file__).resolve().parents[1] / "control_plane/cache").glob("*.py"):
+            for node in ast.parse(path.read_text()).body:
+                value = node.value if isinstance(node, ast.Assign | ast.AnnAssign) else None
+                if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.endswith(".json"):
+                    allowed.add(value.value)
+        account = self.state["cache_account"]
+        with self.storage_auth(self.sub_b, self.config["control_plane_group"], account):
+            rows = self.az(
+                [
+                    "storage",
+                    "blob",
+                    "list",
+                    "--subscription",
+                    self.sub_b,
+                    "--account-name",
+                    account,
+                    "--auth-mode",
+                    "key",
+                    "--container-name",
+                    "control-plane-cache",
+                    "--num-results",
+                    "*",
+                    "--include",
+                    "sv",
+                ]
+            )
+        for row in rows:
+            if (
+                row["name"] not in allowed
+                or row.get("snapshot")
+                or row.get("versionId")
+                or row["properties"].get("versionId")
+            ):
+                raise ValidationError("Unknown, versioned or snapshotted cache input prevents fresh reset")
+        return rows
+
+    def preserved_infrastructure(self) -> list[dict[str, Any]]:
+        result = []
+        required = {resource.lower() for resource in self.state["runtime_principals"]} | {
+            resource.lower() for resource in self.state["tasks"].values()
+        }
+        required.add(
+            (
+                self.rg(self.sub_b, self.config["control_plane_group"])
+                + "/providers/Microsoft.Storage/storageAccounts/"
+                + self.state["cache_account"]
+            ).lower()
+        )
+        seen = set()
+        for sub in self.config["subscriptions"]:
+            group = self.rg(sub, self.config["control_plane_group"])
+            record = self.state["groups"].get(group)
+            if record is None or not self.group_owned(group, record):
+                raise ValidationError("Fresh reset requires confirmed current ownership of every LFO scope")
+            for row in self.az(
+                ["resource", "list", "--subscription", sub, "--resource-group", self.config["control_plane_group"]]
+            ):
+                resource_id = row["id"].lower()
+                if resource_id not in required and row["type"].lower() != "microsoft.app/managedenvironments":
+                    continue
+                detail = self.az(["resource", "show", "--ids", row["id"]])
+                seen.add(resource_id)
+                result.append(
+                    {
+                        "id": resource_id,
+                        "type": detail["type"].lower(),
+                        "location": detail["location"].lower(),
+                        "principal_id": (detail.get("identity") or {}).get("principalId")
+                        or detail.get("properties", {}).get("principalId"),
+                        "default_domain": detail.get("properties", {}).get("defaultDomain"),
+                    }
+                )
+        if required - seen:
+            raise ValidationError("A required control-plane resource disappeared before or during fresh reset")
+        return sorted(result, key=lambda row: row["id"])
+
+    def require_exports_stopped(self) -> None:
+        required = {source.lower() for source in self.state["sources"]}
+        required.update(
+            item["source_id"].lower() for item in self.state["export_stop"]["snapshot"]["sources"] if item["controlled"]
+        )
+        inventory = {}
+        for sub in self.config["subscriptions"]:
+            inventory.update(self.source_inventory(sub))
+        if any(source not in inventory or inventory[source].get("absent_parent") for source in required):
+            raise ValidationError("An owned source disappeared during fresh reset; retain destinations")
+        for source, row in inventory.items():
+            if row.get("absent_parent"):
+                continue
+            if not isinstance(row["location"], str) or not row["location"]:
+                raise ValidationError("An unclassified source prevents complete export-stop verification")
+            if (source in required or row["location"].lower() == "global") and self.owned_setting(
+                row["id"]
+            ) is not None:
+                raise ValidationError("An owned export is active during fresh reset; retain destinations")
+
+    def reset_fresh_lab(self) -> dict[str, Any]:
+        if self.config["scenario"] != "fresh" or not self.state.get("paused"):
+            raise ValidationError("Fresh reset is forbidden outside a paused fresh-state lab")
+        self.wait_for_quiescence()
+        manifest = self.state.get("fresh_reset")
+        if manifest is not None and manifest["phase"] != "prepared":
+            return manifest
+        self.state.setdefault("cleanup_holds", {})["fresh-reset"] = {
+            "since": datetime.now(UTC).isoformat(),
+            "reason": "Owned fresh-state cache/output reset is incomplete",
+        }
+        self.save()
+        if manifest is None:
+            shutdown = self.shutdown_lab()
+            if shutdown["drain"]["destination_cleanup_scope"] != "all":
+                raise ValidationError("Fresh reset requires full owned-lab drain acceptance")
+            self.capture_grants("fresh-before-reset")
+            archive = self.root / "fresh-cache-archive"
+            archive.mkdir(mode=0o700, exist_ok=True)
+            blobs = []
+            account = self.state["cache_account"]
+            with self.storage_auth(self.sub_b, self.config["control_plane_group"], account):
+                for row in self.cache_blob_inventory():
+                    path = archive / row["name"]
+                    path.touch(mode=0o600)
+                    self.az(
+                        [
+                            "storage",
+                            "blob",
+                            "download",
+                            "--subscription",
+                            self.sub_b,
+                            "--account-name",
+                            account,
+                            "--auth-mode",
+                            "key",
+                            "--container-name",
+                            "control-plane-cache",
+                            "--name",
+                            row["name"],
+                            "--file",
+                            str(path),
+                            "--overwrite",
+                            "true",
+                            "--if-match",
+                            row["properties"]["etag"],
+                        ]
+                    )
+                    if path.stat().st_size != row["properties"]["contentLength"]:
+                        raise ValidationError("Cache archive length differs from the inventoried blob")
+                    blobs.append(
+                        {
+                            "name": row["name"],
+                            "etag": row["properties"]["etag"],
+                            "path": str(path),
+                            "sha256": file_digest(path),
+                        }
+                    )
+            outputs = self.state["evidence"]["owned-forwarder-catalog-shutdown-before"]["resources"]
+            manifest = {
+                "phase": "prepared",
+                "full_drain_sha256": digest(shutdown["drain"]),
+                "cache_blobs": blobs,
+                "destinations": [resource for row in outputs for resource in (row["job_id"], row["storage_id"])],
+                "preserved": self.preserved_infrastructure(),
+                "deleted": [],
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+            self.state["fresh_reset"] = manifest
+            self.save()
+        with self.cleanup_hold("fresh-reset", "Inventoried fresh-state reset is incomplete"):
+            if (
+                self.state["evidence"].get("lab-shutdown", {}).get("drain", {}).get("destination_cleanup_scope")
+                != "all"
+            ):
+                raise ValidationError("Fresh reset lacks its original full-drain evidence")
+            if digest(self.state["evidence"]["lab-shutdown"]["drain"]) != manifest["full_drain_sha256"]:
+                raise ValidationError("Fresh reset drain evidence changed")
+            if set(self.state.get("cleanup_holds", {})) - {"fresh-reset", "fresh-replay"}:
+                raise ValidationError("Unresolved ownership or drain holds prevent fresh deletion")
+            if any(
+                not any(
+                    re.fullmatch(
+                        re.escape(group.lower())
+                        + r"/providers/(?:microsoft\.app/jobs/dd-log-forwarder-|microsoft\.storage/storageaccounts/ddlogstorage)[a-f0-9]{12}",
+                        target.lower(),
+                    )
+                    for group in self.installer_group_ids()
+                )
+                for target in manifest["destinations"]
+            ):
+                raise ValidationError("Reset manifest contains a destination outside the exact owned forwarding scopes")
+            self.require_exports_stopped()
+            expected = {resource.lower() for resource in manifest["destinations"]}
+
+            def actual_outputs() -> set[str]:
+                return {
+                    row["id"].lower()
+                    for sub in self.config["subscriptions"]
+                    for row in self.az(
+                        [
+                            "resource",
+                            "list",
+                            "--subscription",
+                            sub,
+                            "--resource-group",
+                            self.config["control_plane_group"],
+                        ]
+                    )
+                    if row["name"].lower().startswith(("ddlogstorage", "dd-log-forwarder-"))
+                    and row["type"].lower() in {"microsoft.storage/storageaccounts", "microsoft.app/jobs"}
+                }
+
+            if actual_outputs() - expected:
+                raise ValidationError("An unexpected forwarding output appeared during fresh reset")
+            archived = {blob["name"]: blob for blob in manifest["cache_blobs"]}
+            for blob in manifest["cache_blobs"]:
+                if file_digest(Path(blob["path"])) != blob["sha256"]:
+                    raise ValidationError("Archived cache bytes changed; reset remains incomplete")
+            if any(
+                row["name"] not in archived or row["properties"]["etag"] != archived[row["name"]]["etag"]
+                for row in self.cache_blob_inventory()
+            ):
+                raise ValidationError("A cache writer changed the inventoried reset inputs")
+            if self.preserved_infrastructure() != manifest["preserved"]:
+                raise ValidationError("Control-plane infrastructure changed before fresh deletion")
+            for target in manifest["destinations"]:
+                if target in manifest["deleted"]:
+                    if self.exists(target):
+                        raise ValidationError(
+                            "A verified-deleted forwarding name reappeared; no replacement was changed"
+                        )
+                    continue
+                if self.exists(target):
+                    sub, group, name = target.split("/")[2], target.split("/")[4], target.split("/")[-1]
+                    args = (
+                        [
+                            "containerapp",
+                            "job",
+                            "delete",
+                            "--subscription",
+                            sub,
+                            "--resource-group",
+                            group,
+                            "--name",
+                            name,
+                            "--yes",
+                        ]
+                        if "/microsoft.app/jobs/" in target.lower()
+                        else ["storage", "account", "delete", "--subscription", sub, "--ids", target, "--yes"]
+                    )
+                    self.mutate("delete inventoried fresh output", target, args)
+                    self.wait(lambda target=target: not self.exists(target), self.config["deadlines"]["delete"])
+                manifest["deleted"].append(target)
+                self.save()
+            account = self.state["cache_account"]
+            with self.storage_auth(self.sub_b, self.config["control_plane_group"], account):
+                for blob in manifest["cache_blobs"]:
+                    if file_digest(Path(blob["path"])) != blob["sha256"]:
+                        raise ValidationError("Archived cache bytes changed; reset remains incomplete")
+                    exists = self.az(
+                        [
+                            "storage",
+                            "blob",
+                            "exists",
+                            "--subscription",
+                            self.sub_b,
+                            "--account-name",
+                            account,
+                            "--auth-mode",
+                            "key",
+                            "--container-name",
+                            "control-plane-cache",
+                            "--name",
+                            blob["name"],
+                        ]
+                    )
+                    if type(exists.get("exists")) is not bool:
+                        raise ValidationError("Cache absence is unknown during fresh reset")
+                    if exists["exists"]:
+                        self.mutate(
+                            "delete inventoried fresh cache",
+                            self.rg(self.sub_b, self.config["control_plane_group"])
+                            + "/providers/Microsoft.Storage/storageAccounts/"
+                            + account
+                            + "/blobServices/default/containers/control-plane-cache/blobs/"
+                            + blob["name"],
+                            [
+                                "storage",
+                                "blob",
+                                "delete",
+                                "--subscription",
+                                self.sub_b,
+                                "--account-name",
+                                account,
+                                "--auth-mode",
+                                "key",
+                                "--container-name",
+                                "control-plane-cache",
+                                "--name",
+                                blob["name"],
+                                "--if-match",
+                                blob["etag"],
+                            ],
+                        )
+            if (
+                self.cache_blob_inventory()
+                or actual_outputs()
+                or any(self.exists(target) for target in manifest["destinations"])
+            ):
+                raise ValidationError("Fresh reset did not leave empty caches and absent forwarding outputs")
+            if self.preserved_infrastructure() != manifest["preserved"]:
+                raise ValidationError("Fresh reset changed preserved infrastructure")
+            self.capture_grants("fresh-after-reset")
+            for operation in self.state["operations"]:
+                if operation["label"] in {
+                    "delete inventoried fresh cache",
+                    "delete inventoried fresh output",
+                } and operation["status"] in {"intent", "uncertain"}:
+                    operation.update(status="resolved-by-absence", finished=datetime.now(UTC).isoformat())
+            manifest.update(phase="reset-complete", completed_at=datetime.now(UTC).isoformat())
+            self.save()
+            self.evidence("fresh-reset-complete", manifest)
+        return manifest
+
+    def verify_staged_tasks(self, phase: str) -> None:
+        self.wait_for_quiescence()
+        for task in TASKS:
+            task_id = self.state["tasks"][task]
+            if self.config["mode"] == "fa":
+                self.verify_function_bytes(task_id, task, self.artifact(phase, "zips", task))
+            elif (
+                self.az(["resource", "show", "--ids", task_id])["properties"]["template"]["containers"][0]["image"]
+                != self.config[phase]["images"][task]
+            ):
+                raise ValidationError("Observed task image differs from the configured artifact digest")
+
+    def fresh_replay(self) -> None:
+        if self.config["scenario"] != "fresh" or self.state["phase"] not in {
+            "candidate-transition",
+            "fresh-transition",
+        }:
+            raise ValidationError("Initial-run replay is restricted to the owned fresh-state scenario")
+        self.state["phase"] = "fresh-transition"
+        self.save()
+        with self.cleanup_hold("fresh-replay", "Fresh-state initial-run replay is incomplete"):
+            manifest = self.state.get("fresh_reset")
+            if manifest is None or manifest["phase"] == "prepared":
+                self.pause()
+                manifest = self.reset_fresh_lab()
+            if manifest["phase"] == "reset-complete":
+                self.stage_tasks("candidate")
+                script_id = (
+                    self.rg(self.sub_b, self.config["control_plane_group"])
+                    + "/providers/Microsoft.Resources/deploymentScripts/initialRun"
+                )
+                baseline = self.state["evidence"]["initial-script-baseline"]
+                if baseline["id"].lower() != script_id.lower() or baseline["status"] != "Succeeded":
+                    raise ValidationError("Completed baseline initial-run provenance is required before replay")
+                if self.exists(script_id):
+                    script = self.az(["resource", "show", "--ids", script_id])
+                    identities = (script.get("identity") or {}).get("userAssignedIdentities", {})
+                    if script["properties"]["provisioningState"] != "Succeeded" or {
+                        key.lower() for key in identities
+                    } != {baseline["identity"].lower()}:
+                        raise ValidationError("An active or different initial-run script cannot be replaced")
+                    self.mutate(
+                        "remove completed owned initial script",
+                        script_id,
+                        [
+                            "deployment-scripts",
+                            "delete",
+                            "--subscription",
+                            self.sub_b,
+                            "--resource-group",
+                            self.config["control_plane_group"],
+                            "--name",
+                            "initialRun",
+                            "--yes",
+                        ],
+                    )
+                    self.wait(lambda: not self.exists(script_id), self.config["deadlines"]["delete"])
+                module = self.installer() / "initial_run.bicep"
+                deployment = (
+                    self.rg(self.sub_b, self.config["control_plane_group"])
+                    + "/providers/Microsoft.Resources/deployments/lfoval-fresh-"
+                    + self.run_id
+                )
+                manifest.update(
+                    phase="replay-pending",
+                    replay_deployment=deployment,
+                    module_sha256=file_digest(module),
+                    replay_since=datetime.now(UTC).isoformat(),
+                    prior_deployer_executions=[
+                        item["name"] for item in self.job_executions(self.state["tasks"]["deployer_task"])
+                    ],
+                )
+                if deployment not in self.state.setdefault("deployments", []):
+                    self.state["deployments"].append(deployment)
+                self.save()
+            if manifest["phase"] == "replay-pending":
+                deployment = manifest["replay_deployment"]
+                if not any(
+                    operation["label"] == "replay pinned initial run" and operation["target"] == deployment
+                    for operation in self.state["operations"]
+                ):
+                    self.verify_staged_tasks("candidate")
+                    self.require_exports_stopped()
+                    cache_blobs = self.cache_blob_inventory()
+                    catalog = self.forwarder_catalog("fresh-before-replay", require_assigned=False)
+                    if cache_blobs or catalog:
+                        raise ValidationError(
+                            "Fresh replay requires actual empty caches and no baseline forwarding outputs"
+                        )
+                    self.evidence(
+                        "fresh-empty-before-replay",
+                        {
+                            "cache_blobs": cache_blobs,
+                            "forwarder_catalog": catalog,
+                            "observed_at": datetime.now(UTC).isoformat(),
+                            "full_reset_completed_at": manifest["completed_at"],
+                        },
+                    )
+                    script_id = (
+                        self.rg(self.sub_b, self.config["control_plane_group"])
+                        + "/providers/Microsoft.Resources/deploymentScripts/initialRun"
+                    )
+                    if self.exists(script_id):
+                        raise ValidationError("An initial-run script appeared after verified deletion")
+                    module = self.installer() / "initial_run.bicep"
+                    if file_digest(module) != manifest["module_sha256"]:
+                        raise ValidationError("Pinned initial-run module changed before replay")
+                    forwarder_image = self.task_setting("scaling_task", "FORWARDER_IMAGE")
+                    if not forwarder_image:
+                        raise ValidationError("The installed forwarder image is required for unchanged initialization")
+                    url, sas = self.stage_script("candidate")
+                    values = {
+                        "initialRunIdentity": self.state["evidence"]["initial-script-baseline"]["identity"],
+                        "controlPlaneId": self.state["control_plane_id"],
+                        "storageAccountName": self.state["cache_account"],
+                        "datadogApiKey": os.environ[self.config["datadog_api_key_env"]],
+                        "datadogSite": self.config["datadog_site"],
+                        "datadogTelemetry": True,
+                        "logLevel": "INFO",
+                        "monitoredSubscriptions": json.dumps(self.config["subscriptions"]),
+                        "forwarderImage": forwarder_image,
+                        "piiScrubberRules": self.task_setting("scaling_task", "PII_SCRUBBER_RULES") or "",
+                        "resourceTagFilters": "lfo_validation_run:" + self.run_id,
+                        "storageAccountUrl": url,
+                        "storageAccountSas": sas,
+                    }
+                    self.state["evidence"].pop("drain-accepted", None)
+                    self.save()
+                    with self.parameters(values) as parameters:
+                        self.mutate(
+                            "replay pinned initial run",
+                            deployment,
+                            [
+                                "deployment",
+                                "group",
+                                "create",
+                                "--subscription",
+                                self.sub_b,
+                                "--resource-group",
+                                self.config["control_plane_group"],
+                                "--name",
+                                deployment.rsplit("/", 1)[-1],
+                                "--template-file",
+                                str(module),
+                                "--parameters",
+                                parameters,
+                                "--no-wait",
+                            ],
+                        )
+
+                def completed() -> bool:
+                    try:
+                        return self.deployment_succeeded(deployment)
+                    except CLIError as exc:
+                        if exc.category == "not-found":
+                            return False  # A lost response never authorizes another create against partial caches.
+                        raise
+
+                self.wait(completed, self.config["deadlines"]["provision"])
+                for operation in self.state["operations"]:
+                    if (
+                        operation["label"] == "replay pinned initial run"
+                        and operation["target"] == deployment
+                        and operation["status"] in {"intent", "uncertain"}
+                    ):
+                        operation.update(status="resolved-by-deployment", finished=datetime.now(UTC).isoformat())
+                self.save()
+                self.deployment_tree(deployment)
+                self.capture_initial_script("candidate")
+                new_deployer = []
+
+                def deployer_terminal() -> bool:
+                    new_deployer[:] = [
+                        item
+                        for item in self.job_executions(self.state["tasks"]["deployer_task"])
+                        if item["name"] not in manifest["prior_deployer_executions"]
+                    ]
+                    if len(new_deployer) > 1:
+                        raise ValidationError("Fresh replay observed unexpected concurrent updater executions")
+                    return len(new_deployer) == 1 and new_deployer[0]["properties"]["status"] in TERMINAL
+
+                self.wait(deployer_terminal, self.config["deadlines"]["provision"])
+                self.evidence("fresh-deployer-execution", new_deployer)
+                self.pause()
+                self.verify_staged_tasks("candidate")
+                records: dict[str, list[dict[str, str]]] = {}
+
+                def runtime_trace() -> bool:
+                    for task in TASKS:
+                        records[task] = self.task_telemetry(task, manifest["replay_since"])
+                    shared = set.intersection(*({record["execution_id"] for record in records[task]} for task in TASKS))
+                    if len(shared) > 1:
+                        raise ValidationError("Initial-run telemetry has ambiguous shared execution IDs")
+                    return len(shared) == 1
+
+                self.wait(runtime_trace, self.config["deadlines"]["export"])
+                resources = self.cache("resources.json")
+                assignments = self.cache("assignments.json")
+                if any(
+                    region.lower() == "global"
+                    for cache in (resources, assignments)
+                    for regions in cache.values()
+                    for region in regions
+                ):
+                    raise ValidationError("Fresh initial-run published a global region")
+                if not all(
+                    resources.get(info["subscription"], {})
+                    .get(self.config["region"], {})
+                    .get(source.lower(), {})
+                    .get("include")
+                    is True
+                    for source, info in self.state["sources"].items()
+                ):
+                    raise ValidationError(
+                        "Fresh initial-run did not publish every expected source before periodic execution"
+                    )
+                if not self.routes_ready(globals_expected=True):
+                    raise ValidationError("Fresh initial-run did not create the expected assignments and owned exports")
+                self.capture_grants("fresh-after-replay")
+                writers = self.quiescent_snapshot()
+                if writers is None:
+                    raise ValidationError("A writer or updater reactivated before initial-run evidence capture")
+                self.evidence(
+                    "fresh-initial-run",
+                    {
+                        "resources": resources,
+                        "assignments": assignments,
+                        "runtime_records": records,
+                        "module_sha256": manifest["module_sha256"],
+                        "initial_script": self.state["evidence"]["initial-script-candidate"],
+                        "empty_cache_observation": self.state["evidence"]["fresh-empty-before-replay"],
+                        "writer_snapshot": writers,
+                        "observed_before_periodic_writers": True,
+                        "native_first_bootstrap_distribution_proven": False,
+                        "deployer_private_artifact_error_proof_pending": True,
+                    },
+                )
+                manifest.update(phase="replay-complete", replay_completed_at=datetime.now(UTC).isoformat())
+                self.save()
+            if manifest["phase"] != "replay-complete":
+                raise ValidationError("Fresh replay did not reach a verified completion boundary")
+            self.state["phase"] = "candidate-transition"
+            self.save()
 
     def require_retained_drain(self, proof: dict[str, Any]) -> None:
         """Fence the first destructive scaler against writes since the accepted drain observation."""

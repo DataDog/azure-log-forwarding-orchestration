@@ -867,9 +867,9 @@ class TestLab(unittest.TestCase):
             self.lab.delete_grants()
         self.assertEqual(self.lab.state["operations"], [])
 
-    def test_unvalidated_scenarios_fail_before_writes(self):
+    def test_fresh_preflight_requires_explicit_owner_before_writes(self):
         self.lab.config["scenario"] = "fresh"
-        with self.assertRaisesRegex(validation.ValidationError, "not validated"):
+        with self.assertRaisesRegex(validation.ValidationError, "Name the executing release owner"):
             self.lab.preflight()
         self.assertEqual(self.lab.state["operations"], [])
 
@@ -1566,6 +1566,389 @@ class TestLab(unittest.TestCase):
                 self.lab.drain_feature_buffers(preserve_regional=False, catalog=catalog)
         self.assertIn("export-drain", self.lab.state["cleanup_holds"])
         self.assertNotIn("drain-accepted", self.lab.state["evidence"])
+
+    def test_cache_inventory_uses_product_names_and_rejects_unknown_or_versioned_blobs(self):
+        self.lab.state["cache_account"] = "lfostorage111111111111"
+        self.lab.storage_auth = Mock(return_value=contextlib.nullcontext())
+        row = {"name": "resources.json", "properties": {"etag": "original", "contentLength": 2}}
+        self.lab.az = Mock(return_value=[row])
+        self.assertEqual(self.lab.cache_blob_inventory(), [row])
+        for invalid in (
+            {**row, "name": "unknown.json"},
+            {**row, "snapshot": "snapshot"},
+            {**row, "versionId": "version"},
+        ):
+            self.lab.az = Mock(return_value=[invalid])
+            with self.assertRaisesRegex(validation.ValidationError, "Unknown, versioned or snapshotted"):
+                self.lab.cache_blob_inventory()
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def fresh_reset_fixture(self, name):
+        config = copy.deepcopy(self.config)
+        config["scenario"] = "fresh"
+        root = self.root / ("fresh-" + name)
+        root.mkdir(mode=0o700)
+        self.lab = validation.Lab(root, config, FakeAzure(config))
+        group = self.lab.rg(self.lab.sub_b, config["control_plane_group"])
+        job = group + "/providers/Microsoft.App/jobs/dd-log-forwarder-111111111111"
+        storage = group + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage111111111111"
+        preserved = [
+            {"id": group + "/providers/Microsoft.App/managedEnvironments/shared", "location": config["region"]}
+        ]
+        archive = root / "fresh-cache-archive"
+        archive.mkdir(mode=0o700)
+        path = archive / "resources.json"
+        path.touch(mode=0o600)
+        path.write_bytes(b"{}")
+        proof = {"destination_cleanup_scope": "all"}
+        manifest = {
+            "phase": "prepared",
+            "destinations": [job, storage],
+            "deleted": [],
+            "preserved": preserved,
+            "full_drain_sha256": validation.digest(proof),
+            "cache_blobs": [
+                {
+                    "name": "resources.json",
+                    "etag": "original-etag",
+                    "path": str(path),
+                    "sha256": validation.file_digest(path),
+                }
+            ],
+        }
+        self.lab.state.update(paused=True, cache_account="lfostorage111111111111", fresh_reset=manifest)
+        self.lab.state["evidence"].update(
+            {
+                "lab-shutdown": {"drain": proof},
+                "owned-forwarder-catalog-shutdown-before": {"resources": [{"job_id": job, "storage_id": storage}]},
+            }
+        )
+        self.lab.wait_for_quiescence = Mock()
+        self.lab.require_exports_stopped = Mock()
+        self.lab.preserved_infrastructure = Mock(return_value=preserved)
+        self.lab.capture_grants = Mock()
+        self.lab.storage_auth = Mock(return_value=contextlib.nullcontext())
+        remaining = {job, storage}
+        mode = {"cache": True, "etag": "original-etag", "lose_job_response": False, "fail_storage_once": False}
+        events = []
+        self.lab.cache_blob_inventory = Mock(
+            side_effect=lambda: [{"name": "resources.json", "properties": {"etag": mode["etag"], "contentLength": 2}}]
+            if mode["cache"]
+            else []
+        )
+
+        def az(args):
+            if args[:2] == ["resource", "list"]:
+                return [
+                    {
+                        "id": target,
+                        "name": target.rsplit("/", 1)[-1],
+                        "type": "Microsoft.App/jobs" if target == job else "Microsoft.Storage/storageAccounts",
+                    }
+                    for target in remaining
+                    if target.split("/")[2] == args[args.index("--subscription") + 1]
+                ]
+            if args[:2] == ["resource", "show"]:
+                if args[-1] in remaining:
+                    return {"id": args[-1]}
+                raise validation.CLIError("not-found")
+            if args[:3] == ["containerapp", "job", "delete"]:
+                self.assertEqual(args[args.index("--name") + 1], job.rsplit("/", 1)[-1])
+                events.append("delete-job")
+                remaining.remove(job)
+                if mode["lose_job_response"]:
+                    mode["lose_job_response"] = False
+                    raise validation.CLIError("timeout")
+                return None
+            if args[:3] == ["storage", "account", "delete"]:
+                self.assertEqual(args[args.index("--ids") + 1], storage)
+                events.append("delete-storage")
+                if mode["fail_storage_once"]:
+                    mode["fail_storage_once"] = False
+                    raise validation.CLIError("forbidden")
+                remaining.remove(storage)
+                return None
+            if args[:3] == ["storage", "blob", "exists"]:
+                return {"exists": mode["cache"]}
+            if args[:3] == ["storage", "blob", "delete"]:
+                self.assertEqual(args[args.index("--if-match") + 1], "original-etag")
+                self.assertEqual(args[args.index("--name") + 1], "resources.json")
+                events.append("delete-cache")
+                mode["cache"] = False
+                return None
+            if args[:3] == ["storage", "blob", "download"]:
+                self.assertEqual(args[args.index("--if-match") + 1], "original-etag")
+                Path(args[args.index("--file") + 1]).write_bytes(b"{}")
+                return None
+            self.fail(str(args))
+
+        self.lab.az = az
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        return manifest, remaining, mode, events
+
+    def test_fresh_reset_archives_etags_and_deletes_only_recorded_outputs_and_caches(self):
+        _, remaining, mode, events = self.fresh_reset_fixture("archive")
+        self.lab.state.pop("fresh_reset")
+        proof = self.lab.state["evidence"]["lab-shutdown"]["drain"]
+        self.lab.shutdown_lab = Mock(return_value={"drain": proof})
+        manifest = self.lab.reset_fresh_lab()
+        self.assertEqual(manifest["phase"], "reset-complete")
+        self.assertEqual(events, ["delete-job", "delete-storage", "delete-cache"])
+        self.assertEqual(remaining, set())
+        self.assertFalse(mode["cache"])
+        archived = Path(manifest["cache_blobs"][0]["path"])
+        self.assertEqual((archived.read_bytes(), archived.stat().st_mode & 0o777), (b"{}", 0o600))
+        self.assertNotIn("cleanup_holds", self.lab.state)
+
+    def test_fresh_reset_resumes_lost_delete_response_without_repeating_deletion(self):
+        manifest, remaining, mode, events = self.fresh_reset_fixture("lost")
+        mode["lose_job_response"] = True
+        with self.assertRaises(validation.CLIError):
+            self.lab.reset_fresh_lab()
+        self.assertIn("fresh-reset", self.lab.state["cleanup_holds"])
+        self.lab.reset_fresh_lab()
+        self.assertEqual(events, ["delete-job", "delete-storage", "delete-cache"])
+        self.assertEqual(manifest["phase"], "reset-complete")
+        self.assertFalse(remaining)
+        self.assertEqual(self.lab.state["operations"][0]["status"], "resolved-by-absence")
+
+    def test_fresh_reset_rejects_changed_cache_and_recreated_or_foreign_targets(self):
+        for fault, reason in (
+            ("etag", "cache writer changed"),
+            ("foreign", "outside the exact owned"),
+            ("archive", "Archived cache bytes changed"),
+        ):
+            with self.subTest(fault=fault):
+                manifest, _, mode, events = self.fresh_reset_fixture(fault)
+                if fault == "etag":
+                    mode["etag"] = "new-etag"
+                elif fault == "foreign":
+                    manifest["destinations"][0] = (
+                        self.lab.rg(self.lab.sub_b, "foreign")
+                        + "/providers/Microsoft.App/jobs/dd-log-forwarder-111111111111"
+                    )
+                else:
+                    Path(manifest["cache_blobs"][0]["path"]).write_bytes(b"changed")
+                with self.assertRaisesRegex(validation.ValidationError, reason):
+                    self.lab.reset_fresh_lab()
+                self.assertEqual(events, [])
+        manifest, remaining, mode, events = self.fresh_reset_fixture("replacement")
+        mode["fail_storage_once"] = True
+        with self.assertRaises(validation.CLIError):
+            self.lab.reset_fresh_lab()
+        remaining.add(manifest["destinations"][0])
+        with self.assertRaisesRegex(validation.ValidationError, "reappeared"):
+            self.lab.reset_fresh_lab()
+        self.assertEqual(events, ["delete-job", "delete-storage"])
+
+    def test_upgrade_and_recovery_can_never_reset_owned_state(self):
+        self.lab.state["paused"] = True
+        for scenario in ("upgrade", "recovery"):
+            self.lab.config["scenario"] = scenario
+            with self.assertRaisesRegex(validation.ValidationError, "forbidden"):
+                self.lab.reset_fresh_lab()
+        self.assertEqual(self.lab.state["operations"], [])
+
+    def fresh_replay_fixture(self, name):
+        manifest, remaining, mode, events = self.fresh_reset_fixture("replay-" + name)
+        remaining.clear()
+        mode.update(cache=False, script=True, script_state="Succeeded", lose_replay_response=False, shared_trace=True)
+        manifest["phase"] = "reset-complete"
+        manifest["completed_at"] = "2026-12-04T00:00:00+00:00"
+        self.lab.state.update(phase="candidate-transition", control_plane_id="123456abcdef")
+        group = self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+        script = group + "/providers/Microsoft.Resources/deploymentScripts/initialRun"
+        identity = group + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/initialRunIdentity123456abcdef"
+        self.lab.state["tasks"] = {
+            task: group + "/providers/Microsoft.App/jobs/" + task for task in (*validation.TASKS, "deployer_task")
+        }
+        self.lab.state["evidence"]["initial-script-baseline"] = {
+            "id": script,
+            "identity": identity,
+            "status": "Succeeded",
+        }
+        source = (
+            self.lab.rg(self.lab.sub_b, self.config["fixture_groups"][1])
+            + "/providers/Microsoft.Network/trafficManagerProfiles/global"
+        )
+        self.lab.state["sources"] = {source: {"subscription": self.lab.sub_b, "kind": "tm"}}
+        installer = self.lab.root / "pinned-installer"
+        installer.mkdir()
+        module = installer / "initial_run.bicep"
+        module.write_text("param initialRunIdentity string\n")
+        self.lab.installer = Mock(return_value=installer)
+        self.lab.exists = Mock(side_effect=lambda target: mode["script"] if target == script else target in remaining)
+        self.lab.stage_tasks = Mock(side_effect=lambda phase: events.append("stage-" + phase))
+        self.lab.verify_staged_tasks = Mock(side_effect=lambda phase: events.append("verify-" + phase))
+        self.lab.forwarder_catalog = Mock(return_value={})
+        self.lab.task_setting = Mock(
+            side_effect=lambda task, key: {"FORWARDER_IMAGE": "existing/forwarder:image", "PII_SCRUBBER_RULES": "{}"}[
+                key
+            ]
+        )
+        self.lab.stage_script = Mock(return_value=("https://private.blob.core.windows.net", "FAKE_SAS_CANARY"))
+        self.lab.job_executions = Mock(
+            side_effect=lambda target: [{"name": "previous", "properties": {"status": "Failed"}}]
+            + ([{"name": "replay-updater", "properties": {"status": "Failed"}}] if mode["cache"] else [])
+        )
+
+        def az(args):
+            if args[:2] == ["resource", "show"]:
+                return {
+                    "id": script,
+                    "identity": {"userAssignedIdentities": {identity: {}}},
+                    "properties": {"provisioningState": mode["script_state"]},
+                }
+            if args[:2] == ["deployment-scripts", "delete"]:
+                events.append("delete-old-script")
+                mode["script"] = False
+                return None
+            if args[:3] == ["deployment", "group", "create"]:
+                saved = json.loads(self.lab.path.read_text())
+                self.assertEqual(saved["fresh_reset"]["phase"], "replay-pending")
+                self.assertIn(saved["fresh_reset"]["replay_deployment"], saved["deployments"])
+                self.assertEqual(saved["operations"][-1]["status"], "intent")
+                params = Path(args[args.index("--parameters") + 1][1:])
+                self.assertEqual(params.stat().st_mode & 0o777, 0o600)
+                values = json.loads(params.read_text())["parameters"]
+                self.assertEqual(values["initialRunIdentity"]["value"], identity)
+                self.assertEqual(values["forwarderImage"]["value"], "existing/forwarder:image")
+                self.assertEqual(values["piiScrubberRules"]["value"], "{}")
+                self.assertEqual(
+                    values["monitoredSubscriptions"]["value"], json.dumps(self.lab.config["subscriptions"])
+                )
+                self.assertEqual(Path(args[args.index("--template-file") + 1]), module)
+                events.append("submit-replay")
+                mode.update(script=True, cache=True)
+                if mode["lose_replay_response"]:
+                    mode["lose_replay_response"] = False
+                    raise validation.CLIError("timeout")
+                return {}
+            self.fail(str(args))
+
+        self.lab.az = az
+        self.lab.deployment_succeeded = Mock(return_value=True)
+        self.lab.deployment_tree = Mock()
+
+        def script_proof(phase):
+            events.append("script-proof")
+            self.lab.state["evidence"]["initial-script-candidate"] = {
+                "executed_sha256": "verified-candidate",
+                "identity": identity,
+            }
+
+        self.lab.capture_initial_script = script_proof
+        self.lab.pause = Mock(side_effect=lambda: events.append("pause"))
+        self.lab.quiescent_snapshot = Mock(return_value={"tasks": "stopped", "updater": "manual"})
+        self.lab.task_telemetry = Mock(
+            side_effect=lambda task, since: [
+                {
+                    "execution_id": "fresh-shared" if mode["shared_trace"] else task,
+                    "event_id": task,
+                    "task": task,
+                    "time": since,
+                }
+            ]
+        )
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_b: {self.config["region"]: {source.lower(): {"include": True}}}}
+        )
+        self.lab.routes_ready = Mock(return_value=True)
+
+        def wait(probe, seconds):
+            for _ in range(3):
+                if probe():
+                    return
+            raise validation.ValidationError("Test observation deadline")
+
+        self.lab.wait = wait
+        return manifest, mode, events
+
+    def test_fresh_replay_uses_same_module_identity_and_empty_caches_before_periodic_writers(self):
+        manifest, _, events = self.fresh_replay_fixture("success")
+        with patch.dict(os.environ, {self.lab.config["datadog_api_key_env"]: "FAKE_API_CANARY"}):
+            self.lab.fresh_replay()
+        self.assertEqual(
+            events,
+            [
+                "stage-candidate",
+                "delete-old-script",
+                "verify-candidate",
+                "submit-replay",
+                "script-proof",
+                "pause",
+                "verify-candidate",
+            ],
+        )
+        self.assertEqual((manifest["phase"], self.lab.state["phase"]), ("replay-complete", "candidate-transition"))
+        self.assertNotIn("cleanup_holds", self.lab.state)
+        proof = self.lab.state["evidence"]["fresh-initial-run"]
+        self.assertTrue(proof["observed_before_periodic_writers"])
+        self.assertEqual(proof["empty_cache_observation"]["cache_blobs"], [])
+        self.assertEqual(proof["empty_cache_observation"]["forwarder_catalog"], {})
+        self.assertFalse(proof["native_first_bootstrap_distribution_proven"])
+        self.assertNotIn("FAKE_API_CANARY", self.lab.path.read_text())
+        self.assertNotIn("FAKE_SAS_CANARY", self.lab.path.read_text())
+        self.assertFalse(list(self.lab.root.glob(".parameters-*")))
+
+    def test_fresh_replay_observes_lost_submission_instead_of_reinitializing_partial_caches(self):
+        manifest, mode, events = self.fresh_replay_fixture("lost-response")
+        mode["lose_replay_response"] = True
+        with patch.dict(os.environ, {self.lab.config["datadog_api_key_env"]: "FAKE_API_CANARY"}):
+            with self.assertRaises(validation.CLIError):
+                self.lab.fresh_replay()
+            self.assertEqual(manifest["phase"], "replay-pending")
+            self.assertIn("fresh-replay", self.lab.state["cleanup_holds"])
+            self.lab.fresh_replay()
+        self.assertEqual(events.count("submit-replay"), 1)
+        self.assertEqual(events.count("delete-old-script"), 1)
+        self.assertEqual(manifest["phase"], "replay-complete")
+        replay = next(
+            operation for operation in self.lab.state["operations"] if operation["label"] == "replay pinned initial run"
+        )
+        self.assertEqual(replay["status"], "resolved-by-deployment")
+
+    def test_fresh_replay_retains_state_for_active_old_script_or_unshared_runtime_trace(self):
+        _, mode, events = self.fresh_replay_fixture("active-old")
+        mode["script_state"] = "Running"
+        with self.assertRaisesRegex(validation.ValidationError, "active or different initial-run"):
+            self.lab.fresh_replay()
+        self.assertNotIn("delete-old-script", events)
+        _, mode, events = self.fresh_replay_fixture("trace")
+        mode["shared_trace"] = False
+        with (
+            patch.dict(os.environ, {self.lab.config["datadog_api_key_env"]: "FAKE_API_CANARY"}),
+            self.assertRaisesRegex(validation.ValidationError, "Test observation deadline"),
+        ):
+            self.lab.fresh_replay()
+        self.assertIn("fresh-replay", self.lab.state["cleanup_holds"])
+        self.assertNotIn("fresh-initial-run", self.lab.state["evidence"])
+
+    def test_verify_resumes_fresh_transition_without_repeating_baseline_delivery(self):
+        config = copy.deepcopy(self.config)
+        config["scenario"] = "fresh"
+        root = self.root / "verify-fresh-resume"
+        root.mkdir(mode=0o700)
+        lab = validation.Lab(root, config, FakeAzure(config))
+        lab.state.update(
+            phase="cleanup-failed",
+            sources={"/global": {"subscription": lab.sub_b}},
+            cleanup_holds={"fresh-replay": {"reason": "lost response"}},
+        )
+        lab.state["evidence"]["exports-baseline"] = {"complete": True}
+        with (
+            patch.object(lab, "delivery") as delivery,
+            patch.object(lab, "fresh_replay") as replay,
+            patch.object(lab, "capture_exports") as exports,
+            patch.object(lab, "capture_grants"),
+            patch.object(lab, "run_task_once"),
+            patch.object(lab, "cache", return_value={}),
+            self.assertRaisesRegex(validation.ValidationError, "Controlled discovery did not publish"),
+        ):
+            lab.verify()
+        replay.assert_called_once_with()
+        delivery.assert_not_called()
+        exports.assert_not_called()
 
     def recovery_fixture(self, fault):
         config = copy.deepcopy(self.config)
