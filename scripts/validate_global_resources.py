@@ -5723,33 +5723,39 @@ class Lab:
                 }
                 return True
 
+            deadline = time.monotonic() + self.config["deadlines"]["export"]
             self.wait(drained, self.config["deadlines"]["export"])
-            snapshot = self.capture_exports("post-drain")
-            if any(
-                preserve_regional and item["location"].lower() == "global" and item["current"] != item["before"]
-                for item in snapshot["sources"]
-            ):
-                raise ValidationError("A feature export remains after drain; retain destinations")
-            if not preserve_regional and any(item["current"] is not None for item in snapshot["sources"]):
-                raise ValidationError("Full destination drain requires every inventoried owned export to be stopped")
-            prior_regional = {
-                item["source_id"]: next(
-                    (change["restore"] for change in plan["changes"] if change["source_id"] == item["source_id"]),
-                    item["current"],
-                )
-                for item in plan["snapshot"]["sources"]
-                if item["location"].lower() != "global"
-            }
-            if {
-                item["source_id"]: item["current"]
-                for item in snapshot["sources"]
-                if item["location"].lower() != "global"
-            } != prior_regional:
-                raise ValidationError("An untouched regional export changed during drain; retain destinations")
-            if not drained():
-                raise ValidationError(
-                    "Buffers changed during final export inventory; retain destinations and retry drain"
-                )
+            while True:
+                snapshot = self.capture_exports("post-drain")
+                if any(
+                    preserve_regional and item["location"].lower() == "global" and item["current"] != item["before"]
+                    for item in snapshot["sources"]
+                ):
+                    raise ValidationError("A feature export remains after drain; retain destinations")
+                if not preserve_regional and any(item["current"] is not None for item in snapshot["sources"]):
+                    raise ValidationError(
+                        "Full destination drain requires every inventoried owned export to be stopped"
+                    )
+                prior_regional = {
+                    item["source_id"]: next(
+                        (change["restore"] for change in plan["changes"] if change["source_id"] == item["source_id"]),
+                        item["current"],
+                    )
+                    for item in plan["snapshot"]["sources"]
+                    if item["location"].lower() != "global"
+                }
+                if {
+                    item["source_id"]: item["current"]
+                    for item in snapshot["sources"]
+                    if item["location"].lower() != "global"
+                } != prior_regional:
+                    raise ValidationError("An untouched regional export changed during drain; retain destinations")
+                if drained():
+                    break
+                remaining = int(deadline - time.monotonic())
+                if remaining <= 0:
+                    raise ValidationError("Final drain observation deadline expired; retain destinations")
+                self.wait(drained, remaining)
             if protected_regional:
                 self.state.setdefault("cleanup_holds", {})["preserved-regional-routes"] = {
                     "since": datetime.now(UTC).isoformat(),
@@ -6361,42 +6367,46 @@ class Lab:
             (row["storage_id"].lower(), row["container"], row["blob"]): row["bytes"]
             for row in proof["regional_cutoff_bytes"]
         }
-        current = self.observe_buffers("recovery-prescale")
-        if {account["storage_id"].lower() for account in current["accounts"]} != old_accounts.keys():
-            raise ValidationError("Destinations changed after drain; retain destinations")
-        for account in current["accounts"]:
-            storage = account["storage_id"].lower()
-            before = {(row["container"], row["blob"]): row for row in old_accounts[storage]["blobs"]}
-            after = {(row["container"], row["blob"]): row for row in account["blobs"]}
-            if before.keys() - after.keys():
-                raise ValidationError("A previously drained input disappeared; retain destinations")
-            for key, row in after.items():
-                if preserved.get(buffer_source_id(row["blob"])) == storage:
-                    if row.get("acknowledged_bytes", row["cursor"]) < cutoffs.get((storage, *key), 0):
-                        raise ValidationError("A preserved regional cursor fell behind its cutoff")
-                    continue
-                prior = before.get(key)
-                if (
-                    prior is None
-                    or buffer_input(row) != buffer_input(prior)
-                    or row.get("acknowledged_bytes", row["cursor"]) != row["bytes"]
+
+        def ready() -> bool:
+            current = self.observe_buffers("recovery-prescale")
+            if {account["storage_id"].lower() for account in current["accounts"]} != old_accounts.keys():
+                raise ValidationError("Destinations changed after drain; retain destinations")
+            stable = True
+            for account in current["accounts"]:
+                storage = account["storage_id"].lower()
+                before = {(row["container"], row["blob"]): row for row in old_accounts[storage]["blobs"]}
+                after = {(row["container"], row["blob"]): row for row in account["blobs"]}
+                if before.keys() - after.keys():
+                    raise ValidationError("A previously drained input disappeared; retain destinations")
+                for key, row in after.items():
+                    if preserved.get(buffer_source_id(row["blob"])) == storage:
+                        if row.get("acknowledged_bytes", row["cursor"]) < cutoffs.get((storage, *key), 0):
+                            raise ValidationError("A preserved regional cursor fell behind its cutoff")
+                        continue
+                    prior = before.get(key)
+                    if (
+                        prior is None
+                        or buffer_input(row) != buffer_input(prior)
+                        or row.get("acknowledged_bytes", row["cursor"]) != row["bytes"]
+                    ):
+                        raise ValidationError("Global or unclassified input changed after drain; retain destinations")
+                executions = account["executions"]
+                if not account["stable_blobs"] or account["deadletter_count"] or not executions:
+                    raise ValidationError("Forwarding changed after drain; retain destinations")
+                latest = max(executions, key=lambda item: datetime.fromisoformat(item["started_at"]))
+                prior_start = max(
+                    datetime.fromisoformat(item["started_at"]) for item in old_accounts[storage]["executions"]
+                )
+                if (latest["status"] in TERMINAL and latest["status"] != "Succeeded") or (
+                    datetime.fromisoformat(latest["started_at"]) < prior_start
                 ):
-                    raise ValidationError("Global or unclassified input changed after drain; retain destinations")
-            executions = account["executions"]
-            if (
-                not account["stable_blobs"]
-                or not account["stable_executions"]
-                or account["deadletter_count"]
-                or not executions
-                or any(item["status"] not in TERMINAL for item in executions)
-            ):
-                raise ValidationError("Forwarding changed after drain; retain destinations")
-            latest = max(executions, key=lambda item: datetime.fromisoformat(item["started_at"]))
-            prior_start = max(
-                datetime.fromisoformat(item["started_at"]) for item in old_accounts[storage]["executions"]
-            )
-            if latest["status"] != "Succeeded" or datetime.fromisoformat(latest["started_at"]) < prior_start:
-                raise ValidationError("Latest forwarding execution did not succeed; retain destinations")
+                    raise ValidationError("Latest forwarding execution did not succeed; retain destinations")
+                if not account["stable_executions"] or any(item["status"] not in TERMINAL for item in executions):
+                    stable = False
+            return stable
+
+        self.wait(ready, self.config["deadlines"]["command"])
 
     def recover(self) -> None:
         if self.config["scenario"] != "recovery" or "recovery" not in self.config:

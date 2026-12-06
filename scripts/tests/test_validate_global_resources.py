@@ -3199,7 +3199,7 @@ class TestLab(unittest.TestCase):
                         "region": self.config["region"],
                         "config_id": "123456abcdef",
                         "stable_blobs": True,
-                        "stable_executions": True,
+                        "stable_executions": reads != 5,
                         "pending_bytes": sum(row["bytes"] - row["cursor"] for row in blobs),
                         "deadletter_count": 0,
                         "blobs": blobs,
@@ -3211,21 +3211,25 @@ class TestLab(unittest.TestCase):
         self.lab.observe_buffers = observe
         clock = {"now": 0}
         results = []
+        budgets = []
 
         def wait(probe, seconds):
-            for now in (0, 121, 122, 243):
+            budgets.append(seconds)
+            for now in (0, 121, 122, 243) if len(budgets) == 1 else (244,):
                 clock["now"] = now
                 results.append(probe())
 
         self.lab.wait = wait
         with patch.object(validation.time, "monotonic", side_effect=lambda: clock["now"]):
             proof = self.lab.drain_feature_buffers()
-        self.assertEqual(results, [False, False, False, True])
+        self.assertEqual(results, [False, False, False, True, True])
+        self.assertEqual(budgets, [self.config["deadlines"]["export"], self.config["deadlines"]["export"] - 243])
         self.assertEqual(proof["quiet_window_seconds"], 121)
         self.assertEqual(proof["regional_cutoff_bytes"][0]["bytes"], 101)
         self.assertGreater(proof["observation"]["accounts"][0]["pending_bytes"], 0)
         self.assertEqual(set(self.lab.state["cleanup_holds"]), {"preserved-regional-routes"})
         self.assertIn("drain-accepted", self.lab.state["evidence"])
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         self.lab.require_retained_drain(proof)
 
         def late_global_write(label, *, catalog=None):
@@ -3236,6 +3240,61 @@ class TestLab(unittest.TestCase):
         self.lab.observe_buffers = late_global_write
         with self.assertRaisesRegex(validation.ValidationError, "input changed after drain"):
             self.lab.require_retained_drain(proof)
+
+        reads = 0
+        clock["now"] = 0
+        budgets.clear()
+        self.lab.config["deadlines"]["export"] = 243
+        self.lab.observe_buffers = observe
+        self.lab.wait = wait
+        with (
+            patch.object(validation.time, "monotonic", side_effect=lambda: clock["now"]),
+            self.assertRaisesRegex(validation.ValidationError, "Final drain observation deadline expired"),
+        ):
+            self.lab.drain_feature_buffers()
+        self.assertEqual(budgets, [243])
+        self.assertIn("export-drain", self.lab.state["cleanup_holds"])
+        self.assertNotIn("drain-accepted", self.lab.state["evidence"])
+
+    def test_retained_drain_waits_for_running_forwarder_but_rejects_input_and_failure_changes(self):
+        account = {
+            "storage_id": "/owned/storage",
+            "blobs": [{"container": "input", "blob": "data.json", "bytes": 12, "cursor": 12, "etag": "unchanged"}],
+            "executions": [{"status": "Succeeded", "started_at": "2026-12-04T00:00:00+00:00"}],
+            "stable_blobs": True,
+            "stable_executions": True,
+            "deadletter_count": 0,
+        }
+        proof = {"observation": {"accounts": [account]}, "preserved_regional_routes": [], "regional_cutoff_bytes": []}
+        self.lab.state["evidence"]["drain-accepted"] = copy.deepcopy(proof)
+        busy = copy.deepcopy(account)
+        busy["stable_executions"] = False
+        busy["executions"] = [{"status": "Running", "started_at": "2026-12-04T00:01:00+00:00"}]
+        finished = copy.deepcopy(busy)
+        finished["stable_executions"] = True
+        finished["executions"][0]["status"] = "Succeeded"
+        self.lab.observe_buffers = Mock(side_effect=[{"accounts": [busy]}, {"accounts": [finished]}])
+
+        def wait(probe, seconds):
+            self.assertEqual(seconds, self.config["deadlines"]["command"])
+            self.assertFalse(probe())
+            self.assertTrue(probe())
+
+        self.lab.wait = wait
+        self.lab.require_retained_drain(proof)
+        for change in (
+            lambda a: a["blobs"][0].update(etag="changed"),
+            lambda a: a["blobs"][0].update(cursor=11),
+            lambda a: a.update(deadletter_count=1),
+            lambda a: a.update(stable_blobs=False),
+            lambda a: a["executions"][0].update(status="Failed"),
+        ):
+            with self.subTest(change=change):
+                bad = copy.deepcopy(finished)
+                change(bad)
+                self.lab.observe_buffers = Mock(return_value={"accounts": [bad]})
+                with self.assertRaises(validation.ValidationError):
+                    self.lab.require_retained_drain(proof)
 
     def test_drain_never_treats_disappearing_or_regressing_data_as_acknowledged(self):
         (_, source), _, snapshot = self.export_stop_fixture()
