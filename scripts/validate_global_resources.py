@@ -1199,6 +1199,8 @@ class Lab:
                 str(fixture_zip),
                 "--type",
                 "zip",
+                "--track-status",
+                "false",
             ],
         )
         self.mutate(

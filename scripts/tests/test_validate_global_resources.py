@@ -103,6 +103,46 @@ class TestLab(unittest.TestCase):
         self.azure = FakeAzure(self.config)
         self.lab = validation.Lab(self.root, self.config, self.azure)
 
+    def test_origin_deployment_uses_package_completion_and_fixture_health(self):
+        class HealthObserved(Exception):
+            pass
+
+        self.lab.config["mode"] = "caj"
+        groups = [
+            self.lab.rg(sub, group)
+            for sub, group in zip((self.lab.sub_a, self.lab.sub_b), self.lab.config["fixture_groups"], strict=True)
+        ]
+        name = "lfoval" + self.lab.run_id
+        app = groups[0] + "/providers/Microsoft.Web/sites/" + name
+        for healthy in (True, False):
+            with self.subTest(healthy=healthy):
+                self.lab.create_group = Mock(side_effect=groups)
+                self.lab.create = Mock(side_effect=[{}, {"defaultHostName": "fixture.azurewebsites.net"}])
+                self.lab.tag = Mock()
+                self.lab.mutate = Mock()
+                self.lab.http = Mock(return_value=healthy)
+
+                def observe_health(predicate, deadline):
+                    if not predicate():
+                        raise validation.ValidationError("Fixture health not ready")
+                    raise HealthObserved
+
+                self.lab.wait = Mock(side_effect=observe_health)
+                with self.assertRaises(HealthObserved if healthy else validation.ValidationError):
+                    self.lab.fixtures()
+                deployment = next(call for call in self.lab.mutate.call_args_list if call.args[0] == "deploy origin")
+                self.assertEqual(deployment.args[1], app)
+                argv = deployment.args[2]
+                self.assertEqual(argv[argv.index("--track-status") + 1], "false")
+                self.assertEqual(argv[argv.index("--src-path") + 1], str(self.root / "origin.zip"))
+                with zipfile.ZipFile(self.root / "origin.zip") as archive:
+                    self.assertEqual(
+                        archive.read("server.js"),
+                        (Path(validation.__file__).parent / "global_resource_fixtures/server.js").read_bytes(),
+                    )
+                self.lab.http.assert_called_once_with("fixture.azurewebsites.net", "/health")
+                self.assertEqual(self.lab.create.call_count, 2)
+
     def qa_fixture(self):
         self.lab.context = Mock()
         phase = self.lab.config["candidate"]
