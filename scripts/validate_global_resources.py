@@ -67,6 +67,18 @@ def file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def buffer_input(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in row.items()
+        if key not in {"cursor", "cursor_present", "acknowledged_bytes", "acknowledgement_evidence"}
+    }
+
+
+def buffer_acknowledgement_key(storage: str, row: dict[str, Any]) -> str:
+    return digest([storage.lower(), {key: row[key] for key in ("container", "blob", "bytes", "etag", "last_modified")}])
+
+
 def registry_manifest_digest(reference: str) -> str:
     host, repository = reference.split("/", 1)
     repository, tag = repository.rsplit(":", 1)
@@ -3640,6 +3652,29 @@ class Lab:
             },
         )
 
+    def remember_buffer_acknowledgements(self, observation: dict[str, Any], label: str) -> None:
+        for account in observation.get("accounts", []):
+            if account.get("stable_blobs") is not True:
+                continue
+            for row in account["blobs"]:
+                if (
+                    row["cursor"] != row["bytes"]
+                    or not row["bytes"]
+                    or not all(row.get(key) for key in ("etag", "last_modified"))
+                ):
+                    continue
+                key = buffer_acknowledgement_key(account["storage_id"], row)
+                self.state["buffer_acknowledgements"].setdefault(
+                    key,
+                    {
+                        "storage_id": account["storage_id"],
+                        "input": buffer_input(row),
+                        "cursor": row["cursor"],
+                        "observed_at": observation["observed_at"],
+                        "observation": label,
+                    },
+                )
+
     def observe_buffers(self, label: str, *, catalog: dict[str, Any] | None = None) -> dict[str, Any]:
         """Observe all forwarder input bytes and persisted acknowledgements, without deleting anything."""
         constants = (Path(__file__).resolve().parents[1] / "forwarder/internal/storage/constants.go").read_text()
@@ -3647,6 +3682,17 @@ class Lab:
         if declaration is None:
             raise ValidationError("Cannot derive the forwarder's ignored containers")
         ignored = set(json.loads("[" + declaration[1] + "]"))
+        blobs_source = (Path(__file__).resolve().parents[1] / "forwarder/internal/storage/blobs.go").read_text()
+        lookback = re.search(r"const LookBackPeriod = -(\d+) \* time.Hour", blobs_source)
+        if lookback is None or "return b.CreationTime.After(now.Add(LookBackPeriod))" not in blobs_source:
+            raise ValidationError("Cannot derive the forwarder's creation-time cursor expiry")
+        lookback_seconds = int(lookback[1]) * 3600
+        if "buffer_acknowledgements" not in self.state:
+            self.state["buffer_acknowledgements"] = {}
+            # Preserve complete native observations before a resumed drain reuses its snapshot labels.
+            for key, observation in self.state["evidence"].items():
+                if key.startswith("buffers-"):
+                    self.remember_buffer_acknowledgements(observation, key)
         accounts = []
         for sub, regions in (self.cache("assignments.json") if catalog is None else catalog).items():
             if sub not in self.config["subscriptions"]:
@@ -3703,16 +3749,20 @@ class Lab:
                                         props.get("lastModified"),
                                         props.get("etag"),
                                     )
+                                    created = props.get("creationTime")
                                     if (
                                         type(size) is not int
                                         or size < 0
                                         or not isinstance(modified, str)
                                         or not isinstance(etag, str)
                                         or not etag
+                                        or not isinstance(created, str)
                                     ):
                                         raise ValidationError("Incomplete buffer blob metadata")
                                     if datetime.fromisoformat(modified.replace("Z", "+00:00")).tzinfo is None:
                                         raise ValidationError("Buffer write timestamp lacks a timezone")
+                                    if datetime.fromisoformat(created.replace("Z", "+00:00")).tzinfo is None:
+                                        raise ValidationError("Buffer creation timestamp lacks a timezone")
                                     rows.append(
                                         {
                                             "container": container["name"],
@@ -3720,6 +3770,7 @@ class Lab:
                                             "bytes": size,
                                             "last_modified": modified,
                                             "etag": etag,
+                                            "created_at": created,
                                         }
                                     )
                             return sorted(rows, key=lambda entry: (entry["container"], entry["blob"]))
@@ -3774,10 +3825,28 @@ class Lab:
                             raise ValidationError("Invalid persisted cursor or dead-letter state")
                         after = inventory(common)
                         after_executions = self.job_executions(job_id)
+                    stable_blobs = before == after
                     for row in after:
-                        row["cursor"] = cursors.get(row["container"] + "/" + row["blob"], 0)
+                        cursor_key = row["container"] + "/" + row["blob"]
+                        row["cursor"] = cursors.get(cursor_key, 0)
+                        row["cursor_present"] = cursor_key in cursors
                         if row["cursor"] > row["bytes"]:
                             raise ValidationError("Forwarder cursor exceeds the actual blob length")
+                        row["acknowledged_bytes"] = row["cursor"]
+                        prior = self.state["buffer_acknowledgements"].get(buffer_acknowledgement_key(storage_id, row))
+                        created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+                        if (
+                            stable_blobs
+                            and not row["cursor_present"]
+                            and (datetime.now(UTC) - created).total_seconds() >= lookback_seconds
+                            and prior is not None
+                            and prior["input"].get("created_at", row["created_at"]) == row["created_at"]
+                        ):
+                            row["acknowledged_bytes"] = prior["cursor"]
+                            row["acknowledgement_evidence"] = {
+                                "sha256": digest(prior),
+                                "reason": "Previously fully acknowledged unchanged input; cursor absent beyond forwarder lookback",
+                            }
                     executions = [
                         {
                             "name": item["name"],
@@ -3794,11 +3863,10 @@ class Lab:
                             "storage_id": storage["id"],
                             "job_id": job["id"],
                             "observed_at": datetime.now(UTC).isoformat(),
-                            "stable_blobs": before
-                            == [{key: value for key, value in row.items() if key != "cursor"} for row in after],
+                            "stable_blobs": stable_blobs,
                             "stable_executions": before_executions == after_executions,
                             "executions": executions,
-                            "pending_bytes": sum(row["bytes"] - row["cursor"] for row in after),
+                            "pending_bytes": sum(row["bytes"] - row["acknowledged_bytes"] for row in after),
                             "deadletter_count": len(deadletters or []),
                             "blobs": after,
                         }
@@ -3810,6 +3878,7 @@ class Lab:
             "accounts": accounts,
             "scope": "current visible buffers; not a delayed-write or lossless-drain claim",
         }
+        self.remember_buffer_acknowledgements(observation, "buffers-" + label)
         self.evidence("buffers-" + label, observation)
         return observation
 
@@ -5540,9 +5609,10 @@ class Lab:
                     raise ValidationError("A previously observed buffer disappeared during drain; retain destinations")
                 for key, row in current.items():
                     prior = seen.get(key)
-                    if prior and (row["bytes"] < prior["bytes"] or row["cursor"] < prior["cursor"]):
+                    acknowledged = row.get("acknowledged_bytes", row["cursor"])
+                    if prior and (row["bytes"] < prior["bytes"] or acknowledged < prior["cursor"]):
                         raise ValidationError("Buffer length or cursor regressed during drain; retain destinations")
-                    seen[key] = {"bytes": row["bytes"], "cursor": row["cursor"]}
+                    seen[key] = {"bytes": row["bytes"], "cursor": acknowledged}
                     if preserved(key) and key not in regional_cutoffs:
                         regional_cutoffs[key] = row["bytes"] if count == 1 else 0
                 signature = digest(
@@ -5550,7 +5620,7 @@ class Lab:
                         {
                             "storage_id": account["storage_id"],
                             "blobs": [
-                                {key: value for key, value in row.items() if key != "cursor"}
+                                buffer_input(row)
                                 for row in account["blobs"]
                                 if not preserved((account["storage_id"].lower(), row["container"], row["blob"]))
                             ],
@@ -5580,7 +5650,7 @@ class Lab:
                         not account["stable_blobs"]
                         or not account["stable_executions"]
                         or any(
-                            row["cursor"] < regional_cutoffs.get(key, row["bytes"])
+                            row.get("acknowledged_bytes", row["cursor"]) < regional_cutoffs.get(key, row["bytes"])
                             for key, row in current.items()
                             if key[0] == account["storage_id"].lower()
                         )
@@ -5629,7 +5699,7 @@ class Lab:
                 if (
                     len(matching) != 1
                     or matching[0]["bytes"] != delayed["bytes"]
-                    or matching[0]["cursor"] != delayed["bytes"]
+                    or matching[0].get("acknowledged_bytes", matching[0]["cursor"]) != delayed["bytes"]
                 ):
                     return False
                 final = {
@@ -6302,15 +6372,14 @@ class Lab:
                 raise ValidationError("A previously drained input disappeared; retain destinations")
             for key, row in after.items():
                 if preserved.get(buffer_source_id(row["blob"])) == storage:
-                    if row["cursor"] < cutoffs.get((storage, *key), 0):
+                    if row.get("acknowledged_bytes", row["cursor"]) < cutoffs.get((storage, *key), 0):
                         raise ValidationError("A preserved regional cursor fell behind its cutoff")
                     continue
                 prior = before.get(key)
                 if (
                     prior is None
-                    or {key: value for key, value in row.items() if key != "cursor"}
-                    != {key: value for key, value in prior.items() if key != "cursor"}
-                    or row["cursor"] != row["bytes"]
+                    or buffer_input(row) != buffer_input(prior)
+                    or row.get("acknowledged_bytes", row["cursor"]) != row["bytes"]
                 ):
                     raise ValidationError("Global or unclassified input changed after drain; retain destinations")
             executions = account["executions"]

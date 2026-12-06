@@ -2810,6 +2810,7 @@ class TestLab(unittest.TestCase):
                         "properties": {
                             "contentLength": size,
                             "lastModified": "2026-12-04T00:01:00+00:00",
+                            "creationTime": "2026-12-04T00:00:00+00:00",
                             "etag": str(size),
                         },
                     }
@@ -2844,6 +2845,92 @@ class TestLab(unittest.TestCase):
         with self.assertRaisesRegex(validation.ValidationError, "cursor exceeds"):
             self.lab.observe_buffers("invalid-cursor")
         self.assertNotIn("buffers-invalid-cursor", self.lab.state["evidence"])
+
+    def test_expired_missing_cursor_requires_a_complete_unchanged_native_acknowledgement(self):
+        config_id = "123456abcdef"
+        storage = (
+            self.lab.rg(self.lab.sub_a, self.config["control_plane_group"])
+            + "/providers/Microsoft.Storage/storageAccounts/ddlogstorage"
+            + config_id
+        )
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_a: {self.config["region"]: {"configurations": {config_id: "container_app"}}}}
+        )
+        self.lab.storage_auth = Mock(return_value=contextlib.nullcontext())
+        self.lab.job_executions = Mock(return_value=[])
+        original = {
+            "container": "output",
+            "blob": "data.json",
+            "bytes": 12,
+            "cursor": 12,
+            "etag": "same-input",
+            "last_modified": "2026-12-04T00:01:00+00:00",
+            "created_at": "2026-12-04T00:00:00+00:00",
+        }
+        props = {}
+        persisted = {}
+
+        def az(args):
+            if args[:2] == ["resource", "show"]:
+                return {"id": args[-1], "location": self.config["region"]}
+            if args[:3] == ["storage", "container", "list"]:
+                return [{"name": "output"}]
+            if args[:3] == ["storage", "blob", "list"]:
+                return [{"name": "data.json", "properties": props}]
+            if args[:3] == ["storage", "blob", "exists"]:
+                return {"exists": True}
+            if args[:3] == ["storage", "blob", "download"]:
+                name = args[args.index("--name") + 1]
+                Path(args[args.index("--file") + 1]).write_text(json.dumps(persisted if name == "cursors.json" else []))
+                return None
+            self.fail(str(args))
+
+        self.lab.az = az
+        cases = [
+            ({}, {}, {}, 0),
+            ({"created_at": None}, {}, {}, 0),
+            ({}, {}, {"output/data.json": 0}, 12),
+            ({}, {}, {"output/data.json": 4}, 8),
+            ({"cursor": 5}, {}, {}, 12),
+            ({}, {"etag": "replacement"}, {}, 12),
+            ({}, {"contentLength": 13}, {}, 13),
+            ({}, {"lastModified": "2026-12-04T00:02:00+00:00"}, {}, 12),
+            ({}, {"creationTime": "2026-12-04T00:30:00+00:00"}, {}, 12),
+            ({}, {"creationTime": "2026-12-04T02:00:01+00:00"}, {}, 12),
+        ]
+        clock = Mock(wraps=validation.datetime)
+        clock.now.return_value = validation.datetime.fromisoformat("2026-12-04T04:00:00+00:00")
+        for prior_changes, changes, persisted, pending in cases:
+            with self.subTest(prior=prior_changes, current=changes, cursor=persisted):
+                self.lab.state.pop("buffer_acknowledgements", None)
+                prior_row = {**original, **prior_changes}
+                if prior_row.get("created_at") is None:
+                    prior_row.pop("created_at", None)
+                self.lab.state["evidence"] = {
+                    "buffers-earlier": {
+                        "observed_at": "2026-12-04T00:02:00+00:00",
+                        "accounts": [{"storage_id": storage, "stable_blobs": True, "blobs": [prior_row]}],
+                    }
+                }
+                props = {
+                    "contentLength": 12,
+                    "etag": "same-input",
+                    "lastModified": original["last_modified"],
+                    "creationTime": original["created_at"],
+                    **changes,
+                }
+                with patch.object(validation, "datetime", clock):
+                    row = self.lab.observe_buffers("resumed")["accounts"][0]
+                self.assertEqual(row["pending_bytes"], pending)
+                self.assertEqual(row["blobs"][0]["cursor_present"], "output/data.json" in persisted)
+                if pending == 0:
+                    self.assertEqual(row["blobs"][0]["cursor"], 0)
+                    proof = next(iter(self.lab.state["buffer_acknowledgements"].values()))
+                    self.assertEqual(row["blobs"][0]["acknowledgement_evidence"]["sha256"], validation.digest(proof))
+                    self.lab.state = json.loads(self.lab.path.read_text())
+                    self.lab.state["evidence"].pop("buffers-earlier")
+                    with patch.object(validation, "datetime", clock):
+                        self.assertEqual(self.lab.observe_buffers("reloaded")["accounts"][0]["pending_bytes"], 0)
 
     def test_buffer_observation_refuses_unmonitored_cache_entries_before_reads(self):
         self.lab.cache = Mock(return_value={"unmonitored": {}})
@@ -3079,6 +3166,13 @@ class TestLab(unittest.TestCase):
             nonlocal reads
             reads += 1
             row = {"container": "insights-logs-real", "blob": "input.json", "bytes": 10, "cursor": 10, "etag": "a"}
+            if reads >= 4:
+                row.update(
+                    cursor=0,
+                    cursor_present=False,
+                    acknowledged_bytes=10,
+                    acknowledgement_evidence={"sha256": "native-complete-input"},
+                )
             regional_row = {
                 "container": "insights-logs-regional",
                 "blob": "resourceId=" + regional.upper() + "/y=2026/m=12/d=04/h=00/m=00/PT1H.json",
