@@ -1024,6 +1024,7 @@ class TestLab(unittest.TestCase):
         for code, expected in (
             ("RoleAssignmentNotFound", "not-found"),
             ("ResourceGroupNotFound", "not-found"),
+            ("ParentResourceNotFound", "not-found"),
             ("UnknownError", "command-error"),
             ("AuthorizationFailed", "forbidden"),
         ):
@@ -1039,6 +1040,41 @@ class TestLab(unittest.TestCase):
                 ):
                     validation.Azure(10)(["rest", "--method", "get"])
                 self.assertEqual(failure.exception.category, expected)
+
+    def test_residual_scan_accepts_known_absent_parent_and_preserves_other_settings(self):
+        self.lab.state.update(root_deployment="root", control_plane_id="abc123", setting_name="owned-setting")
+        self.lab.state["evidence"]["preflight"] = {
+            "inventories": {sub: {"grants": [], "roles": []} for sub in self.config["subscriptions"]}
+        }
+        storage = self.lab.rg(self.lab.sub_a, "unrelated") + "/providers/Microsoft.Storage/storageAccounts/gone"
+        child = storage + "/tableServices/default"
+        sentinel = self.lab.rg(self.lab.sub_a, "unrelated") + "/providers/Microsoft.Web/sites/sentinel"
+        self.lab.source_inventory = Mock(
+            side_effect=lambda sub: {child: {"id": child}, sentinel: {"id": sentinel}} if sub == self.lab.sub_a else {}
+        )
+
+        def az(args):
+            if args[:2] == ["role", "assignment"] or args[:2] == ["role", "definition"]:
+                return []
+            if args[:3] == ["monitor", "diagnostic-settings", "list"]:
+                if args[-1] == child:
+                    process = Mock(returncode=3)
+                    process.communicate.return_value = (
+                        "",
+                        "ERROR: (ParentResourceNotFound) Failed to perform 'read' because the parent was not found.\n",
+                    )
+                    with patch.object(subprocess, "Popen", return_value=process):
+                        return validation.Azure(10)(args)
+                return [{"name": "other-setting"}]
+            self.fail(str(args))
+
+        self.lab.az = Mock(side_effect=az)
+        self.assertEqual(self.lab.audit_residuals(), [])
+        scan = self.lab.state["evidence"]["independent-residual-scan"]
+        self.assertTrue(scan["complete"])
+        self.assertEqual(scan["sources_scanned"], 1)
+        self.assertEqual(scan["owned_residual_count"], 0)
+        self.assertEqual(self.lab.state["operations"], [])
 
     def test_removing_final_filter_tag_accepts_null_tags(self):
         target = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.Network/trafficManagerProfiles/profile"

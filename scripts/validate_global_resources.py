@@ -295,6 +295,7 @@ class Azure:
             absent_codes = {
                 "ResourceNotFound",
                 "ResourceGroupNotFound",
+                "ParentResourceNotFound",
                 "DeploymentNotFound",
                 "RoleAssignmentNotFound",
                 "RoleDefinitionDoesNotExist",
@@ -305,7 +306,7 @@ class Azure:
                 else "not-found"
                 if rest_code in absent_codes
                 or re.search(
-                    r"\((?:ResourceNotFound|ResourceGroupNotFound|DeploymentNotFound|RoleAssignmentNotFound|RoleDefinitionDoesNotExist)\)",
+                    r"\((?:ResourceNotFound|ResourceGroupNotFound|ParentResourceNotFound|DeploymentNotFound|RoleAssignmentNotFound|RoleDefinitionDoesNotExist)\)",
                     stderr,
                 )
                 else "command-error"
