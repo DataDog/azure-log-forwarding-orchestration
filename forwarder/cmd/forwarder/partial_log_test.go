@@ -47,8 +47,8 @@ import (
 // green while documenting the gap. They become live assertions as soon as the cursor behavior is fixed.
 
 const (
-	partialLogResourceId   = "/subscriptions/0B62A232-B8DB-4380-9DA6-640F7272ED6D/resourceGroups/RG/providers/Microsoft.Network/applicationGateways/AGW1"
-	partialLogBlobName     = "resourceId=/SUBSCRIPTIONS/0B62A232-B8DB-4380-9DA6-640F7272ED6D/RESOURCEGROUPS/RG/PROVIDERS/MICROSOFT.NETWORK/APPLICATIONGATEWAYS/AGW1/y=2026/m=12/d=07/h=15/m=00/PT1H.json"
+	partialLogResourceId  = "/subscriptions/0B62A232-B8DB-4380-9DA6-640F7272ED6D/resourceGroups/RG/providers/Microsoft.Network/applicationGateways/AGW1"
+	partialLogBlobName    = "resourceId=/SUBSCRIPTIONS/0B62A232-B8DB-4380-9DA6-640F7272ED6D/RESOURCEGROUPS/RG/PROVIDERS/MICROSOFT.NETWORK/APPLICATIONGATEWAYS/AGW1/y=2026/m=12/d=07/h=15/m=00/PT1H.json"
 	partialLogContainer   = "insights-logs-applicationgatewayaccesslog"
 	partialLogLastModifed = "2026-12-07T15:59:00Z"
 )
