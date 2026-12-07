@@ -30,8 +30,8 @@ go test -race ./...
 
 Report the regression test's failure before the fix, its success after the fix, and the broader test results in the PR. State any checks you could not run and why.
 
-## Learn from PRs #599 and #602
+## Fix parsing failures at the source
 
-[PR #599](https://github.com/DataDog/azure-log-forwarding-orchestration/pull/599) added a fallback that forwarded unparseable log lines. [PR #602](https://github.com/DataDog/azure-log-forwarding-orchestration/pull/602) reverted that change over concerns about partial logs.
+A parse failure can indicate an unsupported format, a decoder bug, or an incomplete record. Forwarding raw input or partially decoded fields can hide the failure and lose log content or metadata.
 
-The correct approach for that issue is to add a failing test with the specific unparseable log, then fix parsing until the test passes without regressions. Do not restore the fallback as a fix for lost logs.
+Reproduce the failure with a sanitized fixture and a failing test, then fix parsing or framing until the complete record parses correctly. Keep existing regression tests green and preserve error and retry behavior for records that remain incomplete or unsupported.
