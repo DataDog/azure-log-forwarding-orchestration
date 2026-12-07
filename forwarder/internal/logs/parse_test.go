@@ -10,8 +10,10 @@ import (
 	_ "embed"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	// 3p
 	"github.com/stretchr/testify/assert"
@@ -532,4 +534,249 @@ func TestParseContainerAppLogs(t *testing.T) {
 	assert.Equal(t, 3, got)
 	// Two console records get per-app resource_id; the system record (no ContainerAppName) gets none.
 	assert.ElementsMatch(t, []string{rundeckResourceId, workerResourceId}, resourceIdTags)
+}
+
+func TestParseUnparseableLogs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		agwResourceId = "/subscriptions/0B62A232-B8DB-4380-9DA6-640F7272ED6D/resourceGroups/RG/providers/Microsoft.Network/applicationGateways/AGW1"
+		agwContainer  = "insights-logs-applicationgatewayaccesslog"
+	)
+	validLog := func(second int, status int) string {
+		return `{"time":"2026-12-02T15:00:0` + strconv.Itoa(second) + `Z","resourceId":"` + agwResourceId + `","category":"ApplicationGatewayAccessLog","properties":{"httpStatus":` + strconv.Itoa(status) + `}}`
+	}
+	// Azure writes properties as an unquoted base64 value when a request has invalid UTF-8.
+	unquotedPropertiesLog := `{"time":"2026-12-02T15:00:05Z","resourceId":"` + agwResourceId + `","category":"ApplicationGatewayAccessLog","properties":eyJodHRwU3RhdHVzIjo1MDB9}`
+	wholeLineBase64 := "eyJ0aW1lIjoiMjAyNi0xMi0wMlQxNTowMDowM1oifQ=="
+
+	t.Run("keeps parsing past lines that are not valid JSON and forwards them", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		lines := []string{validLog(1, 200), unquotedPropertiesLog, validLog(2, 200), wholeLineBase64, validLog(3, 200)}
+		data := []byte(strings.Join(lines, "\n") + "\n")
+		blob := newBlob(agwResourceId, agwContainer)
+		blob.LastModified = time.Date(2026, 12, 2, 15, 59, 0, 0, time.UTC)
+
+		// WHEN
+		parsedLogsIter, totalBytes, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), blob, MockScrubber(t, data))
+		require.NoError(t, err)
+
+		var got []*logs.Log
+		for parsedLog := range parsedLogsIter {
+			require.NoError(t, parsedLog.Err)
+			got = append(got, parsedLog.ParsedLog)
+		}
+
+		// THEN
+		require.Len(t, got, len(lines))
+		assert.Equal(t, len(data), *totalBytes)
+		for i, line := range lines {
+			assert.Equal(t, line, string(got[i].Content))
+			assert.Equal(t, int64(len(line)), got[i].RawByteSize)
+			assert.Equal(t, int64(len(line)+1), got[i].ScrubbedByteSize)
+		}
+
+		// The unparseable line keeps its own timestamp, and the resource comes from the blob name.
+		unquoted := got[1]
+		assert.Equal(t, time.Date(2026, 12, 2, 15, 0, 5, 0, time.UTC), unquoted.Time)
+		assert.NotEmpty(t, unquoted.ResourceId)
+		assert.Equal(t, "Informational", unquoted.Level)
+
+		// A whole-line base64 record has no timestamp to read, so it falls back to the blob's last modified time.
+		wholeLine := got[3]
+		assert.True(t, wholeLine.Time.Equal(blob.LastModified))
+		assert.NotEmpty(t, wholeLine.ResourceId)
+	})
+
+	t.Run("still reports a truncated final line as an incomplete log file", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		data := []byte(validLog(1, 200) + "\n" + `{"time":"2026-12-02T15:00:05Z",`)
+
+		// WHEN
+		parsedLogsIter, _, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), newBlob(agwResourceId, agwContainer), MockScrubber(t, data))
+		require.NoError(t, err)
+
+		var got int
+		var parseErr error
+		for parsedLog := range parsedLogsIter {
+			if parsedLog.Err != nil {
+				parseErr = parsedLog.Err
+				break
+			}
+			got++
+		}
+
+		// THEN
+		assert.Equal(t, 1, got)
+		assert.ErrorIs(t, parseErr, logs.ErrIncompleteLogFile)
+	})
+
+	// Up to Go 1.26 a cut inside a number, escape or literal is reported as an invalid character at the end of the
+	// input rather than "unexpected end of JSON input"; both are truncation.
+	for _, cut := range []string{`{"n":-`, `{"n":1e+`, `{"s":"\u00`, `{"s":"\`, `{"b":tr`, `{"a":1,`, `{"a":1` + "\r"} {
+		t.Run("reports a line cut off at "+strconv.Quote(cut)+" as an incomplete log file", func(t *testing.T) {
+			t.Parallel()
+			// GIVEN
+			data := []byte(validLog(1, 200) + "\n" + cut)
+
+			// WHEN
+			parsedLogsIter, _, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), newBlob(agwResourceId, agwContainer), MockScrubber(t, data))
+			require.NoError(t, err)
+
+			var got int
+			var parseErr error
+			for parsedLog := range parsedLogsIter {
+				if parsedLog.Err != nil {
+					parseErr = parsedLog.Err
+					break
+				}
+				got++
+			}
+
+			// THEN
+			assert.Equal(t, 1, got)
+			assert.ErrorIs(t, parseErr, logs.ErrIncompleteLogFile)
+		})
+	}
+
+	t.Run("forwards a line whose last character is invalid rather than missing", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		data := []byte(validLog(1, 200) + "\n" + `{"time":"2026-12-02T15:00:05Z","properties":x`)
+
+		// WHEN
+		parsedLogsIter, _, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), newBlob(agwResourceId, agwContainer), MockScrubber(t, data))
+		require.NoError(t, err)
+
+		var got int
+		for parsedLog := range parsedLogsIter {
+			require.NoError(t, parsedLog.Err)
+			got++
+		}
+
+		// THEN
+		assert.Equal(t, 2, got)
+	})
+}
+
+func TestParseUnparseableLogEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	const (
+		agwResourceId = "/subscriptions/0B62A232-B8DB-4380-9DA6-640F7272ED6D/resourceGroups/RG/providers/Microsoft.Network/applicationGateways/AGW1"
+		agwContainer  = "insights-logs-applicationgatewayaccesslog"
+		agwPrefix     = `{"time":"2026-12-02T15:00:00Z","resourceId":"` + agwResourceId + `","category":"ApplicationGatewayAccessLog"`
+	)
+	blobLastModified := time.Date(2026, 12, 2, 15, 59, 0, 0, time.UTC)
+	validLine := agwPrefix + `,"properties":{"httpStatus":200}}`
+	// Azure writes properties as an unquoted base64 value when a request has invalid UTF-8.
+	unquotedPropertiesLine := agwPrefix + `,"properties":eyJodHRwU3RhdHVzIjo1MDB9}`
+
+	parse := func(t *testing.T, lines []string, scrubber logs.Scrubber) (parsedLogs []*logs.Log, totalBytes int, dataLength int) {
+		t.Helper()
+		data := []byte(strings.Join(lines, "\n") + "\n")
+		blob := newBlob(agwResourceId, agwContainer)
+		blob.LastModified = blobLastModified
+		if scrubber == nil {
+			scrubber = MockScrubber(t, data)
+		}
+
+		parsedLogsIter, totalBytesPtr, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), blob, scrubber)
+		require.NoError(t, err)
+		for parsedLog := range parsedLogsIter {
+			require.NoError(t, parsedLog.Err)
+			parsedLogs = append(parsedLogs, parsedLog.ParsedLog)
+		}
+		return parsedLogs, *totalBytesPtr, len(data)
+	}
+
+	t.Run("keeps the fields that decoded when a field has an unexpected type", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		// category is a string, so a number is a type error. Decoding carries on with the fields after it.
+		wrongCategoryType := `{"time":"2026-12-02T15:00:00Z","category":5,"level":"Error","resourceId":"` + agwResourceId + `"}`
+
+		// WHEN
+		got, totalBytes, dataLength := parse(t, []string{wrongCategoryType}, nil)
+
+		// THEN
+		require.Len(t, got, 1)
+		assert.Equal(t, dataLength, totalBytes)
+		assert.Equal(t, wrongCategoryType, string(got[0].Content))
+		assert.Equal(t, time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC), got[0].Time)
+		assert.Equal(t, "Error", got[0].Level)
+		assert.Equal(t, "", got[0].Category)
+	})
+
+	t.Run("forwards a line whose timestamp cannot be parsed with the blob's time", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		timeWithoutZone := `{"time":"2026-12-02T15:00:02.1234567","category":"ApplicationGatewayAccessLog","level":"Error"}`
+
+		// WHEN
+		got, totalBytes, dataLength := parse(t, []string{timeWithoutZone}, nil)
+
+		// THEN
+		// Which of the fields after the time are kept depends on the Go version, since decoding stops at a failing
+		// custom unmarshaler up to Go 1.26, so only the time and content are checked.
+		require.Len(t, got, 1)
+		assert.Equal(t, dataLength, totalBytes)
+		assert.Equal(t, timeWithoutZone, string(got[0].Content))
+		assert.True(t, got[0].Time.Equal(blobLastModified))
+	})
+
+	t.Run("skips blank lines without stopping", func(t *testing.T) {
+		t.Parallel()
+		// WHEN
+		got, totalBytes, dataLength := parse(t, []string{validLine, "", "   ", validLine}, nil)
+
+		// THEN
+		assert.Len(t, got, 2)
+		assert.Equal(t, dataLength, totalBytes, "blank lines still count towards the cursor")
+	})
+
+	t.Run("scrubs lines that are not valid JSON", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		scrubber := logs.NewPiiScrubber(map[string]logs.ScrubberRuleConfig{
+			"base64": {Pattern: `eyJ[A-Za-z0-9]+`, Replacement: "[REDACTED]"},
+		})
+
+		// WHEN
+		got, _, _ := parse(t, []string{unquotedPropertiesLine}, scrubber)
+
+		// THEN
+		require.Len(t, got, 1)
+		assert.Contains(t, string(got[0].Content), `"properties":[REDACTED]}`)
+		assert.NotContains(t, string(got[0].Content), "eyJ")
+		assert.Equal(t, int64(len(got[0].Content)+1), got[0].ScrubbedByteSize)
+		assert.Equal(t, int64(len(unquotedPropertiesLine)), got[0].RawByteSize)
+	})
+
+	t.Run("only trusts a time that is the first key", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		timeNotFirst := `{"properties":eyJ,"time":"2020-01-01T00:00:00Z"}`
+
+		// WHEN
+		got, _, _ := parse(t, []string{timeNotFirst}, nil)
+
+		// THEN
+		require.Len(t, got, 1)
+		assert.True(t, got[0].Time.Equal(blobLastModified))
+	})
+
+	t.Run("applies the age check to the timestamp read from the line", func(t *testing.T) {
+		t.Parallel()
+		// WHEN
+		got, _, _ := parse(t, []string{unquotedPropertiesLine}, nil)
+		require.Len(t, got, 1)
+		logger, _ := MockLogger()
+
+		// THEN
+		assert.True(t, got[0].Validate(func() time.Time { return time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC) }, logger))
+		assert.False(t, got[0].Validate(func() time.Time { return time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC) }, logger))
+	})
 }
