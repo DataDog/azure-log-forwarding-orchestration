@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -141,16 +140,25 @@ func isTruncatedJSON(err error, logBytes []byte) bool {
 		syntaxErr.Offset >= int64(len(bytes.TrimRight(logBytes, " \t\r\n")))
 }
 
-// salvageTimePattern only matches a `time` that is the first key, so a nested `time` is never picked up.
-var salvageTimePattern = regexp.MustCompile(`^\s*\{\s*"time"\s*:\s*"([^"\\]*)"`)
-
-// salvageAzureLog reads the timestamp from a line that is not valid JSON. If it is missing or unparseable the
-// time is left zero, and NewLog falls back to the blob's last modified time. The resource ID comes from the
-// blob name, which is the same resource.
+// salvageAzureLog reads the timestamp from a line that is not valid JSON. Only a `time` that is the first key is
+// used, so a nested `time` is never picked up. If it is missing or unparseable the time is left zero, and NewLog
+// falls back to the blob's last modified time. The resource ID comes from the blob name, which is the same resource.
 func salvageAzureLog(logBytes []byte) azureLog {
 	var salvaged azureLog
-	if match := salvageTimePattern.FindSubmatch(logBytes); match != nil {
-		if parsed, err := parseTime(string(match[1])); err == nil {
+	// Token reads one token at a time without validating the rest of the line.
+	decoder := json.NewDecoder(bytes.NewReader(logBytes))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return salvaged
+	}
+	if key, err := decoder.Token(); err != nil || key != "time" {
+		return salvaged
+	}
+	value, err := decoder.Token()
+	if err != nil {
+		return salvaged
+	}
+	if timeText, ok := value.(string); ok {
+		if parsed, err := parseTime(timeText); err == nil {
 			salvaged.Time = AzureLogTime(parsed)
 		}
 	}
