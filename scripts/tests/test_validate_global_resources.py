@@ -160,7 +160,7 @@ class TestLab(unittest.TestCase):
                 return {"id": target, "identity": {"principalId": "principal-" + target.rsplit("/", 1)[1]}}
             self.fail(str(args))
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             self.assertEqual(seconds, self.lab.config["deadlines"]["command"])
             for _ in range(3):
                 if probe():
@@ -228,7 +228,7 @@ class TestLab(unittest.TestCase):
                 raise validation.CLIError("not-found")
             return azure(args)
 
-        def expired(probe, seconds, *, interval=5):
+        def expired(probe, seconds):
             self.assertEqual(seconds, self.lab.config["deadlines"]["command"])
             for _ in range(3):
                 self.assertFalse(probe())
@@ -440,7 +440,7 @@ class TestLab(unittest.TestCase):
         self.lab.capture_grants = Mock()
         self.lab.stage_tasks = Mock()
         self.lab.resume_periodic = Mock()
-        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         self.lab.state["tasks"] = {"deployer_task": "/owned/deployer"}
         observed = []
 
@@ -1277,7 +1277,7 @@ class TestLab(unittest.TestCase):
 
         outcomes = []
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             outcomes.extend([probe(), probe()])
             self.assertTrue(outcomes[-1])
 
@@ -1494,7 +1494,7 @@ class TestLab(unittest.TestCase):
         ]
         outcomes = []
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             outcomes.extend([probe(), probe()])
             self.assertTrue(outcomes[-1])
 
@@ -1593,7 +1593,7 @@ class TestLab(unittest.TestCase):
         resource, execution, _ = self.controlled_job_fixture()
         self.lab.job_executions = Mock(return_value=[execution])
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             self.assertTrue(probe())
             resource["identity"]["principalId"] = "changed-after-execution"
 
@@ -1652,7 +1652,7 @@ class TestLab(unittest.TestCase):
             }
 
         self.lab.verify_function_bytes = Mock(side_effect=observe)
-        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         return events
 
     def test_controlled_function_binds_bytes_and_identity_before_start_and_after_drain(self):
@@ -2306,7 +2306,7 @@ class TestLab(unittest.TestCase):
         ]
         results = []
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             for _ in range(5):
                 results.append(probe())
             self.assertTrue(results[-1])
@@ -2372,7 +2372,7 @@ class TestLab(unittest.TestCase):
     def test_datadog_evidence_never_persists_raw_log_messages(self):
         event = self.datadog_delivery_fixture()
         with (
-            patch.object(self.lab, "wait", side_effect=lambda probe, seconds, *, interval=5: self.assertTrue(probe())),
+            patch.object(self.lab, "wait", side_effect=lambda probe, seconds: self.assertTrue(probe())),
             patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
             patch.object(self.lab, "datadog_search", return_value={"data": [event]}) as search,
         ):
@@ -2396,7 +2396,7 @@ class TestLab(unittest.TestCase):
         event["attributes"]["tags"][1] = "control_plane_id:000000000000"
         calls = 0
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             nonlocal calls
             calls += 1
             if calls == 1:
@@ -2473,7 +2473,7 @@ class TestLab(unittest.TestCase):
 
         waits = 0
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             nonlocal waits
             waits += 1
             if waits == 1:
@@ -2865,7 +2865,7 @@ class TestLab(unittest.TestCase):
         self.lab.az = Mock(side_effect=[record, None, record, validation.CLIError("not-found")])
         outcomes = []
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             outcomes.extend([probe(), probe()])
             self.assertTrue(outcomes[-1])
 
@@ -2957,7 +2957,7 @@ class TestLab(unittest.TestCase):
         with zipfile.ZipFile(package, "w") as archive:
             archive.writestr("scaling_task/task.py", contents)
         self.lab.az = Mock(return_value={"accessToken": "SCM_TOKEN_CANARY"})
-        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
 
         def open_request(request, *, timeout):
             self.assertEqual(
@@ -3535,7 +3535,7 @@ class TestLab(unittest.TestCase):
         results = []
         budgets = []
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             budgets.append(seconds)
             for now in (0, 121, 122, 243) if len(budgets) == 1 else (244,):
                 clock["now"] = now
@@ -3551,7 +3551,7 @@ class TestLab(unittest.TestCase):
         self.assertGreater(proof["observation"]["accounts"][0]["pending_bytes"], 0)
         self.assertEqual(set(self.lab.state["cleanup_holds"]), {"preserved-regional-routes"})
         self.assertIn("drain-accepted", self.lab.state["evidence"])
-        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         self.lab.require_retained_drain(proof)
 
         def late_global_write(label, *, catalog=None):
@@ -3597,7 +3597,7 @@ class TestLab(unittest.TestCase):
         finished["executions"][0]["status"] = "Succeeded"
         self.lab.observe_buffers = Mock(side_effect=[{"accounts": [busy]}, {"accounts": [finished]}])
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             self.assertEqual(seconds, self.config["deadlines"]["command"])
             self.assertFalse(probe())
             self.assertTrue(probe())
@@ -3649,7 +3649,7 @@ class TestLab(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.lab.observe_buffers = Mock(side_effect=[observation([original]), observation(rows)])
 
-                def wait(probe, seconds, *, interval=5):
+                def wait(probe, seconds):
                     self.assertFalse(probe())
                     probe()
 
@@ -3721,7 +3721,7 @@ class TestLab(unittest.TestCase):
             return {"data": [foreign, wrong_blob, event]}
 
         self.lab.datadog_search = Mock(side_effect=search)
-        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         proof = self.lab.rehearse_delayed_buffer(account)
         self.assertEqual(proof["datadog_event_ids"], ["forwarded"])
         self.assertEqual(saved["record"]["resourceId"], source)
@@ -3896,7 +3896,7 @@ class TestLab(unittest.TestCase):
         self.lab.observe_buffers = observe
         clock = {"now": 0}
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             for index, now in enumerate((0, 121, 122, 243)):
                 clock["now"] = now
                 self.assertEqual(probe(), index == 3)
@@ -3914,6 +3914,92 @@ class TestLab(unittest.TestCase):
                 self.lab.drain_feature_buffers(preserve_regional=False, catalog=catalog)
         self.assertIn("export-drain", self.lab.state["cleanup_holds"])
         self.assertNotIn("drain-accepted", self.lab.state["evidence"])
+
+    def test_full_drain_completes_with_healthy_minutely_forwarding_executions(self):
+        (regional, global_source), _, snapshot = self.export_stop_fixture()
+        before = copy.deepcopy(snapshot)
+        for item in snapshot["sources"]:
+            item["current"] = None
+        self.lab.state["sources"] = {
+            regional: {"kind": "regional", "subscription": self.lab.sub_a},
+            global_source: {"kind": "tm", "subscription": self.lab.sub_b},
+        }
+        self.lab.state["export_stop"] = {
+            "scope": "owned-lab",
+            "complete": True,
+            "stopped_at": "2026-12-04T00:00:00+00:00",
+            "snapshot": before,
+            "changes": [{"source_id": regional, "restore": None}],
+        }
+        for label, source in (("regional", regional), ("global", global_source)):
+            self.lab.state["evidence"]["blob-" + label] = {"source": source, "observed_export_latency_seconds": 60}
+        self.lab.config["deadlines"]["export"] = 1800
+        config_id, storage = "111111111111", "/owned/destination"
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_a: {self.config["region"]: {"resources": {regional.lower(): config_id}}}}
+        )
+        clock = {"now": 0}
+        injected = False
+
+        def inject(*args, **kwargs):
+            nonlocal injected
+            injected = True
+            return {"storage_id": storage, "container": "validation", "blob": "delayed.json", "bytes": 20}
+
+        def capture(label):
+            clock["now"] += 75
+            return snapshot
+
+        def observe(label, *, catalog=None):
+            first_execution_read = clock["now"] + 16
+            clock["now"] += 35
+            last_execution_read = clock["now"]
+            stable = (
+                first_execution_read // 60 == last_execution_read // 60
+                and first_execution_read % 60 >= 20
+                and last_execution_read % 60 >= 20
+            )
+            blobs = [{"container": "input", "blob": "data.json", "bytes": 10, "cursor": 10}]
+            if injected:
+                blobs.append({"container": "validation", "blob": "delayed.json", "bytes": 20, "cursor": 20})
+            return {
+                "accounts": [
+                    {
+                        "storage_id": storage,
+                        "subscription": self.lab.sub_a,
+                        "region": self.config["region"],
+                        "config_id": config_id,
+                        "blobs": blobs,
+                        "stable_blobs": True,
+                        "stable_executions": stable,
+                        "deadletter_count": 0,
+                        "pending_bytes": 0,
+                        "executions": [
+                            {
+                                "status": "Succeeded" if last_execution_read % 60 >= 20 else "Running",
+                                "started_at": "2026-12-04T00:05:00+00:00",
+                            }
+                        ],
+                    }
+                ]
+            }
+
+        def sleep(seconds):
+            clock["now"] += seconds
+
+        self.lab.rehearse_delayed_buffer = inject
+        self.lab.capture_exports = capture
+        self.lab.observe_buffers = observe
+        with (
+            patch.object(validation.time, "monotonic", side_effect=lambda: clock["now"]),
+            patch.object(validation.time, "sleep", side_effect=sleep),
+        ):
+            proof = self.lab.drain_feature_buffers(preserve_regional=False, catalog={})
+        self.assertTrue(injected)
+        self.assertEqual(proof["destination_cleanup_scope"], "all")
+        self.assertLess(clock["now"], self.lab.config["deadlines"]["export"])
+        self.assertNotIn("export-drain", self.lab.state.get("cleanup_holds", {}))
+        self.assertEqual(self.lab.state["evidence"]["drain-accepted"], proof)
 
     def test_cache_inventory_uses_product_names_and_rejects_unknown_or_versioned_blobs(self):
         self.lab.state["cache_account"] = "lfostorage111111111111"
@@ -4031,7 +4117,7 @@ class TestLab(unittest.TestCase):
             self.fail(str(args))
 
         self.lab.az = az
-        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         return manifest, remaining, mode, events
 
     def test_fresh_reset_archives_etags_and_deletes_only_recorded_outputs_and_caches(self):
@@ -4204,7 +4290,7 @@ class TestLab(unittest.TestCase):
         )
         self.lab.routes_ready = Mock(return_value=True)
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             for _ in range(3):
                 if probe():
                     return
@@ -4759,7 +4845,7 @@ class TestLab(unittest.TestCase):
             self.lab.cancel_deployments()
         live_correlation = "known"
         live_status = "Running"
-        self.lab.wait = lambda probe, seconds, *, interval=5: None
+        self.lab.wait = lambda probe, seconds: None
         with self.assertRaisesRegex(validation.ValidationError, "Incomplete deployment provenance"):
             self.lab.cancel_deployments()
         self.assertIn(live + "/cancel", seen)
@@ -4978,7 +5064,7 @@ class TestLab(unittest.TestCase):
         self.lab.az = Mock(side_effect=lambda args: copy.deepcopy(job))
         self.lab.job_executions = Mock(return_value=[execution])
         self.lab.wait_for_quiescence = Mock()
-        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         return job, execution, sub, config_id
 
     def test_forwarder_observation_records_existing_authentication_without_secret_values(self):
@@ -5031,7 +5117,7 @@ class TestLab(unittest.TestCase):
         self.lab.job_executions = Mock(side_effect=[[old], [old, execution]])
         observations = []
 
-        def wait(probe, seconds, *, interval=5):
+        def wait(probe, seconds):
             observations.extend([probe(), probe()])
 
         self.lab.wait = wait
@@ -5114,7 +5200,7 @@ class TestLab(unittest.TestCase):
             assignments.setdefault(sub, {}).setdefault(region, {"resources": {}})["resources"][source] = config_id
         self.lab.cache = Mock(side_effect=lambda name: resources if name == "resources.json" else assignments)
         self.lab.routes_ready = Mock(return_value=True)
-        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         self.lab.http = Mock(return_value=True)
         self.lab.probes = Mock(return_value={"down_requested_at": "2026-12-04T00:01:00+00:00"})
 
@@ -5277,7 +5363,7 @@ class TestLab(unittest.TestCase):
             patch.object(
                 self.lab,
                 "wait",
-                side_effect=lambda probe, seconds, *, interval=5: self.assertTrue(probe()),
+                side_effect=lambda probe, seconds: self.assertTrue(probe()),
             ),
         ):
             self.lab.observe_blob_and_datadog(
@@ -5629,14 +5715,6 @@ class AzureReadThrottleTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 azure(self.READ)
             self.assertEqual(popen.call_count, 1)
-
-    def test_slower_polling_still_stops_at_the_original_observation_deadline(self):
-        lab = object.__new__(validation.Lab)
-        with self.backend([]) as (_, popen, sleep, _):
-            with self.assertRaises(validation.ValidationError):
-                lab.wait(lambda: False, 55, interval=30)
-            self.assertEqual([call.args[0] for call in sleep.call_args_list], [30, 25])
-            popen.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -733,14 +733,14 @@ class Lab:
                 return False
             raise
 
-    def wait(self, probe: Callable[[], bool], seconds: int, *, interval: int = 5) -> None:
+    def wait(self, probe: Callable[[], bool], seconds: int) -> None:
         deadline = time.monotonic() + seconds
         while True:
             if probe():
                 return
             if time.monotonic() >= deadline:
                 raise ValidationError("Observation deadline expired")
-            time.sleep(min(interval, max(0, deadline - time.monotonic())))
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
 
     def artifact(self, phase: str, kind: str, task: str | None = None) -> Path:
         item = self.config[phase][kind]
@@ -5840,7 +5840,7 @@ class Lab:
                 return True
 
             deadline = time.monotonic() + self.config["deadlines"]["export"]
-            self.wait(drained, self.config["deadlines"]["export"], interval=30)
+            self.wait(drained, self.config["deadlines"]["export"])
             while True:
                 snapshot = self.capture_exports("post-drain")
                 if any(
@@ -5871,7 +5871,7 @@ class Lab:
                 remaining = int(deadline - time.monotonic())
                 if remaining <= 0:
                     raise ValidationError("Final drain observation deadline expired; retain destinations")
-                self.wait(drained, remaining, interval=30)
+                self.wait(drained, remaining)
             if protected_regional:
                 self.state.setdefault("cleanup_holds", {})["preserved-regional-routes"] = {
                     "since": datetime.now(UTC).isoformat(),
