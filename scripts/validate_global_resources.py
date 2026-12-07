@@ -30,6 +30,7 @@ import uuid
 import zipfile
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -54,12 +55,35 @@ class ValidationError(Exception):
 
 class CLIError(ValidationError):
     def __init__(
-        self, category: str, returncode: int = 1, error_code: str | None = None, *, command: list[str] | None = None
+        self,
+        category: str,
+        returncode: int = 1,
+        error_code: str | None = None,
+        *,
+        command: list[str] | None = None,
+        retry_after: float | None = None,
     ):
         code = f", code {error_code}" if error_code else ""
         super().__init__(f"Azure CLI failed ({category}{code}, exit {returncode}); raw output withheld")
         self.category = category
         self.context = resource_read_context(command or [])
+        self.retry_after = retry_after
+
+
+def cli_retry_after(stderr: str) -> float | None:
+    match = re.search(r"(?im)^[ \t]*['\"]?Retry-After['\"]?[ \t]*:[ \t]*([^\r\n]{1,128})[ \t]*$", stderr)
+    if match is None:
+        return None
+    value = match[1].strip().strip("'\"")
+    try:
+        if value.isascii() and value.isdecimal():
+            return float(value)
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is not None:
+            return max(0, retry_at.timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
 
 
 def resource_read_context(args: list[str]) -> dict[str, str]:
@@ -281,6 +305,30 @@ class Azure:
         self.timeout = timeout
 
     def __call__(self, args: list[str]) -> Any:
+        if not (
+            args[:1] == ["rest"]
+            and args.count("--method") == 1
+            and args.index("--method") + 1 < len(args)
+            and args[args.index("--method") + 1].lower() == "get"
+            and "--body" not in args
+        ):
+            return self._run(args)
+        deadline = time.monotonic() + self.timeout
+        for attempt in range(4):
+            remaining = self.timeout if attempt == 0 else deadline - time.monotonic()
+            if remaining <= 0:
+                raise CLIError("timeout", command=args)
+            try:
+                return self._run(args, timeout=remaining)
+            except CLIError as exc:
+                if exc.category != "throttled" or attempt == 3:
+                    raise
+                delay = max(1, exc.retry_after if exc.retry_after is not None else 60 * 2**attempt)
+                if delay >= deadline - time.monotonic():
+                    raise
+                time.sleep(delay)
+
+    def _run(self, args: list[str], *, timeout: float | None = None) -> Any:
         try:
             process = subprocess.Popen(
                 ["az", *args, "--only-show-errors", "--output", "json"],
@@ -292,7 +340,7 @@ class Azure:
         except FileNotFoundError:
             raise CLIError("Azure CLI unavailable", command=args) from None
         try:
-            stdout, stderr = process.communicate(timeout=self.timeout)
+            stdout, stderr = process.communicate(timeout=self.timeout if timeout is None else timeout)
         except BaseException as exc:
             previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
             try:
@@ -329,6 +377,8 @@ class Azure:
             category = (
                 "forbidden"
                 if re.search(r"AuthorizationFailed|Forbidden|\b403\b", stderr, re.I)
+                else "throttled"
+                if re.search(r"(?m)^ERROR:\s*Too Many Requests(?:\(|\s*$)", stderr)
                 else "not-found"
                 if rest_code in absent_codes
                 or re.search(
@@ -343,6 +393,7 @@ class Azure:
                 process.returncode,
                 code.group(1) if code else rest_code if rest_code in absent_codes else None,
                 command=args,
+                retry_after=cli_retry_after(stderr) if category == "throttled" else None,
             )
         try:
             result = json.loads(stdout) if stdout.strip() else None
@@ -682,14 +733,14 @@ class Lab:
                 return False
             raise
 
-    def wait(self, probe: Callable[[], bool], seconds: int) -> None:
+    def wait(self, probe: Callable[[], bool], seconds: int, *, interval: int = 5) -> None:
         deadline = time.monotonic() + seconds
         while True:
             if probe():
                 return
             if time.monotonic() >= deadline:
                 raise ValidationError("Observation deadline expired")
-            time.sleep(min(5, max(0, deadline - time.monotonic())))
+            time.sleep(min(interval, max(0, deadline - time.monotonic())))
 
     def artifact(self, phase: str, kind: str, task: str | None = None) -> Path:
         item = self.config[phase][kind]
@@ -5789,7 +5840,7 @@ class Lab:
                 return True
 
             deadline = time.monotonic() + self.config["deadlines"]["export"]
-            self.wait(drained, self.config["deadlines"]["export"])
+            self.wait(drained, self.config["deadlines"]["export"], interval=30)
             while True:
                 snapshot = self.capture_exports("post-drain")
                 if any(
@@ -5820,7 +5871,7 @@ class Lab:
                 remaining = int(deadline - time.monotonic())
                 if remaining <= 0:
                     raise ValidationError("Final drain observation deadline expired; retain destinations")
-                self.wait(drained, remaining)
+                self.wait(drained, remaining, interval=30)
             if protected_regional:
                 self.state.setdefault("cleanup_holds", {})["preserved-regional-routes"] = {
                     "since": datetime.now(UTC).isoformat(),

@@ -160,7 +160,7 @@ class TestLab(unittest.TestCase):
                 return {"id": target, "identity": {"principalId": "principal-" + target.rsplit("/", 1)[1]}}
             self.fail(str(args))
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             self.assertEqual(seconds, self.lab.config["deadlines"]["command"])
             for _ in range(3):
                 if probe():
@@ -228,7 +228,7 @@ class TestLab(unittest.TestCase):
                 raise validation.CLIError("not-found")
             return azure(args)
 
-        def expired(probe, seconds):
+        def expired(probe, seconds, *, interval=5):
             self.assertEqual(seconds, self.lab.config["deadlines"]["command"])
             for _ in range(3):
                 self.assertFalse(probe())
@@ -440,7 +440,7 @@ class TestLab(unittest.TestCase):
         self.lab.capture_grants = Mock()
         self.lab.stage_tasks = Mock()
         self.lab.resume_periodic = Mock()
-        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
         self.lab.state["tasks"] = {"deployer_task": "/owned/deployer"}
         observed = []
 
@@ -1277,7 +1277,7 @@ class TestLab(unittest.TestCase):
 
         outcomes = []
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             outcomes.extend([probe(), probe()])
             self.assertTrue(outcomes[-1])
 
@@ -1494,7 +1494,7 @@ class TestLab(unittest.TestCase):
         ]
         outcomes = []
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             outcomes.extend([probe(), probe()])
             self.assertTrue(outcomes[-1])
 
@@ -1593,7 +1593,7 @@ class TestLab(unittest.TestCase):
         resource, execution, _ = self.controlled_job_fixture()
         self.lab.job_executions = Mock(return_value=[execution])
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             self.assertTrue(probe())
             resource["identity"]["principalId"] = "changed-after-execution"
 
@@ -1652,7 +1652,7 @@ class TestLab(unittest.TestCase):
             }
 
         self.lab.verify_function_bytes = Mock(side_effect=observe)
-        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
         return events
 
     def test_controlled_function_binds_bytes_and_identity_before_start_and_after_drain(self):
@@ -2306,7 +2306,7 @@ class TestLab(unittest.TestCase):
         ]
         results = []
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             for _ in range(5):
                 results.append(probe())
             self.assertTrue(results[-1])
@@ -2372,7 +2372,7 @@ class TestLab(unittest.TestCase):
     def test_datadog_evidence_never_persists_raw_log_messages(self):
         event = self.datadog_delivery_fixture()
         with (
-            patch.object(self.lab, "wait", side_effect=lambda probe, seconds: self.assertTrue(probe())),
+            patch.object(self.lab, "wait", side_effect=lambda probe, seconds, *, interval=5: self.assertTrue(probe())),
             patch.object(self.lab, "storage_auth", return_value=contextlib.nullcontext()),
             patch.object(self.lab, "datadog_search", return_value={"data": [event]}) as search,
         ):
@@ -2396,7 +2396,7 @@ class TestLab(unittest.TestCase):
         event["attributes"]["tags"][1] = "control_plane_id:000000000000"
         calls = 0
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             nonlocal calls
             calls += 1
             if calls == 1:
@@ -2473,7 +2473,7 @@ class TestLab(unittest.TestCase):
 
         waits = 0
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             nonlocal waits
             waits += 1
             if waits == 1:
@@ -2865,7 +2865,7 @@ class TestLab(unittest.TestCase):
         self.lab.az = Mock(side_effect=[record, None, record, validation.CLIError("not-found")])
         outcomes = []
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             outcomes.extend([probe(), probe()])
             self.assertTrue(outcomes[-1])
 
@@ -2957,7 +2957,7 @@ class TestLab(unittest.TestCase):
         with zipfile.ZipFile(package, "w") as archive:
             archive.writestr("scaling_task/task.py", contents)
         self.lab.az = Mock(return_value={"accessToken": "SCM_TOKEN_CANARY"})
-        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
 
         def open_request(request, *, timeout):
             self.assertEqual(
@@ -3535,7 +3535,7 @@ class TestLab(unittest.TestCase):
         results = []
         budgets = []
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             budgets.append(seconds)
             for now in (0, 121, 122, 243) if len(budgets) == 1 else (244,):
                 clock["now"] = now
@@ -3551,7 +3551,7 @@ class TestLab(unittest.TestCase):
         self.assertGreater(proof["observation"]["accounts"][0]["pending_bytes"], 0)
         self.assertEqual(set(self.lab.state["cleanup_holds"]), {"preserved-regional-routes"})
         self.assertIn("drain-accepted", self.lab.state["evidence"])
-        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
         self.lab.require_retained_drain(proof)
 
         def late_global_write(label, *, catalog=None):
@@ -3597,7 +3597,7 @@ class TestLab(unittest.TestCase):
         finished["executions"][0]["status"] = "Succeeded"
         self.lab.observe_buffers = Mock(side_effect=[{"accounts": [busy]}, {"accounts": [finished]}])
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             self.assertEqual(seconds, self.config["deadlines"]["command"])
             self.assertFalse(probe())
             self.assertTrue(probe())
@@ -3649,7 +3649,7 @@ class TestLab(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.lab.observe_buffers = Mock(side_effect=[observation([original]), observation(rows)])
 
-                def wait(probe, seconds):
+                def wait(probe, seconds, *, interval=5):
                     self.assertFalse(probe())
                     probe()
 
@@ -3721,7 +3721,7 @@ class TestLab(unittest.TestCase):
             return {"data": [foreign, wrong_blob, event]}
 
         self.lab.datadog_search = Mock(side_effect=search)
-        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
         proof = self.lab.rehearse_delayed_buffer(account)
         self.assertEqual(proof["datadog_event_ids"], ["forwarded"])
         self.assertEqual(saved["record"]["resourceId"], source)
@@ -3896,7 +3896,7 @@ class TestLab(unittest.TestCase):
         self.lab.observe_buffers = observe
         clock = {"now": 0}
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             for index, now in enumerate((0, 121, 122, 243)):
                 clock["now"] = now
                 self.assertEqual(probe(), index == 3)
@@ -4031,7 +4031,7 @@ class TestLab(unittest.TestCase):
             self.fail(str(args))
 
         self.lab.az = az
-        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
         return manifest, remaining, mode, events
 
     def test_fresh_reset_archives_etags_and_deletes_only_recorded_outputs_and_caches(self):
@@ -4204,7 +4204,7 @@ class TestLab(unittest.TestCase):
         )
         self.lab.routes_ready = Mock(return_value=True)
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             for _ in range(3):
                 if probe():
                     return
@@ -4759,7 +4759,7 @@ class TestLab(unittest.TestCase):
             self.lab.cancel_deployments()
         live_correlation = "known"
         live_status = "Running"
-        self.lab.wait = lambda probe, seconds: None
+        self.lab.wait = lambda probe, seconds, *, interval=5: None
         with self.assertRaisesRegex(validation.ValidationError, "Incomplete deployment provenance"):
             self.lab.cancel_deployments()
         self.assertIn(live + "/cancel", seen)
@@ -4978,7 +4978,7 @@ class TestLab(unittest.TestCase):
         self.lab.az = Mock(side_effect=lambda args: copy.deepcopy(job))
         self.lab.job_executions = Mock(return_value=[execution])
         self.lab.wait_for_quiescence = Mock()
-        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
         return job, execution, sub, config_id
 
     def test_forwarder_observation_records_existing_authentication_without_secret_values(self):
@@ -5031,7 +5031,7 @@ class TestLab(unittest.TestCase):
         self.lab.job_executions = Mock(side_effect=[[old], [old, execution]])
         observations = []
 
-        def wait(probe, seconds):
+        def wait(probe, seconds, *, interval=5):
             observations.extend([probe(), probe()])
 
         self.lab.wait = wait
@@ -5114,7 +5114,7 @@ class TestLab(unittest.TestCase):
             assignments.setdefault(sub, {}).setdefault(region, {"resources": {}})["resources"][source] = config_id
         self.lab.cache = Mock(side_effect=lambda name: resources if name == "resources.json" else assignments)
         self.lab.routes_ready = Mock(return_value=True)
-        self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
+        self.lab.wait = lambda probe, seconds, *, interval=5: self.assertTrue(probe())
         self.lab.http = Mock(return_value=True)
         self.lab.probes = Mock(return_value={"down_requested_at": "2026-12-04T00:01:00+00:00"})
 
@@ -5277,7 +5277,7 @@ class TestLab(unittest.TestCase):
             patch.object(
                 self.lab,
                 "wait",
-                side_effect=lambda probe, seconds: self.assertTrue(probe()),
+                side_effect=lambda probe, seconds, *, interval=5: self.assertTrue(probe()),
             ),
         ):
             self.lab.observe_blob_and_datadog(
@@ -5510,6 +5510,133 @@ class TestBoundaries(unittest.TestCase):
         ):
             validation.Azure(1)(["group", "create"])
         kill.assert_called_once_with(54321, signal.SIGTERM)
+
+
+class AzureReadThrottleTests(unittest.TestCase):
+    READ = [
+        "rest",
+        "--method",
+        "get",
+        "--url",
+        "https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/lab/providers/Microsoft.App/jobs/scaling?api-version=2026-01-01",
+    ]
+    THROTTLED = 'ERROR: Too Many Requests({"error":{"code":"TooManyRequests","message":"sig=private password=secret"}})'
+
+    @contextlib.contextmanager
+    def backend(self, responses, timeout=1000):
+        self.now = 0.0
+        processes = []
+        for code, stdout, stderr, elapsed in responses:
+            process = Mock(returncode=code, pid=999999)
+
+            def communicate(*, timeout, reply=(stdout, stderr), elapsed=elapsed):
+                self.now += elapsed
+                return reply
+
+            process.communicate.side_effect = communicate
+            processes.append(process)
+
+        def sleep(seconds):
+            self.now += seconds
+
+        with (
+            patch.object(subprocess, "Popen", side_effect=processes) as popen,
+            patch.object(validation.time, "monotonic", side_effect=lambda: self.now),
+            patch.object(validation.time, "time", side_effect=lambda: self.now),
+            patch.object(validation.time, "sleep", side_effect=sleep) as sleeper,
+        ):
+            yield validation.Azure(timeout), popen, sleeper, processes
+
+    def test_throttled_read_recovers_without_resetting_command_budget(self):
+        with self.backend([(1, "", self.THROTTLED, 0), (0, '{"ok":true}', "", 0)]) as (azure, popen, sleep, processes):
+            self.assertEqual(azure(self.READ), {"ok": True})
+            self.assertEqual(popen.call_count, 2)
+            sleep.assert_called_once_with(60)
+            self.assertEqual(processes[0].communicate.call_args.kwargs["timeout"], 1000)
+            self.assertEqual(processes[1].communicate.call_args.kwargs["timeout"], 940)
+
+    def test_read_respects_exposed_retry_after_seconds_or_date(self):
+        for value, expected in (("7", 7), ("0", 1), ("Thu, 01 Jan 1970 00:02:00 GMT", 120), ("invalid secret", 60)):
+            with (
+                self.subTest(value=value),
+                self.backend([(1, "", self.THROTTLED + "\nRetry-After: " + value, 0), (0, "{}", "", 0)]) as (
+                    azure,
+                    _,
+                    sleep,
+                    _,
+                ),
+            ):
+                self.assertEqual(azure(self.READ), {})
+                sleep.assert_called_once_with(expected)
+
+    def test_writes_ambiguous_methods_and_read_bodies_are_not_retried(self):
+        commands = [
+            ["rest", "--method", method, "--url", self.READ[-1]] for method in ("put", "post", "patch", "delete")
+        ]
+        commands += [
+            self.READ + ["--body", "{}"],
+            self.READ + ["--method", "delete"],
+            ["rest", "--url", self.READ[-1]],
+            ["group", "create"],
+        ]
+        for command in commands:
+            with self.subTest(command=command), self.backend([(1, "", self.THROTTLED, 0)]) as (azure, popen, sleep, _):
+                with self.assertRaises(validation.CLIError):
+                    azure(command)
+                self.assertEqual(popen.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_permission_absence_and_other_errors_are_not_retried(self):
+        for stderr in (
+            "ERROR: (AuthorizationFailed) 403",
+            "ERROR: (ResourceNotFound)",
+            'ERROR: Internal Server Error({"error":{"code":"InternalServerError"}})',
+            self.THROTTLED + " AuthorizationFailed",
+        ):
+            with self.subTest(stderr=stderr), self.backend([(1, "", stderr, 0)]) as (azure, popen, sleep, _):
+                with self.assertRaises(validation.CLIError):
+                    azure(self.READ)
+                self.assertEqual(popen.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_repeated_throttling_has_a_finite_attempt_count_and_redacted_error(self):
+        with self.backend([(1, "", self.THROTTLED, 0)] * 4) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError) as failure:
+                azure(self.READ)
+            self.assertEqual(popen.call_count, 4)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [60, 120, 240])
+            self.assertEqual(failure.exception.category, "throttled")
+            self.assertNotIn("secret", str(failure.exception))
+            self.assertNotIn("private", str(failure.exception))
+
+    def test_retry_after_beyond_remaining_budget_stops_without_sleep(self):
+        with self.backend([(1, "", self.THROTTLED + "\nRetry-After: 60", 0)], timeout=30) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError):
+                azure(self.READ)
+            self.assertEqual(popen.call_count, 1)
+            sleep.assert_not_called()
+
+    def test_time_spent_in_failed_request_counts_toward_backoff_budget(self):
+        with self.backend([(1, "", self.THROTTLED, 45)], timeout=90) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError):
+                azure(self.READ)
+            self.assertEqual(popen.call_count, 1)
+            sleep.assert_not_called()
+
+    def test_backoff_remains_interruptible_before_a_second_request(self):
+        with self.backend([(1, "", self.THROTTLED, 0)]) as (azure, popen, sleep, _):
+            sleep.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                azure(self.READ)
+            self.assertEqual(popen.call_count, 1)
+
+    def test_slower_polling_still_stops_at_the_original_observation_deadline(self):
+        lab = object.__new__(validation.Lab)
+        with self.backend([]) as (_, popen, sleep, _):
+            with self.assertRaises(validation.ValidationError):
+                lab.wait(lambda: False, 55, interval=30)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [30, 25])
+            popen.assert_not_called()
 
 
 if __name__ == "__main__":
