@@ -6,6 +6,7 @@ package logs
 
 import (
 	// stdlib
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,7 +97,7 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 	if blob.IsJson() {
 		err := json.Unmarshal(logBytes, &currLog)
 		if err != nil {
-			if err.Error() == "unexpected end of JSON input" {
+			if isTruncatedJSON(err, logBytes) {
 				return nil, ErrIncompleteLogFile
 			}
 			// Azure occasionally emits a line that is not valid JSON, for example an unquoted base64
@@ -126,6 +127,18 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 	currLog.Blob = blob.Name
 
 	return currLog.ToLog(scrubber)
+}
+
+// isTruncatedJSON reports whether the line ended before the JSON value was complete. Besides "unexpected end of JSON
+// input", up to Go 1.26 a cut inside a number, escape or literal is reported as an invalid character at the end of the input.
+func isTruncatedJSON(err error, logBytes []byte) bool {
+	if err.Error() == "unexpected end of JSON input" {
+		return true
+	}
+	var syntaxErr *json.SyntaxError
+	return errors.As(err, &syntaxErr) &&
+		strings.HasPrefix(err.Error(), "invalid character ' '") &&
+		syntaxErr.Offset >= int64(len(bytes.TrimRight(logBytes, " \t\r\n")))
 }
 
 // salvageTimePattern only matches a `time` that is the first key, so a nested `time` is never picked up.

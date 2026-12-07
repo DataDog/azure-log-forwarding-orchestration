@@ -612,6 +612,53 @@ func TestParseUnparseableLogs(t *testing.T) {
 		assert.Equal(t, 1, got)
 		assert.ErrorIs(t, parseErr, logs.ErrIncompleteLogFile)
 	})
+
+	// Up to Go 1.26 a cut inside a number, escape or literal is reported as an invalid character at the end of the
+	// input rather than "unexpected end of JSON input"; both are truncation.
+	for _, cut := range []string{`{"n":-`, `{"n":1e+`, `{"s":"\u00`, `{"s":"\`, `{"b":tr`, `{"a":1,`, `{"a":1` + "\r"} {
+		t.Run("reports a line cut off at "+strconv.Quote(cut)+" as an incomplete log file", func(t *testing.T) {
+			t.Parallel()
+			// GIVEN
+			data := []byte(validLog(1, 200) + "\n" + cut)
+
+			// WHEN
+			parsedLogsIter, _, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), newBlob(agwResourceId, agwContainer), MockScrubber(t, data))
+			require.NoError(t, err)
+
+			var got int
+			var parseErr error
+			for parsedLog := range parsedLogsIter {
+				if parsedLog.Err != nil {
+					parseErr = parsedLog.Err
+					break
+				}
+				got++
+			}
+
+			// THEN
+			assert.Equal(t, 1, got)
+			assert.ErrorIs(t, parseErr, logs.ErrIncompleteLogFile)
+		})
+	}
+
+	t.Run("forwards a line whose last character is invalid rather than missing", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		data := []byte(validLog(1, 200) + "\n" + `{"time":"2026-12-02T15:00:05Z","properties":x`)
+
+		// WHEN
+		parsedLogsIter, _, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), newBlob(agwResourceId, agwContainer), MockScrubber(t, data))
+		require.NoError(t, err)
+
+		var got int
+		for parsedLog := range parsedLogsIter {
+			require.NoError(t, parsedLog.Err)
+			got++
+		}
+
+		// THEN
+		assert.Equal(t, 2, got)
+	})
 }
 
 func TestParseUnparseableLogEdgeCases(t *testing.T) {
