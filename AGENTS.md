@@ -1,5 +1,7 @@
 # Agent instructions
 
-Read and follow [`.agents/README.md`](.agents/README.md) before making or reviewing changes in this repository.
+[`.agents/README.md`](.agents/README.md) indexes component-specific guidance.
 
-For the Go log forwarder in `forwarder/`, follow its required red, green, refactor workflow for parsing fixes.
+For Go log forwarder changes in `forwarder/`, read and follow [`forwarder/AGENTS.md`](forwarder/AGENTS.md).
+
+The forwarder guidance does not apply to control plane changes in `control_plane/`.
