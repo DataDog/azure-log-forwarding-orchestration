@@ -648,25 +648,36 @@ func TestParseUnparseableLogEdgeCases(t *testing.T) {
 	t.Run("keeps the fields that decoded when a field has an unexpected type", func(t *testing.T) {
 		t.Parallel()
 		// GIVEN
-		wrongLevelType := agwPrefix + `,"level":3.5}`
+		// category is a string, so a number is a type error. Decoding carries on with the fields after it.
+		wrongCategoryType := `{"time":"2026-12-02T15:00:00Z","category":5,"level":"Error","resourceId":"` + agwResourceId + `"}`
+
+		// WHEN
+		got, totalBytes, dataLength := parse(t, []string{wrongCategoryType}, nil)
+
+		// THEN
+		require.Len(t, got, 1)
+		assert.Equal(t, dataLength, totalBytes)
+		assert.Equal(t, wrongCategoryType, string(got[0].Content))
+		assert.Equal(t, time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC), got[0].Time)
+		assert.Equal(t, "Error", got[0].Level)
+		assert.Equal(t, "", got[0].Category)
+	})
+
+	t.Run("forwards a line whose timestamp cannot be parsed with the blob's time", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
 		timeWithoutZone := `{"time":"2026-12-02T15:00:02.1234567","category":"ApplicationGatewayAccessLog","level":"Error"}`
 
 		// WHEN
-		got, totalBytes, dataLength := parse(t, []string{wrongLevelType, timeWithoutZone}, nil)
+		got, totalBytes, dataLength := parse(t, []string{timeWithoutZone}, nil)
 
 		// THEN
-		require.Len(t, got, 2)
+		// Which of the fields after the time are kept depends on the Go version, since decoding stops at a failing
+		// custom unmarshaler up to Go 1.26, so only the time and content are checked.
+		require.Len(t, got, 1)
 		assert.Equal(t, dataLength, totalBytes)
-
-		assert.Equal(t, wrongLevelType, string(got[0].Content))
-		assert.Equal(t, "ApplicationGatewayAccessLog", got[0].Category)
-		assert.Equal(t, time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC), got[0].Time)
-		assert.Equal(t, "Informational", got[0].Level)
-
-		// The time cannot be parsed, so it falls back to the blob's, but the other fields are kept.
-		assert.Equal(t, "ApplicationGatewayAccessLog", got[1].Category)
-		assert.True(t, got[1].Time.Equal(blobLastModified))
-		assert.Equal(t, "Error", got[1].Level)
+		assert.Equal(t, timeWithoutZone, string(got[0].Content))
+		assert.True(t, got[0].Time.Equal(blobLastModified))
 	})
 
 	t.Run("skips blank lines without stopping", func(t *testing.T) {
