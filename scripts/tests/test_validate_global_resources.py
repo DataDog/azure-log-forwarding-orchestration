@@ -2489,6 +2489,137 @@ class TestLab(unittest.TestCase):
         deletions = [c for c in self.azure.calls if c[:2] == ["group", "delete"]]
         self.assertEqual(len(deletions), 1)
 
+    def runtime_teardown_fixture(self, name):
+        config = copy.deepcopy(self.config)
+        config["scenario"] = name if name in {"fresh", "upgrade", "recovery"} else "upgrade"
+        if config["scenario"] == "recovery":
+            config["recovery"] = copy.deepcopy(config["candidate"])
+        root = self.root / ("teardown-" + name)
+        root.mkdir(mode=0o700)
+        azure = FakeAzure(config)
+        lab = validation.Lab(root, config, azure)
+        for target in lab.group_ids():
+            lab.create_group(target.split("/")[2], target.split("/")[-1])
+        lab.state["root_deployment"] = "/owned-deployment"
+        lab.state["tasks"] = {}
+        lab.cancel_deployments = Mock()
+        lab.pause = Mock()
+        lab.audit_residuals = Mock(return_value=[])
+        events = []
+        shutdown = {"drain": {"destination_cleanup_scope": "all"}, "completed_at": "2026-12-07T00:00:00+00:00"}
+
+        def shut_down():
+            events.append("shutdown")
+            lab.state["paused"] = True
+            lab.evidence("lab-shutdown", shutdown)
+            return shutdown
+
+        lab.shutdown_lab = Mock(side_effect=shut_down)
+        lab.require_retained_drain = Mock(side_effect=lambda proof: events.append("fence"))
+        lab.require_exports_stopped = Mock(side_effect=lambda: events.append("exports"))
+
+        def delete_grants():
+            receipt = json.loads(lab.path.read_text())["evidence"]["teardown-shutdown"]
+            self.assertEqual(receipt["run_id"], lab.run_id)
+            self.assertEqual(receipt["config_digest"], lab.state["config_digest"])
+            events.append("delete-grants")
+
+        lab.delete_grants = Mock(side_effect=delete_grants)
+        original_az = lab.az
+
+        def observe_delete(args):
+            if args[:2] == ["group", "delete"]:
+                events.append("delete-group")
+            return original_az(args)
+
+        lab.az = observe_delete
+        return lab, azure, events
+
+    def test_every_installed_scenario_drains_before_deleting_grants_or_groups(self):
+        for scenario in ("fresh", "upgrade", "recovery"):
+            with self.subTest(scenario=scenario):
+                lab, azure, events = self.runtime_teardown_fixture(scenario)
+                lab.down()
+                self.assertEqual(events[:4], ["shutdown", "fence", "exports", "delete-grants"])
+                self.assertEqual(events[4:], ["delete-group"] * len(lab.group_ids()))
+                receipt = json.loads(lab.path.read_text())["evidence"]["teardown-shutdown"]
+                self.assertEqual(receipt["run_id"], lab.run_id)
+                self.assertEqual(receipt["config_digest"], lab.state["config_digest"])
+                self.assertEqual(receipt["shutdown_sha256"], validation.digest(lab.state["evidence"]["lab-shutdown"]))
+                self.assertEqual(azure.resources, {})
+                before = copy.deepcopy(lab.state["operations"])
+                lab.down()
+                self.assertEqual(lab.state["operations"], before)
+                self.assertEqual(events.count("shutdown"), 1)
+
+    def test_unproved_shutdown_fence_or_exports_retain_every_scope_and_grant(self):
+        for fault in ("shutdown_lab", "require_retained_drain", "require_exports_stopped", "partial-runtime"):
+            with self.subTest(fault=fault):
+                lab, azure, events = self.runtime_teardown_fixture(fault)
+                before = copy.deepcopy(azure.resources)
+                target = "shutdown_lab" if fault == "partial-runtime" else fault
+                failure = KeyError("cache_account") if fault == "partial-runtime" else validation.ValidationError(fault)
+                setattr(lab, target, Mock(side_effect=failure))
+                with self.assertRaisesRegex(validation.ValidationError, "retained destinations"):
+                    lab.down()
+                self.assertEqual(azure.resources, before)
+                self.assertNotIn("delete-grants", events)
+                self.assertFalse(any(args[:2] == ["group", "delete"] for args in azure.calls))
+                self.assertIn("teardown", lab.state["cleanup_holds"])
+                self.assertNotIn("teardown-shutdown", lab.state["evidence"])
+
+    def test_partial_disposal_reuses_its_durable_shutdown_after_control_plane_deletion(self):
+        lab, azure, events = self.runtime_teardown_fixture("partial-delete")
+        original_az = lab.az
+        first_fixture = lab.rg(lab.sub_a, lab.config["fixture_groups"][0])
+        fail_once = True
+
+        def lose_fixture_delete(args):
+            nonlocal fail_once
+            if (
+                args[:2] == ["group", "delete"]
+                and lab.rg(args[args.index("--subscription") + 1], args[args.index("--name") + 1]) == first_fixture
+                and fail_once
+            ):
+                fail_once = False
+                raise validation.CLIError("forbidden")
+            return original_az(args)
+
+        lab.az = lose_fixture_delete
+        with self.assertRaises(validation.ValidationError):
+            lab.down()
+        self.assertNotIn(lab.group_ids()[0], azure.resources)
+        self.assertIn(first_fixture, azure.resources)
+        self.assertIn("teardown-shutdown", lab.state["evidence"])
+        lab.down()
+        self.assertEqual(lab.state["phase"], "disposed")
+        self.assertEqual(azure.resources, {})
+        self.assertEqual(events.count("shutdown"), 1)
+        self.assertEqual(events.count("fence"), 1)
+
+    def test_teardown_receipt_for_another_run_or_changed_shutdown_cannot_authorize_deletion(self):
+        for fault in ("run", "shutdown"):
+            with self.subTest(fault=fault):
+                lab, azure, events = self.runtime_teardown_fixture("receipt-" + fault)
+                shutdown = lab.shutdown_lab()
+                receipt = {
+                    "run_id": lab.run_id,
+                    "config_digest": lab.state["config_digest"],
+                    "shutdown_sha256": validation.digest(shutdown),
+                }
+                if fault == "run":
+                    receipt["run_id"] = "another-run"
+                else:
+                    lab.state["evidence"]["lab-shutdown"]["drain"]["destination_cleanup_scope"] = (
+                        "globals-with-preserved-regional"
+                    )
+                lab.evidence("teardown-shutdown", receipt)
+                before = copy.deepcopy(azure.resources)
+                with self.assertRaisesRegex(validation.ValidationError, "retained destinations"):
+                    lab.down()
+                self.assertEqual(azure.resources, before)
+                self.assertNotIn("delete-grants", events)
+
     def test_forbidden_is_uncertainty_never_absence(self):
         self.azure.error = "forbidden"
         with self.assertRaises(validation.CLIError):
@@ -3557,7 +3688,10 @@ class TestLab(unittest.TestCase):
         }
         prior_regional = snapshot["sources"][0]["current"]
         snapshot["sources"][0]["current"] = None
-        self.lab.state["cleanup_holds"] = {"preserved-regional-routes": {"reason": "regional active"}}
+        self.lab.state["cleanup_holds"] = {
+            "preserved-regional-routes": {"reason": "regional active"},
+            "teardown": {"reason": "Full disposal still needs its fence and export recheck"},
+        }
         self.lab.state["evidence"]["blob-regional"] = {"source": regional, "observed_export_latency_seconds": 60}
         config_id = "111111111111"
         self.lab.cache = Mock(
@@ -3617,7 +3751,7 @@ class TestLab(unittest.TestCase):
             proof = self.lab.drain_feature_buffers(preserve_regional=False, catalog=catalog)
             self.assertEqual(proof["destination_cleanup_scope"], "all")
             self.assertEqual(proof["measured_export_latencies"], [{"source": regional.lower(), "seconds": 60}])
-            self.assertNotIn("cleanup_holds", self.lab.state)
+            self.assertEqual(set(self.lab.state["cleanup_holds"]), {"teardown"})
             self.assertEqual(injection.call_args.kwargs, {"allow_regional": True})
             reads = 0
             snapshot["sources"][0]["current"] = prior_regional

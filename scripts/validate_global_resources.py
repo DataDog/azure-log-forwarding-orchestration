@@ -5527,7 +5527,7 @@ class Lab:
             raise ValidationError("Drain requires completed export stopping and quiescent writers")
         allowed_holds = {"export-drain", "preserved-regional-routes"}
         if not preserve_regional and plan.get("scope") == "owned-lab":
-            allowed_holds.add("lab-shutdown")
+            allowed_holds.update({"lab-shutdown", "teardown"})
             if self.config["scenario"] == "fresh":
                 allowed_holds.update({"fresh-reset", "fresh-replay"})
         if set(self.state.get("cleanup_holds", {})) - allowed_holds:
@@ -6651,20 +6651,37 @@ class Lab:
                 self.discover_tasks()
         with contextlib.suppress(ValidationError):
             self.pause()
-        if (
-            self.state["evidence"].get("recovery-observed")
-            and self.state.get("cleanup_holds")
-            and not set(self.state["cleanup_holds"])
-            - {"preserved-regional-routes", "lab-shutdown", "export-drain", "export-stop", "export-inventory"}
-        ):
+        if (self.state.get("root_deployment") or self.state.get("tasks")) and not set(
+            self.state.get("cleanup_holds", {})
+        ) - {"preserved-regional-routes", "lab-shutdown", "export-drain", "teardown"}:
             try:
-                self.shutdown_lab()
-            except ValidationError as exc:
+                with self.cleanup_hold("teardown", "Installed runtime needs full shutdown before disposal"):
+                    receipt = self.state["evidence"].get("teardown-shutdown")
+                    shutdown = self.shutdown_lab() if receipt is None else self.state["evidence"].get("lab-shutdown")
+                    if (
+                        not isinstance(shutdown, dict)
+                        or shutdown.get("drain", {}).get("destination_cleanup_scope") != "all"
+                    ):
+                        raise ValidationError("Teardown lacks its full owned-lab shutdown proof")
+                    expected = {
+                        "run_id": self.run_id,
+                        "config_digest": self.state["config_digest"],
+                        "shutdown_sha256": digest(shutdown),
+                    }
+                    if receipt is None:
+                        self.require_retained_drain(shutdown["drain"])
+                        self.require_exports_stopped()
+                        self.evidence("teardown-shutdown", expected)
+                    elif receipt != expected:
+                        raise ValidationError("Teardown shutdown receipt differs from this run or its proof")
+            except (ValidationError, KeyError) as exc:
                 residuals.append(
                     {
                         "id": self.rg(self.sub_b, self.config["control_plane_group"]),
                         "status": "retained",
-                        "reason": str(exc),
+                        "reason": str(exc)
+                        if isinstance(exc, ValidationError)
+                        else "Partial runtime or shutdown evidence could not be verified",
                     }
                 )
         if self.state.get("cleanup_holds"):
