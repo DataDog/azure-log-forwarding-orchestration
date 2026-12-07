@@ -74,8 +74,11 @@ from cache.env import (
     DD_TELEMETRY_SETTING,
     FORWARDER_IMAGE_SETTING,
     PII_SCRUBBER_RULES_SETTING,
+    SPLIT_NSG_FLOW_TUPLES_SETTING,
+    SPLIT_VNET_FLOW_TUPLES_SETTING,
     STORAGE_CONNECTION_SETTING,
     get_config_option,
+    is_truthy,
 )
 from cache.metric_blob_cache import (
     COUNT_METRIC_NAMES,
@@ -179,6 +182,10 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
         self.dd_site = get_config_option(DD_SITE_SETTING)
         self.control_plane_region = get_config_option(CONTROL_PLANE_REGION_SETTING)
         self.control_plane_id = get_config_option(CONTROL_PLANE_ID_SETTING)
+        # Opt-in forwarder behaviors, passed through to each forwarder when enabled on the control plane
+        self.enabled_forwarder_flags = [
+            setting for setting in (SPLIT_VNET_FLOW_TUPLES_SETTING, SPLIT_NSG_FLOW_TUPLES_SETTING) if is_truthy(setting)
+        ]
         self.log = log
         self.resource_group = resource_group
         self.subscription_id = subscription_id
@@ -414,6 +421,7 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
             EnvironmentVar(name=CONFIG_ID_SETTING, value=config_id),
             EnvironmentVar(name=PII_SCRUBBER_RULES_SETTING, value=self.pii_rules_json),
             EnvironmentVar(name=DD_TELEMETRY_SETTING, value=str(TELEMETRY_ENABLED).lower()),
+            *(EnvironmentVar(name=setting, value="true") for setting in self.enabled_forwarder_flags),
         ]
 
     async def create_log_forwarder_containers(self, storage_account_name: str) -> None:

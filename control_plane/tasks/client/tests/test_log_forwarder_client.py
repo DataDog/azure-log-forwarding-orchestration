@@ -218,6 +218,39 @@ class TestLogForwarderClient(AsyncTestCase):
         )
         (await container_app_job_create()).result.assert_awaited_once_with()
 
+    def make_client(self) -> LogForwarderClient:
+        return LogForwarderClient(
+            log=self.log,
+            credential=AsyncMock(),
+            subscription_id=SUB_ID1,
+            resource_group=RESOURCE_GROUP_NAME,
+            pii_rules_json=PII_RULES_JSON,
+        )
+
+    def test_generate_forwarder_settings_omits_flow_split_settings_by_default(self):
+        setting_names = [setting.name for setting in self.client.generate_forwarder_settings(CONFIG_ID1)]
+
+        self.assertNotIn("SPLIT_VNET_FLOW_TUPLES", setting_names)
+        self.assertNotIn("SPLIT_NSG_FLOW_TUPLES", setting_names)
+
+    def test_generate_forwarder_settings_passes_through_enabled_flow_split_settings(self):
+        with patch.dict(environ, {"SPLIT_VNET_FLOW_TUPLES": "True", "SPLIT_NSG_FLOW_TUPLES": "false"}):
+            client = self.make_client()
+
+        settings = {setting.name: setting.value for setting in client.generate_forwarder_settings(CONFIG_ID1)}
+
+        self.assertEqual(settings["SPLIT_VNET_FLOW_TUPLES"], "true")
+        self.assertNotIn("SPLIT_NSG_FLOW_TUPLES", settings)
+
+    def test_generate_forwarder_settings_passes_through_both_flow_split_settings(self):
+        with patch.dict(environ, {"SPLIT_VNET_FLOW_TUPLES": "1", "SPLIT_NSG_FLOW_TUPLES": "yes"}):
+            client = self.make_client()
+
+        settings = {setting.name: setting.value for setting in client.generate_forwarder_settings(CONFIG_ID1)}
+
+        self.assertEqual(settings["SPLIT_VNET_FLOW_TUPLES"], "true")
+        self.assertEqual(settings["SPLIT_NSG_FLOW_TUPLES"], "true")
+
     async def test_create_log_forwarder_in_unsupported_region_falls_back_to_control_plane_region(self):
         (await self.container_client.download_blob()).content_as_bytes.return_value = b"some data"
 
