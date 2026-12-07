@@ -7,7 +7,6 @@ package logs
 import (
 	// stdlib
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,12 +22,6 @@ import (
 
 // ordered list of parsers, the first parser that returns true will be used
 var parsers = []Parser{FlowEventParser{}, FunctionAppParser{}, ActiveDirectoryParser{}, AzureLogParser{}}
-
-// isBlank reports whether a line is empty or only whitespace. Such a line holds no log and is skipped; its bytes
-// still count towards the cursor.
-func isBlank(line []byte) bool {
-	return len(bytes.TrimSpace(line)) == 0
-}
 
 // ParsedLogResponse is the response type for parsers
 type ParsedLogResponse struct {
@@ -141,9 +134,6 @@ func (f FunctionAppParser) Parse(scanner *bufio.Scanner, blob storage.Blob, piiS
 	return func(yield func(ParsedLogResponse) bool) {
 		for scanner.Scan() {
 			currBytes := scanner.Bytes()
-			if isBlank(currBytes) {
-				continue
-			}
 			originalSize := len(currBytes)
 
 			parsedBytes, err := BytesFromJavaScriptObject(currBytes)
@@ -207,9 +197,6 @@ func (a ActiveDirectoryParser) Parse(scanner *bufio.Scanner, blob storage.Blob, 
 	return func(yield func(response ParsedLogResponse) bool) {
 		for scanner.Scan() {
 			currBytes := scanner.Bytes()
-			if isBlank(currBytes) {
-				continue
-			}
 			originalSize := len(currBytes)
 			scrubbedBytes := piiScrubber.Scrub(currBytes)
 
@@ -250,9 +237,6 @@ func (a AzureLogParser) Parse(scanner *bufio.Scanner, blob storage.Blob, piiScru
 	return func(yield func(response ParsedLogResponse) bool) {
 		for scanner.Scan() {
 			currBytes := scanner.Bytes()
-			if isBlank(currBytes) {
-				continue
-			}
 			originalSize := len(currBytes)
 			currLog, err := NewLog(currBytes, blob, piiScrubber, int64(originalSize))
 			response := ParsedLogResponse{}

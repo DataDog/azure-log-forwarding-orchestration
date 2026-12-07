@@ -6,7 +6,6 @@ package logs
 
 import (
 	// stdlib
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,20 +95,10 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 	if blob.IsJson() {
 		err := json.Unmarshal(logBytes, &currLog)
 		if err != nil {
-			if isTruncatedJSON(err, logBytes) {
+			if err.Error() == "unexpected end of JSON input" {
 				return nil, ErrIncompleteLogFile
 			}
-			// Azure occasionally emits a line that is not valid JSON, for example an unquoted base64
-			// `properties` value. Returning the error would end the run at this line and drop it, so
-			// forward the line as-is, using its own timestamp when it can be read.
-			log.WithError(err).WithField("blob", blob.Name).Warn("Unable to parse log as JSON; forwarding it unparsed")
-			var syntaxErr *json.SyntaxError
-			if errors.As(err, &syntaxErr) {
-				// Nothing was decoded, so read what we can from the text.
-				currLog = salvageAzureLog(logBytes)
-			}
-			// Otherwise the line is valid JSON with a field of an unexpected type, and the fields that did
-			// decode are kept.
+			return nil, err
 		}
 	}
 
@@ -126,43 +115,6 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 	currLog.Blob = blob.Name
 
 	return currLog.ToLog(scrubber)
-}
-
-// isTruncatedJSON reports whether the line ended before the JSON value was complete. Besides "unexpected end of JSON
-// input", up to Go 1.26 a cut inside a number, escape or literal is reported as an invalid character at the end of the input.
-func isTruncatedJSON(err error, logBytes []byte) bool {
-	if err.Error() == "unexpected end of JSON input" {
-		return true
-	}
-	var syntaxErr *json.SyntaxError
-	return errors.As(err, &syntaxErr) &&
-		strings.HasPrefix(err.Error(), "invalid character ' '") &&
-		syntaxErr.Offset >= int64(len(bytes.TrimRight(logBytes, " \t\r\n")))
-}
-
-// salvageAzureLog reads the timestamp from a line that is not valid JSON. Only a `time` that is the first key is
-// used, so a nested `time` is never picked up. If it is missing or unparseable the time is left zero, and NewLog
-// falls back to the blob's last modified time. The resource ID comes from the blob name, which is the same resource.
-func salvageAzureLog(logBytes []byte) azureLog {
-	var salvaged azureLog
-	// Token reads one token at a time without validating the rest of the line.
-	decoder := json.NewDecoder(bytes.NewReader(logBytes))
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return salvaged
-	}
-	if key, err := decoder.Token(); err != nil || key != "time" {
-		return salvaged
-	}
-	value, err := decoder.Token()
-	if err != nil {
-		return salvaged
-	}
-	if timeText, ok := value.(string); ok {
-		if parsed, err := parseTime(timeText); err == nil {
-			salvaged.Time = AzureLogTime(parsed)
-		}
-	}
-	return salvaged
 }
 
 // RawLength returns the length of the original Azure log content.
