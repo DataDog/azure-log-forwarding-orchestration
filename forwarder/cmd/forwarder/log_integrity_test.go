@@ -1,0 +1,748 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026 Datadog, Inc.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/DataDog/datadog-api-client-go/v2/api/datadogV2"
+	log "github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/cursor"
+	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/environment"
+	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/logs"
+	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/storage"
+	storagemocks "github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/storage/mocks"
+)
+
+type integrityFamily string
+
+const (
+	integrityAzure    integrityFamily = "Azure"
+	integrityFunction integrityFamily = "FunctionApp"
+	integrityAD       integrityFamily = "ActiveDirectory"
+	integrityVNet     integrityFamily = "VNet"
+	integrityNSG      integrityFamily = "NSG"
+)
+
+type integrityCase struct {
+	name      string
+	family    integrityFamily
+	container string
+	seed      []byte
+	clock     time.Time
+	split     bool
+}
+
+func (c integrityCase) flow() bool { return c.family == integrityVNet || c.family == integrityNSG }
+
+func integrityFixture(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("../../internal/logs/fixtures", path))
+	require.NoError(t, err)
+	return data
+}
+
+var integrityTime = regexp.MustCompile(`"time"\s*:\s*"([^"]+)"`)
+
+func integrityRecordTime(t *testing.T, data []byte) time.Time {
+	t.Helper()
+	match := integrityTime.FindSubmatch(data)
+	require.Len(t, match, 2, "fixture time")
+	for _, layout := range []string{time.RFC3339Nano, "01/02/2006 15:04:05", "1/2/2006 3:04:05 PM"} {
+		if parsed, err := time.Parse(layout, string(match[1])); err == nil {
+			return parsed
+		}
+	}
+	t.Fatalf("unsupported fixture time %q", match[1])
+	return time.Time{}
+}
+
+func integrityLineCases(t *testing.T) []integrityCase {
+	t.Helper()
+	var cases []integrityCase
+	add := func(family integrityFamily, name, container, fixture string, selectLine func([]byte) bool) {
+		for _, line := range bytes.Split(integrityFixture(t, fixture), []byte{'\n'}) {
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 || (selectLine != nil && !selectLine(line)) {
+				continue
+			}
+			c := integrityCase{name: name, family: family, container: container, seed: bytes.Clone(line)}
+			if name == "LAW" {
+				c.clock = time.Date(2026, 12, 7, 12, 5, 0, 0, time.UTC)
+			} else {
+				c.clock = integrityRecordTime(t, line).Add(5 * time.Minute)
+			}
+			cases = append(cases, c)
+			return
+		}
+		t.Fatalf("no matching complete seed: %s/%s in %s", family, name, fixture)
+	}
+	azure := "insights-logs-kube-audit"
+	add(integrityAzure, "AKS", azure, "aks_logs.json", nil)
+	add(integrityAzure, "LAW", azure, "law_logs.json", nil)
+	add(integrityAzure, "WorkflowRuntime", azure, "workflowruntime_logs.json", nil)
+	for _, category := range []string{"ContainerAppConsoleLogs", "ContainerAppSystemLogs"} {
+		add(integrityAzure, category, azure, "container_app_logs.json", func(b []byte) bool { return bytes.Contains(b, []byte(category)) })
+	}
+	for _, kind := range []string{"string", "integer"} {
+		add(integrityAzure, "level-"+kind, azure, "logs_with_level_as_int_or_string.json", func(b []byte) bool {
+			var m map[string]any
+			require.NoError(t, json.Unmarshal(b, &m))
+			_, isString := m["level"].(string)
+			return isString == (kind == "string")
+		})
+	}
+	for _, variant := range []struct{ name, fixture string }{
+		{"JavaScript", "function_app_logs.json"}, {"US-short-time", "function_app_logs_with_usa_short_timestamp.json"},
+	} {
+		add(integrityFunction, variant.name, "insights-logs-functionapplogs", variant.fixture, nil)
+	}
+	for _, row := range []struct{ container, fixture string }{
+		{"auditlogs", "audit_logs"}, {"signinlogs", "sign_in_logs"}, {"noninteractiveusersigninlogs", "non_interactive_user_sign_in_logs"},
+		{"serviceprincipalsigninlogs", "service_principal_sign_in_logs"}, {"microsoftserviceprincipalsigninlogs", "microsoft_service_principal_sign_in_logs"},
+		{"managedidentitysigninlogs", "managed_identity_sign_in_logs"}, {"riskyusers", "risky_users_logs"}, {"userriskevents", "user_risk_event_logs"},
+		{"microsoftgraphactivitylogs", "ms_graph_activity_logs"},
+	} {
+		add(integrityAD, row.container, "insights-logs-"+row.container, "activedirectory/"+row.fixture+".json", nil)
+	}
+	cases = append(cases, integrityCase{name: "ApplicationGateway", family: integrityAzure, container: azure,
+		seed:  []byte(`{"time":"2026-12-07T12:00:00Z","resourceId":"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.Network/applicationGateways/test","category":"ApplicationGatewayAccessLog","properties":"eyJodHRwU3RhdHVzIjo1MDB9"}`),
+		clock: time.Date(2026, 12, 7, 12, 5, 0, 0, time.UTC)})
+	return cases
+}
+
+func integrityFlowCases(t *testing.T) []integrityCase {
+	t.Helper()
+	var cases []integrityCase
+	for _, row := range []struct {
+		family             integrityFamily
+		container, fixture string
+	}{
+		{integrityVNet, logs.VnetFlowEventContainer, "vnetflowevent_logs.json"},
+		{integrityNSG, logs.NetworkSecurityGroupFlowEventContainer, "networksecuritygroupflowevent_logs.json"},
+	} {
+		records := flowRecords(t, string(integrityFixture(t, "flowevent/"+row.fixture)))
+		require.GreaterOrEqual(t, len(records), 2)
+		expected := []int{22, 26}
+		if row.family == integrityNSG {
+			expected = []int{23, 21}
+		}
+		for i := 0; i < 2; i++ {
+			require.Equal(t, expected[i], integrityTupleCount(t, records[i]))
+		}
+		var compact bytes.Buffer
+		require.NoError(t, json.Compact(&compact, records[0]))
+		seed := compact.Bytes()
+		for _, split := range []bool{false, true} {
+			mode := "bundled"
+			if split {
+				mode = "split"
+			}
+			c := integrityCase{name: mode, family: row.family, container: row.container, seed: bytes.Clone(seed), clock: integrityRecordTime(t, seed).Add(5 * time.Minute), split: split}
+			cases = append(cases, c)
+			if row.family == integrityNSG {
+				c.name = "v1-" + mode
+				c.seed = integrityNSGVersionOne(t, seed)
+				cases = append(cases, c)
+			}
+		}
+	}
+	return cases
+}
+
+func integrityTupleCount(t *testing.T, data []byte) int {
+	t.Helper()
+	var value any
+	require.NoError(t, json.Unmarshal(data, &value))
+	count := 0
+	var visit func(any)
+	visit = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for key, child := range v {
+				if key == "flowTuples" {
+					count += len(child.([]any))
+				} else {
+					visit(child)
+				}
+			}
+		case []any:
+			for _, child := range v {
+				visit(child)
+			}
+		}
+	}
+	visit(value)
+	require.Positive(t, count)
+	return count
+}
+
+func integrityNSGVersionOne(t *testing.T, seed []byte) []byte {
+	t.Helper()
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(seed, &record))
+	properties := record["properties"].(map[string]any)
+	properties["Version"] = 1
+	for _, group := range properties["flows"].([]any) {
+		for _, nic := range group.(map[string]any)["flows"].([]any) {
+			tuples := nic.(map[string]any)["flowTuples"].([]any)
+			for i, tuple := range tuples {
+				parts := strings.Split(tuple.(string), ",")
+				require.GreaterOrEqual(t, len(parts), 8)
+				tuples[i] = strings.Join(parts[:8], ",")
+			}
+		}
+	}
+	return integrityJSON(t, record)
+}
+
+func integrityJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	b, err := json.Marshal(value)
+	require.NoError(t, err)
+	return b
+}
+
+func (c integrityCase) setup(t *testing.T) {
+	t.Helper()
+	t.Setenv(environment.ControlPlaneId, "integrity-control-plane")
+	t.Setenv(environment.SplitVnetFlowTuples, strconv.FormatBool(c.split))
+	t.Setenv(environment.SplitNSGFlowTuples, strconv.FormatBool(c.split))
+}
+
+func (c integrityCase) blob() storage.Blob {
+	b := newBlob("integrity", c.container)
+	b.LastModified = c.clock.Add(-5 * time.Minute)
+	return b
+}
+
+func (c integrityCase) marked(t *testing.T, marker string, minutes int) []byte {
+	t.Helper()
+	if c.flow() {
+		tm := integrityRecordTime(t, c.seed).Add(time.Duration(minutes) * time.Minute)
+		return integrityTime.ReplaceAll(c.seed, []byte(`"time":"`+tm.Format(time.RFC3339Nano)+`"`))
+	}
+	require.Equal(t, byte('{'), c.seed[0])
+	require.Equal(t, byte('}'), c.seed[len(c.seed)-1])
+	return []byte(string(c.seed[:len(c.seed)-1]) + `,"integrityMarker":"` + marker + `"}`)
+}
+
+func (c integrityCase) document(t *testing.T, records ...[]byte) []byte {
+	t.Helper()
+	if !c.flow() {
+		return bytes.Join(records, []byte{'\n'})
+	}
+	// Deliberately concatenate here: malformed records cannot pass json.Marshal.
+	return []byte(`{"records":[` + string(bytes.Join(records, []byte{','})) + `]}`)
+}
+
+func (c integrityCase) expectedCount(t *testing.T) int {
+	if c.flow() && c.split {
+		return integrityTupleCount(t, c.seed)
+	}
+	return 1
+}
+
+type integritySubmitter struct{ messages []string }
+
+func (s *integritySubmitter) SubmitLog(_ context.Context, body []datadogV2.HTTPLogItem, _ ...datadogV2.SubmitLogOptionalParameters) (any, *http.Response, error) {
+	for _, item := range body {
+		s.messages = append(s.messages, strings.Clone(item.Message))
+	}
+	return nil, &http.Response{StatusCode: http.StatusAccepted}, nil
+}
+
+func integrityFunctionPreflight(t *testing.T, data []byte, blob storage.Blob) {
+	t.Helper()
+	defer func() {
+		if p := recover(); p != nil {
+			t.Fatalf("FunctionApp panic-safety preflight: %v; input %s", p, data)
+		}
+	}()
+	reader := io.NopCloser(bytes.NewReader(data))
+	defer reader.Close()
+	seq, _, err := logs.Parse(reader, blob, newMockPiiScrubber(gomock.NewController(t)))
+	require.NoError(t, err)
+	for result := range seq {
+		t.Logf("FunctionApp preflight: parsed=%t err=%v", result.ParsedLog != nil, result.Err)
+	}
+}
+
+func forwardIntegrityBlob(t *testing.T, c integrityCase, data []byte, checkpoints *cursor.Cursors, start int64, blob storage.Blob) ([]string, error) {
+	t.Helper()
+	require.Less(t, len(data), logs.MaxLogSize)
+	if !strings.HasSuffix(blob.Name, ".txt") {
+		require.True(t, strings.HasSuffix(blob.Name, ".json"))
+	}
+	require.NotContains(t, strings.ToLower(blob.ResourceId()), "lfostorageintegrity-control-plane")
+	blob.ContentLength = int64(len(data))
+	if c.family == integrityFunction {
+		integrityFunctionPreflight(t, data[start:], blob)
+	}
+	ctrl := gomock.NewController(t)
+	client := storagemocks.NewMockAzureBlobClient(ctrl)
+	client.EXPECT().DownloadStream(gomock.Any(), blob.Container.Name, blob.Name, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _, _ string, options *azblob.DownloadStreamOptions) (azblob.DownloadStreamResponse, error) {
+			begin := options.Range.Offset
+			end := begin + options.Range.Count
+			expectedStart := start
+			if c.flow() {
+				expectedStart = 0
+			}
+			if begin < 0 || end < begin || end > int64(len(data)) || end != blob.ContentLength || begin != expectedStart {
+				t.Errorf("invalid download range: [%d,%d), expected [%d,%d)", begin, end, expectedStart, blob.ContentLength)
+				return azblob.DownloadStreamResponse{}, fmt.Errorf("invalid integrity download range")
+			}
+			reader := io.NopCloser(bytes.NewReader(data[begin:end]))
+			t.Cleanup(func() { require.NoError(t, reader.Close()) })
+			response := azblob.DownloadStreamResponse{}
+			response.Body = reader
+			return response, nil
+		})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out := make(chan *logs.Log)
+	done := make(chan error, 1)
+	go func() {
+		defer close(out)
+		done <- getLogs(ctx, storage.NewClient(client), checkpoints, blob, newMockPiiScrubber(ctrl), out)
+	}()
+	var collected []*logs.Log
+	for item := range out {
+		collected = append(collected, item)
+	}
+	producerErr := <-done
+	input := make(chan *logs.Log, len(collected))
+	for _, item := range collected {
+		input <- item
+	}
+	close(input)
+	submitter := &integritySubmitter{}
+	require.NoError(t, processLogs(ctx, logs.NewClient(submitter), func() time.Time { return c.clock }, log.NewEntry(nullLogger()), input, make(chan string, len(collected)), make(chan resourceBytes, len(collected))))
+	require.NoError(t, ctx.Err(), "integrity pipeline deadline")
+	return submitter.messages, producerErr
+}
+
+func integrityCanonical(message string) string {
+	var v any
+	if json.Unmarshal([]byte(message), &v) == nil {
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+	return message
+}
+
+func integrityMultiset(messages []string) map[string]int {
+	out := map[string]int{}
+	for _, message := range messages {
+		out[integrityCanonical(message)]++
+	}
+	return out
+}
+
+func assertIntegrityMessages(t *testing.T, actual, lower, upper []string) {
+	t.Helper()
+	got, minimum, maximum := integrityMultiset(actual), integrityMultiset(lower), integrityMultiset(upper)
+	for message, count := range got {
+		if count > maximum[message] {
+			t.Errorf("message outside valid multiset (got %d, allowed %d): %s", count, maximum[message], message)
+		}
+	}
+	for message, count := range minimum {
+		if got[message] < count {
+			t.Errorf("missing complete prefix message (got %d, need %d): %s", got[message], count, message)
+		}
+	}
+}
+
+func integrityDisjoint(t *testing.T, twin, controls []string) {
+	t.Helper()
+	valid := integrityMultiset(controls)
+	for message := range integrityMultiset(twin) {
+		require.Zero(t, valid[message], "bad-record twin must differ from valid controls: %s", message)
+	}
+}
+
+func integrityParse(t *testing.T, c integrityCase, data []byte, stream bool, checkpoint int64) ([]string, error, int64) {
+	t.Helper()
+	blob := c.blob()
+	scrubber := newMockPiiScrubber(gomock.NewController(t))
+	var messages []string
+	var parseErr error
+	var end int64
+	collect := func(item *logs.Log) {
+		require.NotNil(t, item)
+		require.False(t, item.Time.Before(c.clock.Add(-logs.MaxLogAge)))
+		require.False(t, item.Time.After(c.clock))
+		require.Less(t, item.ScrubbedByteSize, int64(logs.MaxLogSize))
+		if c.name == "LAW" {
+			require.Equal(t, blob.LastModified, item.Time)
+		}
+		messages = append(messages, string(item.Content))
+	}
+	if stream {
+		for result := range logs.ParseFlowEvents(bytes.NewReader(data), blob, scrubber, checkpoint) {
+			if result.Err != nil {
+				require.Empty(t, result.ParsedLogs, "error response contains logs")
+				parseErr = errors.Join(parseErr, result.Err)
+			}
+			for _, item := range result.ParsedLogs {
+				collect(item)
+			}
+			if result.EndOffset > 0 {
+				end = result.EndOffset
+			}
+		}
+	} else {
+		if c.family == integrityFunction {
+			integrityFunctionPreflight(t, data, blob)
+		}
+		reader := io.NopCloser(bytes.NewReader(data))
+		defer reader.Close()
+		seq, _, err := logs.Parse(reader, blob, scrubber)
+		require.NoError(t, err)
+		for result := range seq {
+			if result.Err != nil {
+				require.Nil(t, result.ParsedLog, "error response contains log")
+				parseErr = errors.Join(parseErr, result.Err)
+			}
+			if result.ParsedLog != nil {
+				collect(result.ParsedLog)
+			}
+		}
+	}
+	return messages, parseErr, end
+}
+
+type integrityCorruption struct {
+	name        string
+	bad         []byte
+	missingHead bool
+	incomplete  bool
+}
+
+func integrityCorruptions(t *testing.T, c integrityCase, twin []byte) []integrityCorruption {
+	t.Helper()
+	result := []integrityCorruption{
+		{name: "malformed", bad: append([]byte(`{"broken":!,`), twin[1:]...)},
+		{name: "truncated-quoted-value", bad: append(bytes.Clone(twin[:len(twin)-1]), []byte(`,"cut":"unterminated`)...), incomplete: c.family == integrityAzure},
+	}
+	if !c.flow() {
+		result = append(result, integrityCorruption{name: "missing-head", bad: bytes.Clone(twin[1:]), missingHead: true})
+	}
+	replace := func(key string, value any) []byte {
+		if c.family == integrityFunction {
+			pattern := regexp.MustCompile(`"` + key + `"\s*:\s*"[^"]*"`)
+			require.True(t, pattern.Match(twin))
+			return pattern.ReplaceAll(twin, []byte(`"`+key+`":`+string(integrityJSON(t, value))))
+		}
+		var m map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(twin, &m))
+		m[key] = integrityJSON(t, value)
+		return integrityJSON(t, m)
+	}
+	if c.family == integrityAzure || c.family == integrityFunction {
+		result = append(result, integrityCorruption{name: "category-number", bad: replace("category", 42)})
+		// LAW intentionally has no decoder-recognized time, so retain its untouched control.
+		if c.name != "LAW" {
+			result = append(result, integrityCorruption{name: "invalid-timestamp", bad: replace("time", "invalid-time")})
+		}
+	}
+	if c.family == integrityAzure {
+		for _, cut := range []struct{ name, value string }{{"literal", "tru"}, {"number", "1e"}, {"escape", `"bad\`}} {
+			result = append(result, integrityCorruption{name: "cut-" + cut.name, bad: []byte(string(twin[:len(twin)-1]) + `,"cut":` + cut.value)})
+		}
+		result = append(result, integrityCorruption{name: "trailing-garbage", bad: append(bytes.Clone(twin), []byte(" garbage")...)})
+		if c.name == "ApplicationGateway" {
+			bad := bytes.Replace(twin, []byte(`"eyJodHRwU3RhdHVzIjo1MDB9"`), []byte(`eyJodHRwU3RhdHVzIjo1MDB9`), 1)
+			require.NotEqual(t, string(twin), string(bad))
+			result = append(result, integrityCorruption{name: "historical-unquoted-properties", bad: bad})
+		}
+	}
+	if c.family == integrityAD {
+		for _, key := range []string{"time", "category", "resourceId"} {
+			var m map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(twin, &m))
+			delete(m, key)
+			result = append(result, integrityCorruption{name: "missing-" + key, bad: integrityJSON(t, m)})
+		}
+		result = append(result, integrityCorruption{name: "invalid-resourceId", bad: replace("resourceId", "/subscriptions/wrong-scope")}, integrityCorruption{name: "invalid-timestamp", bad: replace("time", "invalid-time")})
+	}
+	if c.flow() {
+		result = append(result, integrityCorruption{name: "invalid-time-type", bad: replace("time", 42)})
+	}
+	return result
+}
+
+// Positive controls and negative inputs share the catalog, including their real dispatch metadata.
+func integrityCases(t *testing.T) []integrityCase {
+	return append(integrityLineCases(t), integrityFlowCases(t)...)
+}
+
+func TestLogIntegritySubmission(t *testing.T) {
+	for _, c := range integrityCases(t) {
+		t.Run(string(c.family)+"/"+c.name, func(t *testing.T) {
+			c.setup(t)
+			prefix, twin, suffix := c.marked(t, "prefix", 0), c.marked(t, "BAD_SENTINEL", 1), c.marked(t, "suffix", 2)
+			submit := func(t *testing.T, data []byte, start int64) []string {
+				checkpoints := cursor.New(nil)
+				blob := c.blob()
+				checkpoints.Set(blob.Container.Name, blob.Name, start)
+				messages, _ := forwardIntegrityBlob(t, c, data, checkpoints, start, blob)
+				return messages
+			}
+			control := func(record []byte) []string {
+				messages := submit(t, c.document(t, record), 0)
+				require.Len(t, messages, c.expectedCount(t))
+				return messages
+			}
+			prefixMessages, twinMessages, suffixMessages := control(prefix), control(twin), control(suffix)
+			allowed := append(append([]string{}, prefixMessages...), suffixMessages...)
+			integrityDisjoint(t, twinMessages, allowed)
+			for _, bad := range integrityCorruptions(t, c, twin) {
+				t.Run(bad.name, func(t *testing.T) {
+					for _, arrangement := range []string{"bad-only", "prefix-bad", "prefix-bad-suffix"} {
+						t.Run(arrangement, func(t *testing.T) {
+							records := [][]byte{bad.bad}
+							var lower, upper []string
+							if arrangement != "bad-only" {
+								records = append([][]byte{prefix}, records...)
+								lower = prefixMessages
+								upper = prefixMessages
+							}
+							if arrangement == "prefix-bad-suffix" {
+								records = append(records, suffix)
+								upper = allowed
+							}
+							data := c.document(t, records...)
+							// A final truncated record has no envelope or newline added after the cut.
+							if c.flow() && bad.name == "truncated-quoted-value" && arrangement != "prefix-bad-suffix" {
+								data = data[:len(data)-2]
+							}
+							assertIntegrityMessages(t, submit(t, data, 0), lower, upper)
+						})
+					}
+					if bad.missingHead {
+						t.Run("mid-line-cursor", func(t *testing.T) { assertIntegrityMessages(t, submit(t, twin, 1), nil, nil) })
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestLogIntegrityParsers(t *testing.T) {
+	for _, c := range integrityCases(t) {
+		t.Run(string(c.family)+"/"+c.name, func(t *testing.T) {
+			c.setup(t)
+			prefix, twin, suffix := c.marked(t, "prefix", 0), c.marked(t, "BAD_SENTINEL", 1), c.marked(t, "suffix", 2)
+			apis := []bool{false}
+			if c.flow() {
+				apis = append(apis, true)
+			}
+			for _, stream := range apis {
+				name := "scanner"
+				if stream {
+					name = "stream"
+				}
+				t.Run(name, func(t *testing.T) {
+					control := func(record []byte) []string {
+						messages, err, _ := integrityParse(t, c, c.document(t, record), stream, 0)
+						require.NoError(t, err)
+						require.Len(t, messages, c.expectedCount(t))
+						return messages
+					}
+					p, b, s := control(prefix), control(twin), control(suffix)
+					allowed := append(append([]string{}, p...), s...)
+					integrityDisjoint(t, b, allowed)
+					for _, bad := range integrityCorruptions(t, c, twin) {
+						t.Run(bad.name, func(t *testing.T) {
+							for _, arrangement := range []string{"bad-only", "prefix-bad", "prefix-bad-suffix"} {
+								t.Run(arrangement, func(t *testing.T) {
+									data := c.document(t, bad.bad)
+									var lower, upper []string
+									if arrangement != "bad-only" {
+										lower = p
+										upper = p
+										if c.flow() && stream {
+											data = c.document(t, prefix, bad.bad)
+										} else {
+											data = append(append(c.document(t, prefix), '\n'), data...)
+										}
+									}
+									if arrangement == "prefix-bad-suffix" {
+										upper = allowed
+										if c.flow() && stream {
+											data = c.document(t, prefix, bad.bad, suffix)
+										} else {
+											data = append(append(data, '\n'), c.document(t, suffix)...)
+										}
+									}
+									if c.flow() && bad.name == "truncated-quoted-value" && arrangement != "prefix-bad-suffix" {
+										data = data[:len(data)-2]
+									}
+									messages, err, _ := integrityParse(t, c, data, stream, 0)
+									assertIntegrityMessages(t, messages, lower, upper)
+									require.Error(t, err, "bad record must be rejected")
+									if bad.incomplete {
+										require.ErrorIs(t, err, logs.ErrIncompleteLogFile)
+									}
+								})
+							}
+						})
+					}
+					if stream {
+						for _, bad := range []string{`{}`, `{"records":{}}`, `[]`} {
+							messages, err, _ := integrityParse(t, c, []byte(bad), true, 0)
+							assertIntegrityMessages(t, messages, nil, nil)
+							require.Error(t, err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestLogIntegrityCompatibility(t *testing.T) {
+	// All fixture-backed accepted variants also run as positive controls in the shared catalog.
+	for _, c := range integrityLineCases(t) {
+		t.Run(string(c.family)+"/"+c.name, func(t *testing.T) {
+			c.setup(t)
+			expected, err, _ := integrityParse(t, c, c.seed, false, 0)
+			require.NoError(t, err)
+			require.Len(t, expected, 1)
+			got, err := forwardIntegrityBlob(t, c, c.seed, cursor.New(nil), 0, c.blob())
+			require.NoError(t, err)
+			assertIntegrityMessages(t, got, expected, expected)
+		})
+	}
+	t.Run("Azure/raw-text", func(t *testing.T) {
+		c := integrityLineCases(t)[0]
+		c.setup(t)
+		for _, newline := range []bool{false, true} {
+			t.Run(strconv.FormatBool(newline), func(t *testing.T) {
+				data := []byte("accepted plain text")
+				if newline {
+					data = append(data, '\n')
+				}
+				blob := c.blob()
+				blob.Name = strings.TrimSuffix(blob.Name, ".json") + ".txt"
+				messages, err := forwardIntegrityBlob(t, c, data, cursor.New(nil), 0, blob)
+				require.NoError(t, err)
+				require.Equal(t, []string{"accepted plain text"}, messages)
+			})
+		}
+	})
+	t.Run("FunctionApp/value-kinds", func(t *testing.T) {
+		c := integrityCase{name: "value-kinds", family: integrityFunction, container: "insights-logs-functionapplogs", clock: time.Date(2026, 12, 7, 12, 5, 0, 0, time.UTC)}
+		c.setup(t)
+		data := []byte(`{"time":"2026-12-07T12:00:00Z","category":"FunctionAppLogs","properties":{'nested':{'value':'ok'},'array':[1,'two',true,null],'string':'ok','number':42,'boolean':true,'null':null}}`)
+		messages, err := forwardIntegrityBlob(t, c, data, cursor.New(nil), 0, c.blob())
+		require.NoError(t, err)
+		require.Len(t, messages, 1)
+		var got map[string]any
+		require.NoError(t, json.Unmarshal([]byte(messages[0]), &got))
+		require.Equal(t, map[string]any{"nested": map[string]any{"value": "ok"}, "array": []any{float64(1), "two", true, nil}, "string": "ok", "number": float64(42), "boolean": true, "null": nil}, got["properties"])
+	})
+	for _, c := range integrityFlowCases(t) {
+		if !c.split {
+			continue
+		}
+		t.Run(string(c.family)+"/"+c.name+"/bundled-fallback", func(t *testing.T) {
+			c.setup(t)
+			var value map[string]any
+			require.NoError(t, json.Unmarshal(c.seed, &value))
+			// Keep just one valid tuple followed by a bad optional tuple. A partial split
+			// and the required bundled fallback have equal counts but different content.
+			if c.family == integrityVNet {
+				flows := value["flowRecords"].(map[string]any)["flows"].([]any)
+				group := flows[0].(map[string]any)["flowGroups"].([]any)[0].(map[string]any)
+				group["flowTuples"] = []any{group["flowTuples"].([]any)[0], "invalid-optional-tuple"}
+				flows[0].(map[string]any)["flowGroups"] = []any{group}
+				value["flowRecords"].(map[string]any)["flows"] = flows[:1]
+			} else {
+				properties := value["properties"].(map[string]any)
+				flows := properties["flows"].([]any)
+				nic := flows[0].(map[string]any)["flows"].([]any)[0].(map[string]any)
+				nic["flowTuples"] = []any{nic["flowTuples"].([]any)[0], "invalid-optional-tuple"}
+				flows[0].(map[string]any)["flows"] = []any{nic}
+				properties["flows"] = flows[:1]
+			}
+			raw := integrityJSON(t, value)
+			require.Equal(t, 2, integrityTupleCount(t, raw))
+			data := c.document(t, raw)
+			messages, err := forwardIntegrityBlob(t, c, data, cursor.New(nil), 0, c.blob())
+			require.NoError(t, err)
+			assertIntegrityMessages(t, messages, []string{string(raw)}, []string{string(raw)})
+		})
+	}
+}
+
+func TestLogIntegrityFlowRetry(t *testing.T) {
+	for _, c := range integrityFlowCases(t) {
+		t.Run(string(c.family)+"/"+c.name, func(t *testing.T) {
+			c.setup(t)
+			first, second := c.marked(t, "prefix", 0), c.marked(t, "BAD_SENTINEL", 1)
+			full := c.document(t, first, second)
+			// Independently measure record one's boundary in the exact bytes used for both snapshots.
+			decoder := json.NewDecoder(bytes.NewReader(full))
+			for _, expected := range []any{json.Delim('{'), "records", json.Delim('[')} {
+				token, err := decoder.Token()
+				require.NoError(t, err)
+				require.Equal(t, expected, token)
+			}
+			var record json.RawMessage
+			require.NoError(t, decoder.Decode(&record))
+			boundary := decoder.InputOffset()
+			broken := full[:boundary+int64(len(second)/2)]
+			require.True(t, bytes.HasPrefix(full, broken))
+			p, err, _ := integrityParse(t, c, c.document(t, first), true, 0)
+			require.NoError(t, err)
+			require.Len(t, p, c.expectedCount(t))
+			s, err, _ := integrityParse(t, c, c.document(t, second), true, 0)
+			require.NoError(t, err)
+			require.Len(t, s, c.expectedCount(t))
+			integrityDisjoint(t, s, p)
+			t.Run("submission", func(t *testing.T) {
+				checkpoints := cursor.New(nil)
+				blob := c.blob()
+				messages, err := forwardIntegrityBlob(t, c, broken, checkpoints, 0, blob)
+				assertIntegrityMessages(t, messages, p, p)
+				require.Error(t, err)
+				require.Equal(t, boundary, checkpoints.Get(blob.Container.Name, blob.Name))
+				messages, err = forwardIntegrityBlob(t, c, full, checkpoints, boundary, blob)
+				assertIntegrityMessages(t, messages, s, s)
+				require.NoError(t, err)
+				require.Equal(t, int64(len(full)), checkpoints.Get(blob.Container.Name, blob.Name))
+			})
+			t.Run("stream", func(t *testing.T) {
+				messages, err, checkpoint := integrityParse(t, c, broken, true, 0)
+				assertIntegrityMessages(t, messages, p, p)
+				require.Error(t, err)
+				require.Equal(t, boundary, checkpoint)
+				messages, err, _ = integrityParse(t, c, full, true, checkpoint)
+				assertIntegrityMessages(t, messages, s, s)
+				require.NoError(t, err)
+			})
+		})
+	}
+}
