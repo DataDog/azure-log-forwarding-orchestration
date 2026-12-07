@@ -103,7 +103,13 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 			// `properties` value. Returning the error would end the run at this line and drop it, so
 			// forward the line as-is, using its own timestamp when it can be read.
 			log.WithError(err).WithField("blob", blob.Name).Warn("Unable to parse log as JSON; forwarding it unparsed")
-			currLog = salvageAzureLog(logBytes)
+			var syntaxErr *json.SyntaxError
+			if errors.As(err, &syntaxErr) {
+				// Nothing was decoded, so read what we can from the text.
+				currLog = salvageAzureLog(logBytes)
+			}
+			// Otherwise the line is valid JSON with a field of an unexpected type, and the fields that did
+			// decode are kept.
 		}
 	}
 
@@ -122,7 +128,8 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 	return currLog.ToLog(scrubber)
 }
 
-var salvageTimePattern = regexp.MustCompile(`"time"\s*:\s*"([^"\\]*)"`)
+// salvageTimePattern only matches a `time` that is the first key, so a nested `time` is never picked up.
+var salvageTimePattern = regexp.MustCompile(`^\s*\{\s*"time"\s*:\s*"([^"\\]*)"`)
 
 // salvageAzureLog reads the timestamp from a line that is not valid JSON. If it is missing or unparseable the
 // time is left zero, and NewLog falls back to the blob's last modified time. The resource ID comes from the

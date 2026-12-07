@@ -613,3 +613,112 @@ func TestParseUnparseableLogs(t *testing.T) {
 		assert.ErrorIs(t, parseErr, logs.ErrIncompleteLogFile)
 	})
 }
+
+func TestParseUnparseableLogEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	const (
+		agwResourceId = "/subscriptions/0B62A232-B8DB-4380-9DA6-640F7272ED6D/resourceGroups/RG/providers/Microsoft.Network/applicationGateways/AGW1"
+		agwContainer  = "insights-logs-applicationgatewayaccesslog"
+		agwPrefix     = `{"time":"2026-12-02T15:00:00Z","resourceId":"` + agwResourceId + `","category":"ApplicationGatewayAccessLog"`
+	)
+	blobLastModified := time.Date(2026, 12, 2, 15, 59, 0, 0, time.UTC)
+	validLine := agwPrefix + `,"properties":{"httpStatus":200}}`
+	// Azure writes properties as an unquoted base64 value when a request has invalid UTF-8.
+	unquotedPropertiesLine := agwPrefix + `,"properties":eyJodHRwU3RhdHVzIjo1MDB9}`
+
+	parse := func(t *testing.T, lines []string, scrubber logs.Scrubber) (parsedLogs []*logs.Log, totalBytes int, dataLength int) {
+		t.Helper()
+		data := []byte(strings.Join(lines, "\n") + "\n")
+		blob := newBlob(agwResourceId, agwContainer)
+		blob.LastModified = blobLastModified
+		if scrubber == nil {
+			scrubber = MockScrubber(t, data)
+		}
+
+		parsedLogsIter, totalBytesPtr, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), blob, scrubber)
+		require.NoError(t, err)
+		for parsedLog := range parsedLogsIter {
+			require.NoError(t, parsedLog.Err)
+			parsedLogs = append(parsedLogs, parsedLog.ParsedLog)
+		}
+		return parsedLogs, *totalBytesPtr, len(data)
+	}
+
+	t.Run("keeps the fields that decoded when a field has an unexpected type", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		wrongLevelType := agwPrefix + `,"level":3.5}`
+		timeWithoutZone := `{"time":"2026-12-02T15:00:02.1234567","category":"ApplicationGatewayAccessLog","level":"Error"}`
+
+		// WHEN
+		got, totalBytes, dataLength := parse(t, []string{wrongLevelType, timeWithoutZone}, nil)
+
+		// THEN
+		require.Len(t, got, 2)
+		assert.Equal(t, dataLength, totalBytes)
+
+		assert.Equal(t, wrongLevelType, string(got[0].Content))
+		assert.Equal(t, "ApplicationGatewayAccessLog", got[0].Category)
+		assert.Equal(t, time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC), got[0].Time)
+		assert.Equal(t, "Informational", got[0].Level)
+
+		// The time cannot be parsed, so it falls back to the blob's, but the other fields are kept.
+		assert.Equal(t, "ApplicationGatewayAccessLog", got[1].Category)
+		assert.True(t, got[1].Time.Equal(blobLastModified))
+		assert.Equal(t, "Error", got[1].Level)
+	})
+
+	t.Run("skips blank lines without stopping", func(t *testing.T) {
+		t.Parallel()
+		// WHEN
+		got, totalBytes, dataLength := parse(t, []string{validLine, "", "   ", validLine}, nil)
+
+		// THEN
+		assert.Len(t, got, 2)
+		assert.Equal(t, dataLength, totalBytes, "blank lines still count towards the cursor")
+	})
+
+	t.Run("scrubs lines that are not valid JSON", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		scrubber := logs.NewPiiScrubber(map[string]logs.ScrubberRuleConfig{
+			"base64": {Pattern: `eyJ[A-Za-z0-9]+`, Replacement: "[REDACTED]"},
+		})
+
+		// WHEN
+		got, _, _ := parse(t, []string{unquotedPropertiesLine}, scrubber)
+
+		// THEN
+		require.Len(t, got, 1)
+		assert.Contains(t, string(got[0].Content), `"properties":[REDACTED]}`)
+		assert.NotContains(t, string(got[0].Content), "eyJ")
+		assert.Equal(t, int64(len(got[0].Content)+1), got[0].ScrubbedByteSize)
+		assert.Equal(t, int64(len(unquotedPropertiesLine)), got[0].RawByteSize)
+	})
+
+	t.Run("only trusts a time that is the first key", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN
+		timeNotFirst := `{"properties":eyJ,"time":"2020-01-01T00:00:00Z"}`
+
+		// WHEN
+		got, _, _ := parse(t, []string{timeNotFirst}, nil)
+
+		// THEN
+		require.Len(t, got, 1)
+		assert.True(t, got[0].Time.Equal(blobLastModified))
+	})
+
+	t.Run("applies the age check to the timestamp read from the line", func(t *testing.T) {
+		t.Parallel()
+		// WHEN
+		got, _, _ := parse(t, []string{unquotedPropertiesLine}, nil)
+		require.Len(t, got, 1)
+		logger, _ := MockLogger()
+
+		// THEN
+		assert.True(t, got[0].Validate(func() time.Time { return time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC) }, logger))
+		assert.False(t, got[0].Validate(func() time.Time { return time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC) }, logger))
+	})
+}

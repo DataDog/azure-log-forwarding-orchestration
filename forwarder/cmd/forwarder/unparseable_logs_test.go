@@ -9,12 +9,14 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/logs"
+	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/storage"
 )
 
 // A blob with many lines that are not valid JSON must be processed in a single run. Previously the run ended at
@@ -44,11 +46,16 @@ func TestParseLogsWithUnparseableLines(t *testing.T) {
 	data := builder.String()
 	require.Equal(t, badLines, wantBad)
 
+	blob := storage.Blob{
+		Name:         "resourceId=/SUBSCRIPTIONS/0B62A232-B8DB-4380-9DA6-640F7272ED6D/RESOURCEGROUPS/RG/PROVIDERS/MICROSOFT.NETWORK/APPLICATIONGATEWAYS/AGW1/y=2026/m=12/d=02/h=15/m=00/PT1H.json",
+		Container:    storage.Container{Name: "insights-logs-applicationgatewayaccesslog"},
+		LastModified: time.Date(2026, 12, 2, 15, 59, 0, 0, time.UTC),
+	}
 	ctrl := gomock.NewController(t)
 	logsCh := make(chan *logs.Log, totalLines)
 
 	// WHEN
-	processedBytes, processedLogs, err := parseLogs(context.Background(), io.NopCloser(strings.NewReader(data)), newBlob("AGW1", "insights-logs-applicationgatewayaccesslog"), newMockPiiScrubber(ctrl), logsCh)
+	processedBytes, processedLogs, err := parseLogs(context.Background(), io.NopCloser(strings.NewReader(data)), blob, newMockPiiScrubber(ctrl), logsCh)
 	close(logsCh)
 
 	// THEN
