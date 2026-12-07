@@ -53,10 +53,36 @@ class ValidationError(Exception):
 
 
 class CLIError(ValidationError):
-    def __init__(self, category: str, returncode: int = 1, error_code: str | None = None):
+    def __init__(
+        self, category: str, returncode: int = 1, error_code: str | None = None, *, command: list[str] | None = None
+    ):
         code = f", code {error_code}" if error_code else ""
         super().__init__(f"Azure CLI failed ({category}{code}, exit {returncode}); raw output withheld")
         self.category = category
+        self.context = resource_read_context(command or [])
+
+
+def resource_read_context(args: list[str]) -> dict[str, str]:
+    if args[:2] not in (["resource", "show"], ["resource", "list"]):
+        return {}
+    context = {"operation": " ".join(args[:2])}
+
+    def value(flag: str) -> str:
+        return args[args.index(flag) + 1] if args.count(flag) == 1 and args.index(flag) + 1 < len(args) else ""
+
+    target = (
+        value("--ids")
+        if args[1] == "show"
+        else "/subscriptions/" + value("--subscription") + "/resourceGroups/" + value("--resource-group")
+    )
+    if len(target) <= 2048 and re.fullmatch(
+        r"/subscriptions/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/resourceGroups/[a-z0-9_().-]+"
+        r"(?:/providers/[a-z0-9_.-]+(?:/[a-z0-9_().-]+)+)?",
+        target,
+        re.I,
+    ):
+        context["target"] = target
+    return context
 
 
 def digest(value: Any) -> str:
@@ -264,7 +290,7 @@ class Azure:
                 start_new_session=True,
             )
         except FileNotFoundError:
-            raise CLIError("Azure CLI unavailable") from None
+            raise CLIError("Azure CLI unavailable", command=args) from None
         try:
             stdout, stderr = process.communicate(timeout=self.timeout)
         except BaseException as exc:
@@ -282,7 +308,7 @@ class Azure:
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
             if isinstance(exc, subprocess.TimeoutExpired):
-                raise CLIError("timeout") from None
+                raise CLIError("timeout", command=args) from None
             raise
         if process.returncode:
             rest_code = None
@@ -316,11 +342,12 @@ class Azure:
                 category,
                 process.returncode,
                 code.group(1) if code else rest_code if rest_code in absent_codes else None,
+                command=args,
             )
         try:
             result = json.loads(stdout) if stdout.strip() else None
         except ValueError:
-            raise CLIError("non-JSON response") from None
+            raise CLIError("non-JSON response", command=args) from None
         if (
             args[:4] == ["network", "traffic-manager", "profile", "create"]
             and isinstance(result, dict)
@@ -6942,6 +6969,11 @@ def main(argv: list[str] | None = None) -> int:
                             "type": type(exc).__name__,
                             "reason": str(exc) if isinstance(exc, ValidationError) else "Raw exception text withheld",
                             "time": datetime.now(UTC).isoformat(),
+                            **(
+                                {"azure_resource_read": exc.context}
+                                if isinstance(exc, CLIError) and exc.context
+                                else {}
+                            ),
                         },
                     )
                     raise

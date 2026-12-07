@@ -5340,6 +5340,76 @@ class TestLab(unittest.TestCase):
 
 
 class TestBoundaries(unittest.TestCase):
+    def test_failed_resource_reads_retain_sanitized_operation_and_target(self):
+        group = "/subscriptions/00000000-0000-0000-0000-00000000000a/resourceGroups/owned"
+        target = group + "/providers/Microsoft.App/jobs/resources-task-abcdef123456"
+        commands = [
+            (["resource", "show", "--ids", target], "resource show", target),
+            (
+                ["resource", "list", "--subscription", group.split("/")[2], "--resource-group", "owned"],
+                "resource list",
+                group,
+            ),
+        ]
+        for args, operation, expected in commands:
+            with self.subTest(operation=operation):
+                process = Mock(returncode=3)
+                process.communicate.return_value = ("", "ERROR: (ResourceNotFound) sig=private password=secret")
+                with (
+                    patch.object(subprocess, "Popen", return_value=process),
+                    self.assertRaises(validation.CLIError) as failure,
+                ):
+                    validation.Azure(1)(args)
+                self.assertEqual(failure.exception.context, {"operation": operation, "target": expected})
+                self.assertNotIn("private", json.dumps(vars(failure.exception)))
+                self.assertNotIn("secret", str(failure.exception))
+
+    def test_error_context_never_retains_arbitrary_arguments_or_urls(self):
+        for args in (
+            ["rest", "--url", "https://example.invalid/?sig=secret", "--headers", "token=secret"],
+            ["resource", "show", "--ids", "/subscriptions/bad/resourceGroups/secret"],
+            ["resource", "show", "--ids", "https://example.invalid/?sig=secret"],
+            ["resource", "list", "--subscription", "secret", "--resource-group", "owned"],
+        ):
+            with self.subTest(command=args[:2]):
+                process = Mock(returncode=3)
+                process.communicate.return_value = ("", "ERROR: (ResourceNotFound) secret")
+                with (
+                    patch.object(subprocess, "Popen", return_value=process),
+                    self.assertRaises(validation.CLIError) as failure,
+                ):
+                    validation.Azure(1)(args)
+                self.assertNotIn("secret", json.dumps(failure.exception.context))
+                self.assertNotIn("target", failure.exception.context)
+
+    def test_run_failure_preserves_read_context_before_finally_cleanup(self):
+        target = (
+            "/subscriptions/00000000-0000-0000-0000-00000000000a/resourceGroups/owned/providers/Microsoft.App/jobs/task"
+        )
+        process = Mock(returncode=3)
+        process.communicate.return_value = ("", "ERROR: (ResourceNotFound) secret")
+        with patch.object(subprocess, "Popen", return_value=process), self.assertRaises(validation.CLIError) as failure:
+            validation.Azure(1)(["resource", "show", "--ids", target])
+        lab = Mock(state={"phase": "preflight"})
+        lab.up.side_effect = failure.exception
+        order = []
+        lab.evidence.side_effect = lambda *args: order.append("evidence")
+        lab.down.side_effect = lambda: order.append("down")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(validation, "Lab", return_value=lab),
+            patch("builtins.print"),
+        ):
+            config = Path(tmp) / "config.json"
+            config.write_text(json.dumps(example_config()))
+            result = validation.main(["run", "--config", str(config), "--run-dir", str(Path(tmp) / "run")])
+        self.assertEqual(result, 1)
+        self.assertEqual(order, ["evidence", "down"])
+        name, receipt = lab.evidence.call_args.args
+        self.assertEqual(name, "run-failure")
+        self.assertEqual(receipt["azure_resource_read"], {"operation": "resource show", "target": target})
+        self.assertNotIn("secret", json.dumps(receipt))
+
     def test_validation_rejects_new_secret_fields(self):
         config = example_config()
         config["apiKey"] = "secret"
