@@ -2277,63 +2277,100 @@ class Lab:
 
     def discover_tasks(self) -> None:
         group = self.config["control_plane_group"]
-        resources = self.az(
-            [
-                "resource",
-                "list",
-                "--subscription",
-                self.sub_b,
-                "--resource-group",
-                group,
-            ]
-        )
-        principals = self.state.setdefault("runtime_principals", {})
-        for resource in resources:
-            if (
-                resource.get("identity")
-                or resource["type"].lower() == "microsoft.managedidentity/userassignedidentities"
-                or resource["name"].startswith(
-                    (
-                        "resources-task-",
-                        "scaling-task-",
-                        "diagnostic-settings-task-",
-                        "diag-settings-task-",
-                        "deployer-task-",
-                    )
-                )
-            ):
-                detail = self.az(["resource", "show", "--ids", resource["id"]])
-                principal = (detail.get("identity") or {}).get("principalId") or detail.get("properties", {}).get(
-                    "principalId"
-                )
-                if principal:
-                    principals[resource["id"]] = principal
-        self.save()
-        tasks = {}
-        for task in (*TASKS, "deployer_task"):
-            prefix = (
-                "diag-settings-task-"
-                if task == "diagnostic_settings_task" and self.config["mode"] == "caj"
-                else task.replace("_", "-") + "-"
+        observed = {}
+
+        def ready() -> bool:
+            try:
+                inventory = read_inventory()
+            except CLIError as exc:
+                if exc.category != "not-found":
+                    raise
+                return False
+            if inventory is None:
+                return False
+            observed.update(inventory)
+            return True
+
+        def read_inventory() -> dict[str, Any] | None:
+            resources = self.az(
+                [
+                    "resource",
+                    "list",
+                    "--subscription",
+                    self.sub_b,
+                    "--resource-group",
+                    group,
+                ]
             )
-            matches = [r for r in resources if r["name"].startswith(prefix)]
-            if len(matches) != 1:
-                raise ValidationError(f"Expected one installed {task}")
-            tasks[task] = matches[0]["id"]
-        self.state["tasks"] = tasks
-        control_plane_id = tasks["resources_task"].rsplit("-", 1)[-1]
-        if not re.fullmatch(r"[a-f0-9]{12}", control_plane_id):
-            raise ValidationError("Unexpected installed control-plane ID")
-        self.state["control_plane_id"] = control_plane_id
-        self.state["setting_name"] = "datadog_log_forwarding_" + control_plane_id
-        storage = [
-            r
-            for r in resources
-            if r["type"].lower() == "microsoft.storage/storageaccounts" and r["name"].startswith("lfostorage")
-        ]
-        if len(storage) != 1:
-            raise ValidationError("Cannot identify control-plane storage")
-        self.state["cache_account"] = storage[0]["name"]
+            tasks = {}
+            for task in (*TASKS, "deployer_task"):
+                prefix = (
+                    "diag-settings-task-"
+                    if task == "diagnostic_settings_task" and self.config["mode"] == "caj"
+                    else task.replace("_", "-") + "-"
+                )
+                matches = [r for r in resources if r["name"].startswith(prefix)]
+                if not matches:
+                    return None
+                if len(matches) != 1:
+                    raise ValidationError(f"Expected one installed {task}")
+                tasks[task] = matches[0]["id"]
+            control_plane_id = tasks["resources_task"].rsplit("-", 1)[-1]
+            if not re.fullmatch(r"[a-f0-9]{12}", control_plane_id):
+                raise ValidationError("Unexpected installed control-plane ID")
+            initial_identity = (
+                self.rg(self.sub_b, group)
+                + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/initialRunIdentity"
+                + control_plane_id
+            )
+            principals = {}
+            for resource in resources:
+                if resource["type"].lower() in {
+                    "microsoft.containerinstance/containergroups",
+                    "microsoft.resources/deploymentscripts",
+                }:
+                    continue
+                if (
+                    resource.get("identity")
+                    or resource["type"].lower() == "microsoft.managedidentity/userassignedidentities"
+                    or resource["name"].startswith(
+                        (
+                            "resources-task-",
+                            "scaling-task-",
+                            "diagnostic-settings-task-",
+                            "diag-settings-task-",
+                            "deployer-task-",
+                        )
+                    )
+                ):
+                    detail = self.az(["resource", "show", "--ids", resource["id"]])
+                    principal = (detail.get("identity") or {}).get("principalId") or detail.get("properties", {}).get(
+                        "principalId"
+                    )
+                    if isinstance(principal, str) and principal:
+                        principals[resource["id"]] = principal
+            required = {value.lower() for value in tasks.values()} | {initial_identity.lower()}
+            if not required.issubset({key.lower() for key in principals}):
+                return None
+            storage = [
+                r
+                for r in resources
+                if r["type"].lower() == "microsoft.storage/storageaccounts" and r["name"].startswith("lfostorage")
+            ]
+            if not storage:
+                return None
+            if len(storage) != 1:
+                raise ValidationError("Cannot identify control-plane storage")
+            return {
+                "runtime_principals": principals,
+                "tasks": tasks,
+                "control_plane_id": control_plane_id,
+                "setting_name": "datadog_log_forwarding_" + control_plane_id,
+                "cache_account": storage[0]["name"],
+            }
+
+        self.wait(ready, self.config["deadlines"]["command"])
+        self.state.update(observed)
         self.save()
 
     def job_executions(self, job_id: str) -> list[dict[str, Any]]:

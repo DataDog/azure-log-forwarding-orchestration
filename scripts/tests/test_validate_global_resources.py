@@ -103,6 +103,161 @@ class TestLab(unittest.TestCase):
         self.azure = FakeAzure(self.config)
         self.lab = validation.Lab(self.root, self.config, self.azure)
 
+    def bootstrap_identity_fixture(self, transient_required=False, denied=False):
+        self.lab.config["mode"] = "caj"
+        group = self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+        cid = "abcdef123456"
+        names = ("resources-task-", "scaling-task-", "diag-settings-task-", "deployer-task-")
+        jobs = [
+            {
+                "id": group + "/providers/Microsoft.App/jobs/" + name + cid,
+                "name": name + cid,
+                "type": "Microsoft.App/jobs",
+                "identity": {"type": "SystemAssigned"},
+            }
+            for name in names
+        ]
+        identity = {
+            "id": group + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/initialRunIdentity" + cid,
+            "name": "initialRunIdentity" + cid,
+            "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+        }
+        cache = {
+            "id": group + "/providers/Microsoft.Storage/storageAccounts/lfostorage" + cid,
+            "name": "lfostorage" + cid,
+            "type": "Microsoft.Storage/storageAccounts",
+        }
+        temporary = [
+            {
+                "id": group + "/providers/" + kind + "/" + name,
+                "name": name,
+                "type": kind,
+                "identity": {"type": "UserAssigned", "userAssignedIdentities": {identity["id"]: {}}},
+            }
+            for kind, name in (
+                ("Microsoft.ContainerInstance/containerGroups", "azscripts-worker"),
+                ("Microsoft.Resources/deploymentScripts", "initialRun"),
+            )
+        ]
+        rows = [*jobs, identity, cache, *temporary]
+        reads = []
+        missing_once = transient_required
+
+        def azure(args):
+            nonlocal missing_once
+            if args[:2] == ["resource", "list"]:
+                return copy.deepcopy(rows)
+            if args[:2] == ["resource", "show"]:
+                target = args[args.index("--ids") + 1]
+                reads.append(target)
+                if target in {row["id"] for row in temporary}:
+                    raise validation.CLIError("not-found")
+                if target == jobs[1]["id"] and denied:
+                    raise validation.CLIError("forbidden")
+                if target == jobs[0]["id"] and missing_once:
+                    missing_once = False
+                    raise validation.CLIError("not-found")
+                return {"id": target, "identity": {"principalId": "principal-" + target.rsplit("/", 1)[1]}}
+            self.fail(str(args))
+
+        def wait(probe, seconds):
+            self.assertEqual(seconds, self.lab.config["deadlines"]["command"])
+            for _ in range(3):
+                if probe():
+                    return
+            self.fail("Required runtime identity did not become observable")
+
+        self.lab.az = azure
+        self.lab.wait = wait
+        return jobs, identity, temporary, reads
+
+    def test_bootstrap_discovery_uses_stable_runtime_identities_after_script_workers_disappear(self):
+        jobs, identity, temporary, reads = self.bootstrap_identity_fixture()
+        self.lab.discover_tasks()
+        self.assertEqual(set(self.lab.state["runtime_principals"]), {row["id"] for row in [*jobs, identity]})
+        self.assertFalse({row["id"] for row in temporary}.intersection(reads))
+        self.assertEqual(set(self.lab.state["tasks"]), {*validation.TASKS, "deployer_task"})
+        self.assertEqual(self.lab.state["control_plane_id"], "abcdef123456")
+        self.assertEqual(self.lab.state["cache_account"], "lfostorageabcdef123456")
+
+    def test_bootstrap_discovery_retries_a_required_identity_without_omitting_it(self):
+        jobs, _, _, reads = self.bootstrap_identity_fixture(transient_required=True)
+        self.lab.discover_tasks()
+        self.assertEqual(reads.count(jobs[0]["id"]), 2)
+        self.assertIn(jobs[0]["id"], self.lab.state["runtime_principals"])
+
+    def test_bootstrap_discovery_keeps_authorization_errors_and_prior_inventory(self):
+        self.bootstrap_identity_fixture(denied=True)
+        prior = {"/previous/identity": "previous-principal"}
+        self.lab.state["runtime_principals"] = copy.deepcopy(prior)
+        with self.assertRaisesRegex(validation.CLIError, "forbidden"):
+            self.lab.discover_tasks()
+        self.assertEqual(self.lab.state["runtime_principals"], prior)
+        self.assertNotIn("tasks", self.lab.state)
+
+    def test_bootstrap_discovery_waits_for_each_required_resource_to_appear(self):
+        for missing_index in range(5):
+            with self.subTest(missing_index=missing_index):
+                jobs, identity, _, _ = self.bootstrap_identity_fixture()
+                missing_id = [*jobs, identity][missing_index]["id"]
+                azure = self.lab.az
+                lists = []
+
+                def eventually_listed(args, azure=azure, lists=lists, missing_id=missing_id):
+                    result = azure(args)
+                    if args[:2] == ["resource", "list"]:
+                        lists.append(True)
+                        if len(lists) == 1:
+                            return [row for row in result if row["id"] != missing_id]
+                    return result
+
+                self.lab.az = eventually_listed
+                self.lab.discover_tasks()
+                self.assertEqual(len(lists), 2)
+                self.assertIn(missing_id, self.lab.state["runtime_principals"])
+
+    def test_bootstrap_discovery_retains_prior_inventory_when_readiness_expires(self):
+        jobs, _, _, reads = self.bootstrap_identity_fixture()
+        azure = self.lab.az
+        prior = {"/previous/identity": "previous-principal"}
+        self.lab.state["runtime_principals"] = copy.deepcopy(prior)
+
+        def unavailable(args):
+            if args[:2] == ["resource", "show"] and args[-1] == jobs[0]["id"]:
+                reads.append(jobs[0]["id"])
+                raise validation.CLIError("not-found")
+            return azure(args)
+
+        def expired(probe, seconds):
+            self.assertEqual(seconds, self.lab.config["deadlines"]["command"])
+            for _ in range(3):
+                self.assertFalse(probe())
+            raise validation.ValidationError("Observation deadline expired")
+
+        self.lab.az = unavailable
+        self.lab.wait = expired
+        with self.assertRaisesRegex(validation.ValidationError, "deadline expired"):
+            self.lab.discover_tasks()
+        self.assertEqual(len(reads), 3)
+        self.assertEqual(self.lab.state["runtime_principals"], prior)
+        self.assertNotIn("tasks", self.lab.state)
+
+    def test_bootstrap_discovery_rejects_ambiguous_task_inventory(self):
+        jobs, _, _, reads = self.bootstrap_identity_fixture()
+        azure = self.lab.az
+
+        def ambiguous(args):
+            result = azure(args)
+            if args[:2] == ["resource", "list"]:
+                result.append(copy.deepcopy(jobs[0]))
+            return result
+
+        self.lab.az = ambiguous
+        with self.assertRaisesRegex(validation.ValidationError, "Expected one installed resources_task"):
+            self.lab.discover_tasks()
+        self.assertEqual(reads, [])
+        self.assertNotIn("tasks", self.lab.state)
+
     def test_origin_deployment_uses_package_completion_and_fixture_health(self):
         class HealthObserved(Exception):
             pass
