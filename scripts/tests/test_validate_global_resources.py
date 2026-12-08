@@ -2346,6 +2346,7 @@ class TestLab(unittest.TestCase):
         self.assertNotIn("CANARY", self.lab.path.read_text())
 
     def datadog_delivery_fixture(self):
+        self.lab.observe_buffers = Mock()
         self.lab.state["control_plane_id"] = "123456abcdef"
         self.lab.state["sources"] = {"source": {"kind": "regional", "host": "owned.example"}}
         self.lab.http = Mock(return_value=True)
@@ -2390,6 +2391,96 @@ class TestLab(unittest.TestCase):
         self.assertTrue(query.startswith('*:"marker" '))
         for tag in event["attributes"]["tags"]:
             self.assertIn(tag, query)
+
+    def test_long_delivery_wait_retains_acknowledgement_before_cursor_expiry(self):
+        event = self.datadog_delivery_fixture()
+        export_az = self.lab.az
+        config_id = "123456abcdef"
+        catalog = {self.lab.sub_a: {self.config["region"]: {"configurations": {config_id: "container_app"}}}}
+        elapsed = 0
+        created = "2026-12-04T00:00:00+00:00"
+        base_time = validation.datetime.fromisoformat(created).timestamp() + 1800
+        observations = []
+
+        def buffers_az(args):
+            if args[:2] == ["resource", "show"]:
+                return {"id": args[-1], "location": self.config["region"]}
+            if args[:3] == ["storage", "container", "list"]:
+                return [{"name": "output"}]
+            if args[:3] == ["storage", "blob", "list"]:
+                return [
+                    {
+                        "name": "data.json",
+                        "properties": {
+                            "contentLength": 12,
+                            "etag": "same-input",
+                            "lastModified": created,
+                            "creationTime": created,
+                        },
+                    }
+                ]
+            if args[:3] == ["storage", "blob", "exists"]:
+                return {"exists": True}
+            if args[:3] == ["storage", "blob", "download"]:
+                name = args[args.index("--name") + 1]
+                cursors = {"output/data.json": 12} if elapsed < 7200 else {}
+                Path(args[args.index("--file") + 1]).write_text(json.dumps(cursors if name == "cursors.json" else []))
+                return None
+            self.fail(str(args))
+
+        def snapshot(label):
+            original = self.lab.az
+            try:
+                self.lab.az = buffers_az
+                result = validation.Lab.observe_buffers(self.lab, label, catalog=catalog)
+            finally:
+                self.lab.az = original
+            observations.append(result)
+            return result
+
+        def az(args):
+            result = export_az(args)
+            if args[:3] == ["storage", "blob", "download"] and elapsed < 7300:
+                Path(args[args.index("--file") + 1]).write_text("not-yet-exported")
+            return result
+
+        def wait(probe, seconds):
+            nonlocal elapsed
+            self.assertEqual(seconds, 10800)
+            for elapsed in (elapsed, 3600, 7300):
+                clock.now.return_value = validation.datetime.fromtimestamp(base_time + elapsed, validation.UTC)
+                if probe():
+                    return
+            self.fail("Expected delivery after the modeled cursor expiry")
+
+        clock = Mock(wraps=validation.datetime)
+        self.lab.config["deadlines"]["export"] = 10800
+        self.lab.az = az
+        self.lab.observe_buffers = snapshot
+        self.lab.job_executions = Mock(return_value=[])
+        self.lab.storage_auth = Mock(side_effect=lambda *args: contextlib.nullcontext())
+        self.lab.wait = wait
+        with (
+            patch.object(validation, "datetime", clock),
+            patch.object(validation.time, "monotonic", side_effect=lambda: elapsed),
+            patch.object(self.lab, "datadog_search", return_value={"data": [event]}),
+        ):
+            self.lab.observe_blob_and_datadog(
+                "source",
+                "ddlogstorage" + config_id,
+                self.lab.sub_a,
+                "marker",
+                created,
+                False,
+            )
+        self.assertTrue(observations)
+        final = observations[-1]["accounts"][0]
+        self.assertEqual(final["pending_bytes"], 0)
+        row = final["blobs"][0]
+        self.assertFalse(row["cursor_present"])
+        self.assertEqual((row["cursor"], row["acknowledged_bytes"]), (0, 12))
+        self.assertEqual(len(self.lab.state["buffer_acknowledgements"]), 1)
+        self.assertEqual(self.lab.state["operations"], [])
 
     def test_delivery_rejects_marker_events_from_another_forwarder(self):
         event = self.datadog_delivery_fixture()
@@ -2706,6 +2797,135 @@ class TestLab(unittest.TestCase):
                 lab.down()
                 self.assertEqual(lab.state["operations"], before)
                 self.assertEqual(events.count("shutdown"), 1)
+
+    def failed_lab_disposal_fixture(self, name):
+        lab, azure, events = self.runtime_teardown_fixture(name)
+        failure = {"phase": "candidate-transition", "type": "ValidationError", "reason": "missing exported marker"}
+        lab.state["evidence"]["run-failure"] = failure
+        lab.state["cleanup_holds"] = {
+            key: {"reason": "missing native latency"} for key in ("teardown", "lab-shutdown", "export-drain")
+        }
+        lab.wait_for_quiescence = Mock(side_effect=lambda: events.append("quiescent"))
+        lab.shutdown_lab = Mock(side_effect=validation.ValidationError("Functional drain is unproved"))
+
+        def stop(*, all_lab):
+            self.assertTrue(all_lab)
+            events.append("stop-exports")
+            lab.state["export_stop"] = {"complete": True, "scope": "owned-lab", "changes": []}
+            return lab.state["export_stop"]
+
+        def audit():
+            lab.evidence(
+                "independent-residual-scan", {"complete": True, "sources_scanned": 2, "owned_residual_count": 0}
+            )
+            events.append("independent-scan")
+            return []
+
+        def grants():
+            receipt = json.loads(lab.path.read_text())["evidence"]["failed-lab-disposal"]
+            self.assertEqual(receipt["original_failure_sha256"], validation.digest(failure))
+            self.assertTrue(receipt["discard_generated_lab_data"])
+            self.assertFalse(receipt["drain_proven"])
+            self.assertFalse(receipt["functional_acceptance_credit"])
+            events.append("delete-grants")
+
+        lab.stop_exports = Mock(side_effect=stop)
+        lab.audit_residuals = Mock(side_effect=audit)
+        lab.delete_grants = Mock(side_effect=grants)
+        return lab, azure, events, failure
+
+    def test_explicit_failed_lab_disposal_preserves_failure_and_normal_cleanup_guards(self):
+        lab, azure, events, failure = self.failed_lab_disposal_fixture("failed-disposable")
+        lab.down(discard_failed_lab_data=True)
+        self.assertEqual(lab.state["phase"], "disposed")
+        self.assertEqual(lab.state["evidence"]["run-failure"], failure)
+        self.assertEqual(azure.resources, {})
+        self.assertEqual(events[:5], ["quiescent", "stop-exports", "exports", "independent-scan", "delete-grants"])
+        self.assertEqual(events[5 : 5 + len(lab.group_ids())], ["delete-group"] * len(lab.group_ids()))
+        lab.shutdown_lab.assert_not_called()
+        lab.require_retained_drain.assert_not_called()
+        operations = copy.deepcopy(lab.state["operations"])
+        lab.down()
+        self.assertEqual(lab.state["operations"], operations)
+        self.assertNotIn("teardown-shutdown", lab.state["evidence"])
+
+    def test_failed_lab_disposal_refuses_unproved_context_before_grant_or_scope_deletion(self):
+        for fault in (
+            "missing-failure",
+            "owner",
+            "absent-before",
+            "unconfirmed",
+            "quiescence",
+            "exports",
+            "independent-scan",
+            "outside-setting",
+            "unknown-hold",
+        ):
+            with self.subTest(fault=fault):
+                lab, azure, events, _ = self.failed_lab_disposal_fixture("disposable-" + fault)
+                if fault == "missing-failure":
+                    lab.state["evidence"].pop("run-failure")
+                elif fault == "owner":
+                    azure.resources[lab.group_ids()[0]]["tags"]["lfo_validation_run"] = "another-owner"
+                elif fault == "absent-before":
+                    lab.state["groups"][lab.group_ids()[0]]["absent_before"] = False
+                elif fault == "unconfirmed":
+                    lab.state["groups"][lab.group_ids()[0]]["confirmed"] = False
+                elif fault == "quiescence":
+                    lab.wait_for_quiescence = Mock(side_effect=validation.ValidationError("quiescence unknown"))
+                elif fault == "exports":
+                    lab.require_exports_stopped = Mock(side_effect=validation.ValidationError("export remains"))
+                elif fault == "independent-scan":
+                    lab.audit_residuals = Mock(side_effect=validation.CLIError("forbidden"))
+                elif fault == "outside-setting":
+                    lab.audit_residuals = Mock(
+                        return_value=[
+                            {
+                                "id": "/subscriptions/sub/resourceGroups/outside/providers/Microsoft.Web/sites/foreign",
+                                "status": "retained",
+                            }
+                        ]
+                    )
+                else:
+                    lab.state["cleanup_holds"]["export-inventory"] = {"reason": "unknown source"}
+                before = copy.deepcopy(azure.resources)
+                with self.assertRaises(validation.ValidationError):
+                    lab.down(discard_failed_lab_data=True)
+                self.assertEqual(azure.resources, before)
+                lab.delete_grants.assert_not_called()
+                self.assertNotIn("delete-group", events)
+
+    def test_failed_disposal_receipt_resumes_partial_deletion_and_rejects_changed_binding(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                lab, azure, events, failure = self.failed_lab_disposal_fixture("disposable-retry-" + str(changed))
+                grants = lab.delete_grants
+                lab.delete_grants = Mock(side_effect=validation.ValidationError("temporary grant delete failure"))
+                before = copy.deepcopy(azure.resources)
+                with self.assertRaises(validation.ValidationError):
+                    lab.down(discard_failed_lab_data=True)
+                self.assertEqual(azure.resources, before)
+                self.assertIn("failed-lab-disposal", lab.state["evidence"])
+                lab.delete_grants = grants
+                if changed:
+                    lab.state["evidence"]["failed-lab-disposal"]["original_failure_sha256"] = "another-run"
+                    with self.assertRaises(validation.ValidationError):
+                        lab.down()
+                    self.assertEqual(azure.resources, before)
+                    grants.assert_not_called()
+                else:
+                    lab.down()
+                    self.assertEqual(lab.state["phase"], "disposed")
+                    self.assertEqual(azure.resources, {})
+                    self.assertEqual(events.count("stop-exports"), 1)
+                    self.assertEqual(lab.state["evidence"]["run-failure"], failure)
+
+    def test_disposable_failed_data_flag_is_rejected_outside_down(self):
+        with patch.object(validation, "Lab") as lab, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as result:
+                validation.main(["verify", "--run-dir", str(self.root), "--discard-failed-lab-data"])
+        self.assertEqual(result.exception.code, 2)
+        lab.assert_not_called()
 
     def test_unproved_shutdown_fence_or_exports_retain_every_scope_and_grant(self):
         for fault in ("shutdown_lab", "require_retained_drain", "require_exports_stopped", "partial-runtime"):
@@ -4998,6 +5218,113 @@ class TestLab(unittest.TestCase):
             [{"status": "Up", "time": recovery["time"]}],
         )
 
+    def test_probe_restoration_waits_for_original_down_export(self):
+        for missing in (None, "Down", "Up"):
+            with self.subTest(missing=missing):
+                sources, _, _ = self.delivery_fixture()
+                source, info = next((s, i) for s, i in sources.items() if i["kind"] == "tm")
+                self.lab.state["sources"] = {source: info}
+                info.update(group="source-b", name="global")
+                self.lab.probes = validation.Lab.probes.__get__(self.lab)
+                original_az = self.lab.az
+                paths = []
+                reads = {"Up": 0, "Down": 0}
+                emitted = None
+                original_down_observed = False
+                initial_export_observed = False
+
+                def mutate(label, target, args):
+                    nonlocal emitted
+                    path = args[args.index("--path") + 1]
+                    if path == "/health" and "/missing" in paths:
+                        self.assertTrue(original_down_observed, "Restored before the original Down event was exported")
+                    paths.append(path)
+                    if path == "/missing":
+                        self.assertTrue(
+                            initial_export_observed, "Stimulated failure before diagnostics exported initial health"
+                        )
+                        emitted = validation.datetime.now(validation.UTC).isoformat()
+
+                def az(args):
+                    nonlocal original_down_observed, initial_export_observed
+                    if args[:4] == ["network", "traffic-manager", "endpoint", "show"]:
+                        return {"endpointMonitorStatus": "Degraded" if paths[-1] == "/missing" else "Online"}
+                    if args[:3] == ["storage", "container", "list"]:
+                        return [{"name": "insights-logs-probehealthstatusevents"}]
+                    if args[:3] == ["storage", "blob", "list"]:
+                        return [{"name": "current-hour.json"}]
+                    if args[:3] == ["storage", "blob", "download"]:
+                        wanted = "Down" if paths[-1] == "/missing" else "Up"
+                        reads[wanted] += 1
+                        records = [
+                            {
+                                "time": "2020-01-01T00:00:00Z",
+                                "resourceId": source,
+                                "properties": {"endpoint": info["endpoint_name"], "status": "Down"},
+                            },
+                            {
+                                "time": emitted,
+                                "resourceId": source,
+                                "properties": {"endpoint": "foreign-endpoint", "status": "Down"},
+                            },
+                            {
+                                "time": emitted,
+                                "resourceId": source + "-foreign",
+                                "properties": {"endpoint": info["endpoint_name"], "status": "Down"},
+                            },
+                        ]
+                        payload = json.dumps({"records": records})
+                        if missing != wanted and reads[wanted] >= 3:
+                            payload += json.dumps(
+                                {
+                                    "records": [
+                                        {
+                                            "time": emitted
+                                            if wanted == "Down"
+                                            else validation.datetime.now(validation.UTC).isoformat(),
+                                            "resourceId": source,
+                                            "properties": {
+                                                "endpoint": info["endpoint_name"],
+                                                "status": wanted,
+                                                "message": "SECRET_LOG_BODY_CANARY",
+                                            },
+                                        }
+                                    ]
+                                }
+                            )
+                            if wanted == "Down":
+                                original_down_observed = True
+                            else:
+                                initial_export_observed = True
+                        Path(args[args.index("--file") + 1]).write_text(payload)
+                        return None
+                    return original_az(args)
+
+                def wait(probe, seconds):
+                    self.assertEqual(seconds, self.config["deadlines"]["export"])
+                    for _ in range(4):
+                        if probe():
+                            return
+                    raise validation.ValidationError("Observation deadline expired")
+
+                self.lab.az = az
+                self.lab.mutate = Mock(side_effect=mutate)
+                self.lab.wait = wait
+                self.lab.storage_auth = Mock(side_effect=lambda *args: contextlib.nullcontext())
+                self.lab.observe_buffers = Mock()
+                if missing is None:
+                    self.lab.delivery("candidate", True)
+                    self.assertEqual(paths, ["/health", "/missing", "/health"])
+                    self.assertEqual(reads, {"Up": 3, "Down": 3})
+                    self.assertTrue(self.lab.state["evidence"]["delivery-candidate"]["complete"])
+                else:
+                    with self.assertRaisesRegex(validation.ValidationError, "deadline expired"):
+                        self.lab.delivery("candidate", True)
+                    self.assertEqual(paths, ["/health", "/missing"] if missing == "Down" else ["/health"])
+                    self.assertFalse(self.lab.state["evidence"]["delivery-candidate"]["complete"])
+                    self.lab.observe_blob_and_datadog.assert_not_called()
+                self.assertNotIn("SECRET_LOG_BODY_CANARY", self.lab.path.read_text())
+
     def forwarder_artifact_fixture(self):
         sub = self.lab.sub_a
         config_id = "123456abcdef"
@@ -5202,7 +5529,9 @@ class TestLab(unittest.TestCase):
         self.lab.routes_ready = Mock(return_value=True)
         self.lab.wait = lambda probe, seconds: self.assertTrue(probe())
         self.lab.http = Mock(return_value=True)
-        self.lab.probes = Mock(return_value={"down_requested_at": "2026-12-04T00:01:00+00:00"})
+        self.lab.probes = Mock(
+            side_effect=lambda *args: {"down_requested_at": validation.datetime.now(validation.UTC).isoformat()}
+        )
 
         def az(args):
             if args[:2] == ["resource", "show"]:
@@ -5313,6 +5642,7 @@ class TestLab(unittest.TestCase):
         self.assertFalse(self.lab.state["evidence"]["delivery-candidate"]["complete"])
 
     def test_probe_proof_keeps_both_blob_identities_and_ingested_transitions(self):
+        self.lab.observe_buffers = Mock()
         source = "/subscriptions/sub/providers/Microsoft.Network/trafficManagerProfiles/source"
         marker = "unique-endpoint"
         window = {

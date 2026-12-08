@@ -228,6 +228,17 @@ The journal supports interrupted cleanup. It cancels recorded ARM deployments an
 
 Before removing an installed runtime's grants or groups, cleanup stops all owned fixture exports, drains every observed destination, checks for writes since the accepted drain, and verifies that exports remain stopped. This applies to fresh, upgrade, and recovery runs. A durable receipt binds the completed shutdown to the run and configuration so interrupted group deletion can resume after the control-plane group is gone. A partial installation or missing export-latency evidence retains the lab for reconciliation.
 
+For a failed `run`, you can explicitly discard its disposable generated lab data:
+
+```bash
+python3 scripts/validate_global_resources.py down --run-dir "$LFO_VALIDATION_RUN_DIR" --discard-failed-lab-data
+python3 scripts/validate_global_resources.py down --run-dir "$LFO_VALIDATION_RUN_DIR"
+```
+
+This option requires the recorded run failure, current ownership of every lab group, quiescent writers, stopped fixture exports, and a complete independent setting inventory. It records `failed-lab-disposal` with `drain_proven=false` and `functional_acceptance_credit=false`. The original failure remains recorded. Exact grant cleanup, control-plane-first deletion, residual checks, and protection of replacement groups still apply. Fresh reset and recovery retain their drain requirements. This option has local coverage; its live disposal qualification is pending.
+
+During source export and Datadog polling, the collector preserves byte acknowledgements every five minutes. A Traffic Manager stimulus waits for an initial Up export and a matching Down export before restoring health. Delivery still requires both induced transitions in Azure blobs and Datadog. The stimulus cutoff is the actual Down request; export readiness has separate receipts. These corrections have local coverage and await a complete native acceptance run.
+
 Require authoritative absence of every recorded group, staging account, assignment, custom role, deployment, and pending create. The harness independently scans RBAC and derives supported parent/nested source types from the product constants for its exact-name setting scan. It retains unmatched owned objects and fails an incomplete scan. Installer group cleanup also requires the current group's latest successful write to match a recorded deployment correlation. Repeating cleanup after verified disposal never mutates recreated groups. Disposal after the failed FA and CAJ labs exercised installer cleanup and the independent nested-source scan; candidate and recovery acceptance remain incomplete. Preserve an unrelated sentinel resource, setting, and grant across repeated cleanup. A successful lab disposal does not turn a failed recovery rehearsal into a passing one.
 
 When group deletion has already removed nested deployment records, a retry can reuse the prior complete reconciliation only with recorded group-deletion intent, authoritative absence of every owned group, and matching terminal correlations for surviving deployments. New deployment submissions invalidate that history. The independent RBAC and source-setting scans still run before deployment metadata is removed.

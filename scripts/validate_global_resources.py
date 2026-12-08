@@ -242,7 +242,13 @@ def probe_records(
         return []
     if isinstance(value, str):
         try:
-            value = json.loads(value)
+            decoder = json.JSONDecoder()
+            remaining, documents = value.lstrip(), []
+            while remaining:
+                document, end = decoder.raw_decode(remaining)
+                documents.append(document)
+                remaining = remaining[end:].lstrip()
+            value = documents
         except ValueError:
             return []
     if isinstance(value, list):
@@ -4167,8 +4173,9 @@ class Lab:
             marker = f"{self.run_id}-{phase}-{uuid.uuid4().hex}"
             probe_window = None
             if info["kind"] == "tm":
-                probe_window = self.probes(source, info)
+                probe_window = self.probes(source, info, storage["name"])
                 marker = info["endpoint_name"]
+                started_at = probe_window["down_requested_at"]
             self.observe_blob_and_datadog(
                 source,
                 storage["name"],
@@ -4214,10 +4221,11 @@ class Lab:
         receipt.update(complete=True, completed_at=datetime.now(UTC).isoformat())
         self.evidence("delivery-" + phase, receipt)
 
-    def probes(self, source: str, info: dict[str, Any]) -> dict[str, str]:
+    def probes(self, source: str, info: dict[str, Any], account: str) -> dict[str, str]:
         window = {}
 
         def status(expected: str) -> bool:
+            self.observe_delivery_progress()
             result = self.az(
                 [
                     "network",
@@ -4275,6 +4283,39 @@ class Lab:
                 else ("up_observed_at" if "up_requested_at" in window else "initial_online_observed_at")
             )
             window[observed_key] = datetime.now(UTC).isoformat()
+            if expected == "Degraded" or "down_requested_at" not in window:
+                wanted = "Down" if expected == "Degraded" else "Up"
+                since = window["down_requested_at"] if wanted == "Down" else window["initial_online_observed_at"]
+
+                def export_ready() -> bool:
+                    cutoff = {
+                        "down_requested_at": since,
+                        "up_requested_at": datetime.now(UTC).isoformat() if wanted == "Down" else since,
+                    }
+                    for metadata, text in self.exported_blobs(source, account, info["subscription"]):
+                        records = [
+                            record
+                            for record in probe_records(text, source, info["endpoint_name"], cutoff)
+                            if record["status"] == wanted
+                        ]
+                        if records:
+                            self.evidence(
+                                "export-ready-" + wanted.lower() + "-" + digest(source + since)[:12],
+                                {
+                                    "source": source,
+                                    "endpoint": info["endpoint_name"],
+                                    "account": account,
+                                    "status": wanted,
+                                    "not_before": since,
+                                    "export": {**metadata, "records": records},
+                                    "observed_at": datetime.now(UTC).isoformat(),
+                                },
+                            )
+                            return True
+                    return False
+
+                with self.storage_auth(info["subscription"], self.config["control_plane_group"], account):
+                    self.wait(export_ready, self.config["deadlines"]["export"])
         self.evidence(
             "probe-" + digest(source + window["up_requested_at"])[:12],
             {
@@ -4286,6 +4327,57 @@ class Lab:
             },
         )
         return window
+
+    def observe_delivery_progress(self) -> None:
+        """Retain acknowledgements while export/ingestion waits outlive cursor retention."""
+        if time.monotonic() >= getattr(self, "_next_delivery_buffer_observation", 0):
+            self.observe_buffers("delivery-progress")
+            self._next_delivery_buffer_observation = time.monotonic() + 300
+
+    def exported_blobs(self, source: str, account: str, sub: str) -> Iterator[tuple[dict[str, str], str]]:
+        self.observe_delivery_progress()
+        common = ["--subscription", sub, "--account-name", account, "--auth-mode", "key"]
+        containers = self.az(["storage", "container", "list", *common])
+        for container in containers:
+            if not container["name"].startswith("insights-logs-"):
+                continue
+            blobs = self.az(
+                [
+                    "storage",
+                    "blob",
+                    "list",
+                    *common,
+                    "--container-name",
+                    container["name"],
+                    "--prefix",
+                    "resourceId=" + source.upper(),
+                    "--num-results",
+                    "*",
+                ]
+            )
+            for blob in blobs:
+                with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                    path = Path(tmp) / "export.json"
+                    self.az(
+                        [
+                            "storage",
+                            "blob",
+                            "download",
+                            *common,
+                            "--container-name",
+                            container["name"],
+                            "--name",
+                            blob["name"],
+                            "--file",
+                            str(path),
+                            "--overwrite",
+                            "true",
+                        ]
+                    )
+                    yield (
+                        {"container": container["name"], "blob": blob["name"], "sha256": file_digest(path)},
+                        path.read_text(),
+                    )
 
     def observe_blob_and_datadog(
         self,
@@ -4328,15 +4420,7 @@ class Lab:
                 return False
             if not probe:
                 return True
-            try:
-                decoder = json.JSONDecoder()
-                remaining = text.lstrip()
-                while remaining:
-                    document, end = decoder.raw_decode(remaining)
-                    current_records.extend(probe_records(document, source, marker, probe_window or {}))
-                    remaining = remaining[end:].lstrip()
-            except ValueError:
-                return False
+            current_records = probe_records(text, source, marker, probe_window or {})
             observed_statuses.update(record["status"] for record in current_records)
             return bool(current_records)
 
@@ -4350,72 +4434,12 @@ class Lab:
                 self.evidence(stimulus_key, copy.deepcopy(stimulus))
                 if not attempt["succeeded"]:
                     return False
-            containers = self.az(
-                [
-                    "storage",
-                    "container",
-                    "list",
-                    "--subscription",
-                    sub,
-                    "--account-name",
-                    account,
-                    "--auth-mode",
-                    "key",
-                ]
-            )
-            for container in containers:
-                if not container["name"].startswith("insights-logs-"):
-                    continue
-                blobs = self.az(
-                    [
-                        "storage",
-                        "blob",
-                        "list",
-                        "--subscription",
-                        sub,
-                        "--account-name",
-                        account,
-                        "--auth-mode",
-                        "key",
-                        "--container-name",
-                        container["name"],
-                        "--prefix",
-                        "resourceId=" + source.upper(),
-                        "--num-results",
-                        "*",
-                    ]
-                )
-                for blob in blobs:
-                    with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-                        path = Path(tmp) / "export.json"
-                        self.az(
-                            [
-                                "storage",
-                                "blob",
-                                "download",
-                                "--subscription",
-                                sub,
-                                "--account-name",
-                                account,
-                                "--auth-mode",
-                                "key",
-                                "--container-name",
-                                container["name"],
-                                "--name",
-                                blob["name"],
-                                "--file",
-                                str(path),
-                                "--overwrite",
-                                "true",
-                            ]
-                        )
-                        if matches(path.read_text()):
-                            blob_proofs[digest([container["name"], blob["name"], file_digest(path)])] = {
-                                "container": container["name"],
-                                "blob": blob["name"],
-                                "sha256": file_digest(path),
-                                "records": current_records,
-                            }
+            for metadata, text in self.exported_blobs(source, account, sub):
+                if matches(text):
+                    blob_proofs[digest([metadata["container"], metadata["blob"], metadata["sha256"]])] = {
+                        **metadata,
+                        "records": current_records,
+                    }
             if blob_proofs and (not probe or observed_statuses == {"Down", "Up"}):
                 observed_at = datetime.now(UTC)
                 self.evidence(
@@ -4439,6 +4463,7 @@ class Lab:
             self.wait(blob_arrived, self.config["deadlines"]["export"])
 
         def datadog_arrived() -> bool:
+            self.observe_delivery_progress()
             payload: dict[str, Any] = {
                 "filter": {
                     "from": started_at,
@@ -6718,8 +6743,73 @@ class Lab:
         )
         return residuals
 
-    def down(self) -> None:
+    def prepare_failed_lab_disposal(self) -> None:
+        failure = self.state["evidence"].get("run-failure")
+        if not isinstance(failure, dict) or not failure:
+            raise ValidationError("Discarding disposable lab data requires a recorded failed run")
+        receipt = self.state["evidence"].get("failed-lab-disposal")
+        if receipt is not None:
+            expected = {
+                "run_id": self.run_id,
+                "config_digest": self.state["config_digest"],
+                "original_failure_sha256": digest(failure),
+                "export_stop_sha256": digest(self.state.get("export_stop")),
+                "discard_generated_lab_data": True,
+                "drain_proven": False,
+                "functional_acceptance_credit": False,
+            }
+            if not isinstance(receipt, dict) or any(receipt.get(key) != value for key, value in expected.items()):
+                raise ValidationError("Failed-lab disposal receipt differs from this run or its export-stop proof")
+            scan = receipt.get("independent_scan")
+            if not isinstance(scan, dict) or scan.get("complete") is not True:
+                raise ValidationError("Failed-lab disposal lacks a complete independent inventory")
+            return
+        self.wait_for_quiescence()
+        targets = {target.lower() for target in self.state.get("deployment_targets", [])}
+        for target in self.group_ids():
+            record = self.state["groups"].get(target)
+            created = (
+                record is not None
+                and record["absent_before"]
+                and (record["confirmed"] or (record.get("installer") and target.lower() in targets))
+            )
+            if not created or not self.group_owned(target, record):
+                raise ValidationError("Failed-lab disposal requires every current group to retain create provenance")
+        self.stop_exports(all_lab=True)
+        self.require_exports_stopped()
+        for residual in self.audit_residuals():
+            if (
+                re.search(
+                    r"/providers/microsoft\.authorization/(?:roleassignments|roledefinitions)/[^/]+$",
+                    residual["id"],
+                    re.I,
+                )
+                is None
+            ):
+                raise ValidationError("An owned setting or unknown effect remains before failed-lab disposal")
+        scan = self.state["evidence"].get("independent-residual-scan")
+        if not isinstance(scan, dict) or scan.get("complete") is not True:
+            raise ValidationError("Failed-lab disposal lacks a complete independent inventory")
+        self.evidence(
+            "failed-lab-disposal",
+            {
+                "run_id": self.run_id,
+                "config_digest": self.state["config_digest"],
+                "original_failure_sha256": digest(failure),
+                "export_stop_sha256": digest(self.state["export_stop"]),
+                "independent_scan": scan,
+                "discard_generated_lab_data": True,
+                "drain_proven": False,
+                "functional_acceptance_credit": False,
+                "prepared_at": datetime.now(UTC).isoformat(),
+                "scope": "Explicit disposal of failed, absent-before owned lab scopes; generated fixture data is disposable under plan 03. No successful verification or customer recovery claim.",
+            },
+        )
+
+    def down(self, *, discard_failed_lab_data: bool = False) -> None:
         self.context()
+        if discard_failed_lab_data and not self.state["evidence"].get("run-failure"):
+            raise ValidationError("Discarding disposable lab data requires a recorded failed run")
         if self.state["phase"] == "disposed":
             residuals = []
             for target in self.group_ids():
@@ -6770,25 +6860,33 @@ class Lab:
             self.state.get("cleanup_holds", {})
         ) - {"preserved-regional-routes", "lab-shutdown", "export-drain", "teardown"}:
             try:
-                with self.cleanup_hold("teardown", "Installed runtime needs full shutdown before disposal"):
-                    receipt = self.state["evidence"].get("teardown-shutdown")
-                    shutdown = self.shutdown_lab() if receipt is None else self.state["evidence"].get("lab-shutdown")
-                    if (
-                        not isinstance(shutdown, dict)
-                        or shutdown.get("drain", {}).get("destination_cleanup_scope") != "all"
-                    ):
-                        raise ValidationError("Teardown lacks its full owned-lab shutdown proof")
-                    expected = {
-                        "run_id": self.run_id,
-                        "config_digest": self.state["config_digest"],
-                        "shutdown_sha256": digest(shutdown),
-                    }
-                    if receipt is None:
-                        self.require_retained_drain(shutdown["drain"])
-                        self.require_exports_stopped()
-                        self.evidence("teardown-shutdown", expected)
-                    elif receipt != expected:
-                        raise ValidationError("Teardown shutdown receipt differs from this run or its proof")
+                with self.cleanup_hold("teardown", "Installed runtime disposal preparation is incomplete"):
+                    if discard_failed_lab_data or "failed-lab-disposal" in self.state["evidence"]:
+                        self.prepare_failed_lab_disposal()
+                        for key in ("export-drain", "lab-shutdown", "preserved-regional-routes"):
+                            self.state["cleanup_holds"].pop(key, None)
+                        self.save()
+                    else:
+                        receipt = self.state["evidence"].get("teardown-shutdown")
+                        shutdown = (
+                            self.shutdown_lab() if receipt is None else self.state["evidence"].get("lab-shutdown")
+                        )
+                        if (
+                            not isinstance(shutdown, dict)
+                            or shutdown.get("drain", {}).get("destination_cleanup_scope") != "all"
+                        ):
+                            raise ValidationError("Teardown lacks its full owned-lab shutdown proof")
+                        expected = {
+                            "run_id": self.run_id,
+                            "config_digest": self.state["config_digest"],
+                            "shutdown_sha256": digest(shutdown),
+                        }
+                        if receipt is None:
+                            self.require_retained_drain(shutdown["drain"])
+                            self.require_exports_stopped()
+                            self.evidence("teardown-shutdown", expected)
+                        elif receipt != expected:
+                            raise ValidationError("Teardown shutdown receipt differs from this run or its proof")
             except (ValidationError, KeyError) as exc:
                 residuals.append(
                     {
@@ -6994,7 +7092,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("preflight", "up", "verify", "qa", "down", "run"))
     parser.add_argument("--config", type=Path)
     parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument(
+        "--discard-failed-lab-data",
+        action="store_true",
+        help="down only: dispose failed owned lab data without claiming a successful drain",
+    )
     args = parser.parse_args(argv)
+    if args.discard_failed_lab_data and args.command != "down":
+        parser.error("--discard-failed-lab-data is only valid with down")
     if args.command in {"preflight", "up", "run"} and args.config is None:
         parser.error("this command requires --config")
     config = json.loads(args.config.read_text()) if args.config else None
@@ -7036,7 +7141,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.command == "down":
                     for sig in previous:
                         signal.signal(sig, signal.SIG_IGN)
-                getattr(lab, args.command)()
+                if args.discard_failed_lab_data:
+                    lab.down(discard_failed_lab_data=True)
+                else:
+                    getattr(lab, args.command)()
     except (
         ValidationError,
         OSError,
