@@ -341,6 +341,114 @@ func forwardIntegrityBlob(t *testing.T, c integrityCase, data []byte, checkpoint
 	return submitter.messages, producerErr
 }
 
+// Expected content comes from the input specimen, independently of the production
+// converters. JavaScript fixture strings are normalized independently; flow projections
+// describe the accepted fixture formats, including the original tuple bytes.
+func integrityExpectedMessages(t *testing.T, c integrityCase, record []byte) []string {
+	t.Helper()
+	if c.family == integrityFunction {
+		// These specimens use quoted keys and JSON-compatible string escapes.
+		// Match double-quoted strings too, so apostrophes inside them stay intact.
+		quoted := regexp.MustCompile(`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`)
+		expected := quoted.ReplaceAllFunc(record, func(token []byte) []byte {
+			if token[0] == '"' {
+				return token
+			}
+			inner := strings.ReplaceAll(string(token[1:len(token)-1]), `\'`, `'`)
+			value, err := strconv.Unquote(`"` + strings.ReplaceAll(inner, `"`, `\"`) + `"`)
+			require.NoError(t, err, "fixture string literal %s", token)
+			return integrityJSON(t, value)
+		})
+		require.True(t, json.Valid(expected), "fixture quote normalization: %s", expected)
+		return []string{string(expected)}
+	}
+	if !c.flow() || !c.split {
+		return []string{string(record)}
+	}
+	var parent map[string]any
+	require.NoError(t, json.Unmarshal(record, &parent))
+	common := []string{"time", "macAddress", "category", "operationName"}
+	if c.family == integrityVNet {
+		common = append(common, "flowLogGUID", "flowLogResourceID", "targetResourceID", "flowLogVersion")
+	} else {
+		common = append(common, "systemId", "resourceId")
+	}
+	var expected []string
+	add := func(group map[string]any, acl, mac any, version any) {
+		for _, raw := range group["flowTuples"].([]any) {
+			fields := []string{"time", "sourceIp", "destinationIp", "sourcePort", "destinationPort", "protocol", "direction"}
+			if c.family == integrityVNet {
+				fields = append(fields, "state", "encryption")
+			} else {
+				fields = append(fields, "decision")
+				if version == float64(2) {
+					fields = append(fields, "state")
+				}
+			}
+			if len(fields) == 9 {
+				fields = append(fields, "packetsOut", "bytesOut", "packetsIn", "bytesIn")
+			}
+			parts := strings.Split(raw.(string), ",")
+			require.Len(t, parts, len(fields))
+			tuple := map[string]any{"raw": raw}
+			for i, key := range fields {
+				if i >= 9 && parts[i] == "" {
+					continue
+				}
+				if key == "state" && c.family == integrityNSG && parts[i] == "" {
+					continue
+				}
+				if key == "time" || key == "sourcePort" || key == "destinationPort" || i >= 9 || (key == "protocol" && c.family == integrityVNet) {
+					number, err := strconv.ParseInt(parts[i], 10, 64)
+					require.NoError(t, err)
+					tuple[key] = number
+				} else {
+					tuple[key] = parts[i]
+				}
+			}
+			item := map[string]any{"flow": tuple, "rule": group["rule"]}
+			for _, key := range common {
+				value, ok := parent[key]
+				require.True(t, ok, "fixture field %s", key)
+				item[key] = value
+			}
+			if c.family == integrityVNet {
+				item["aclID"] = acl
+			} else {
+				item["macAddress"] = mac
+				item["flowLogVersion"] = version
+			}
+			expected = append(expected, string(integrityJSON(t, item)))
+		}
+	}
+	if c.family == integrityVNet {
+		for _, flow := range parent["flowRecords"].(map[string]any)["flows"].([]any) {
+			flow := flow.(map[string]any)
+			for _, group := range flow["flowGroups"].([]any) {
+				add(group.(map[string]any), flow["aclID"], nil, nil)
+			}
+		}
+	} else {
+		properties := parent["properties"].(map[string]any)
+		for _, flow := range properties["flows"].([]any) {
+			flow := flow.(map[string]any)
+			for _, nic := range flow["flows"].([]any) {
+				nic := nic.(map[string]any)
+				add(map[string]any{"rule": flow["rule"], "flowTuples": nic["flowTuples"]}, nil, nic["mac"], properties["Version"])
+			}
+		}
+	}
+	require.Len(t, expected, integrityTupleCount(t, record))
+	return expected
+}
+
+func assertIntegrityControl(t *testing.T, c integrityCase, record []byte, messages []string) {
+	t.Helper()
+	require.Len(t, messages, c.expectedCount(t))
+	expected := integrityExpectedMessages(t, c, record)
+	assertIntegrityMessages(t, messages, expected, expected)
+}
+
 func integrityCanonical(message string) string {
 	var v any
 	if json.Unmarshal([]byte(message), &v) == nil {
@@ -511,7 +619,7 @@ func TestLogIntegritySubmission(t *testing.T) {
 			}
 			control := func(record []byte) []string {
 				messages := submit(t, c.document(t, record), 0)
-				require.Len(t, messages, c.expectedCount(t))
+				assertIntegrityControl(t, c, record, messages)
 				return messages
 			}
 			prefixMessages, twinMessages, suffixMessages := control(prefix), control(twin), control(suffix)
@@ -567,7 +675,7 @@ func TestLogIntegrityParsers(t *testing.T) {
 					control := func(record []byte) []string {
 						messages, err, _ := integrityParse(t, c, c.document(t, record), stream, 0)
 						require.NoError(t, err)
-						require.Len(t, messages, c.expectedCount(t))
+						assertIntegrityControl(t, c, record, messages)
 						return messages
 					}
 					p, b, s := control(prefix), control(twin), control(suffix)
@@ -629,7 +737,7 @@ func TestLogIntegrityCompatibility(t *testing.T) {
 			c.setup(t)
 			expected, err, _ := integrityParse(t, c, c.seed, false, 0)
 			require.NoError(t, err)
-			require.Len(t, expected, 1)
+			assertIntegrityControl(t, c, c.seed, expected)
 			got, err := forwardIntegrityBlob(t, c, c.seed, cursor.New(nil), 0, c.blob())
 			require.NoError(t, err)
 			assertIntegrityMessages(t, got, expected, expected)
@@ -717,10 +825,10 @@ func TestLogIntegrityFlowRetry(t *testing.T) {
 			require.True(t, bytes.HasPrefix(full, broken))
 			p, err, _ := integrityParse(t, c, c.document(t, first), true, 0)
 			require.NoError(t, err)
-			require.Len(t, p, c.expectedCount(t))
+			assertIntegrityControl(t, c, first, p)
 			s, err, _ := integrityParse(t, c, c.document(t, second), true, 0)
 			require.NoError(t, err)
-			require.Len(t, s, c.expectedCount(t))
+			assertIntegrityControl(t, c, second, s)
 			integrityDisjoint(t, s, p)
 			t.Run("submission", func(t *testing.T) {
 				checkpoints := cursor.New(nil)
