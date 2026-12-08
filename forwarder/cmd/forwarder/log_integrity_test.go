@@ -335,6 +335,7 @@ func forwardIntegrityBlob(t *testing.T, c integrityCase, data []byte, checkpoint
 	if !strings.HasSuffix(blob.Name, ".txt") {
 		require.True(t, strings.HasSuffix(blob.Name, ".json"))
 	}
+	// Match the client's "lfostorage" + control-plane ID exclusion prefix.
 	require.NotContains(t, strings.ToLower(blob.ResourceId()), "lfostorageintegrity-control-plane")
 	blob.ContentLength = int64(len(data))
 	if c.family == integrityFunction {
@@ -533,28 +534,31 @@ func assertIntegrityControl(t *testing.T, c integrityCase, record []byte, messag
 	assertIntegrityMessages(t, messages, expected, expected)
 }
 
-func integrityCanonical(message string) string {
+func integrityCanonical(t *testing.T, message string) string {
+	t.Helper()
 	decoder := json.NewDecoder(strings.NewReader(message))
 	decoder.UseNumber()
 	var v any
 	if decoder.Decode(&v) == nil && decoder.Decode(new(any)) == io.EOF {
-		b, _ := json.Marshal(v)
+		b, err := json.Marshal(v)
+		require.NoError(t, err)
 		return string(b)
 	}
 	return message
 }
 
-func integrityMultiset(messages []string) map[string]int {
+func integrityMultiset(t *testing.T, messages []string) map[string]int {
+	t.Helper()
 	out := map[string]int{}
 	for _, message := range messages {
-		out[integrityCanonical(message)]++
+		out[integrityCanonical(t, message)]++
 	}
 	return out
 }
 
 func assertIntegrityMessages(t *testing.T, actual, lower, upper []string) {
 	t.Helper()
-	got, minimum, maximum := integrityMultiset(actual), integrityMultiset(lower), integrityMultiset(upper)
+	got, minimum, maximum := integrityMultiset(t, actual), integrityMultiset(t, lower), integrityMultiset(t, upper)
 	var mismatches []string
 	excerpt := func(message string) string {
 		if len(message) > 1024 {
@@ -580,8 +584,8 @@ func assertIntegrityMessages(t *testing.T, actual, lower, upper []string) {
 
 func integrityDisjoint(t *testing.T, twin, controls []string) {
 	t.Helper()
-	valid := integrityMultiset(controls)
-	for message := range integrityMultiset(twin) {
+	valid := integrityMultiset(t, controls)
+	for message := range integrityMultiset(t, twin) {
 		require.Zero(t, valid[message], "bad-record twin must differ from valid controls: %s", message)
 	}
 }
@@ -712,6 +716,7 @@ func TestLogIntegritySubmission(t *testing.T) {
 				checkpoints := cursor.New(nil)
 				blob := c.blob()
 				checkpoints.Set(blob.Container.Name, blob.Name, start)
+				// Parser rejection is asserted in TestLogIntegrityParsers; this test checks submitted content.
 				messages, _ := forwardIntegrityBlob(t, c, data, checkpoints, start, blob)
 				return messages
 			}
@@ -986,10 +991,10 @@ func TestLogIntegrityReadChunks(t *testing.T) {
 			if c.family == integrityAzure && c.name == "ApplicationGateway" {
 				ordered := make([]string, len(messages))
 				for i, message := range messages {
-					ordered[i] = integrityCanonical(message)
+					ordered[i] = integrityCanonical(t, message)
 				}
 				for i := range expected {
-					expected[i] = integrityCanonical(expected[i])
+					expected[i] = integrityCanonical(t, expected[i])
 				}
 				require.Equal(t, expected, ordered, "download chunks must preserve record order")
 			}
