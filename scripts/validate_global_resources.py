@@ -380,24 +380,36 @@ class Azure:
                 "RoleAssignmentNotFound",
                 "RoleDefinitionDoesNotExist",
             }
+            code = re.search(r"(?m)^Code: ([A-Za-z][A-Za-z0-9_.-]*)\s*$", stderr)
+            error_code = code.group(1) if code else rest_code
+            job_absent = (
+                error_code == "ContainerAppsJobNotFound"
+                and args[:2] == ["resource", "show"]
+                and re.fullmatch(
+                    r"/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.App/jobs/[^/]+",
+                    resource_read_context(args).get("target", ""),
+                    re.I,
+                )
+                is not None
+            )
             category = (
                 "forbidden"
                 if re.search(r"AuthorizationFailed|Forbidden|\b403\b", stderr, re.I)
                 else "throttled"
                 if re.search(r"(?m)^ERROR:\s*Too Many Requests(?:\(|\s*$)", stderr)
                 else "not-found"
-                if rest_code in absent_codes
+                if job_absent
+                or rest_code in absent_codes
                 or re.search(
                     r"\((?:ResourceNotFound|ResourceGroupNotFound|ParentResourceNotFound|DeploymentNotFound|RoleAssignmentNotFound|RoleDefinitionDoesNotExist)\)",
                     stderr,
                 )
                 else "command-error"
             )
-            code = re.search(r"(?m)^Code: ([A-Za-z][A-Za-z0-9_.-]*)\s*$", stderr)
             raise CLIError(
                 category,
                 process.returncode,
-                code.group(1) if code else rest_code if rest_code in absent_codes else None,
+                error_code if code or rest_code in absent_codes or job_absent else None,
                 command=args,
                 retry_after=cli_retry_after(stderr) if category == "throttled" else None,
             )

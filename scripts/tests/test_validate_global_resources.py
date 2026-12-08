@@ -1196,6 +1196,48 @@ class TestLab(unittest.TestCase):
                     validation.Azure(10)(["rest", "--method", "get"])
                 self.assertEqual(failure.exception.category, expected)
 
+    def test_deleted_container_job_service_code_proves_absence_on_its_resource_read(self):
+        target = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.App/jobs/forwarder"
+        self.lab.az = validation.Azure(10)
+        for stderr in (
+            "ERROR: (ContainerAppsJobNotFound) The job does not exist.\nCode: ContainerAppsJobNotFound\n",
+            'ERROR: Not Found({"error":{"code":"ContainerAppsJobNotFound","message":"withheld"}})\n',
+        ):
+            with self.subTest(stderr=stderr):
+                process = Mock(returncode=3)
+                process.communicate.return_value = ("", stderr)
+                with patch.object(subprocess, "Popen", return_value=process):
+                    self.assertFalse(self.lab.exists(target))
+
+    def test_container_job_absence_does_not_hide_wrong_scope_writes_or_authorization(self):
+        target = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.App/jobs/forwarder"
+        service_error = "ERROR: (ContainerAppsJobNotFound) Missing.\nCode: ContainerAppsJobNotFound\n"
+        for command, stderr, expected in (
+            (["resource", "delete", "--ids", target], service_error, "command-error"),
+            (["resource", "show", "--ids", target + "/executions/run"], service_error, "command-error"),
+            (
+                ["resource", "show", "--ids", target.replace("Microsoft.App/jobs", "Microsoft.Web/sites")],
+                service_error,
+                "command-error",
+            ),
+            (["resource", "show", "--ids", target, "--ids", target], service_error, "command-error"),
+            (
+                ["resource", "show", "--ids", target],
+                "ERROR: Unknown failure mentioning ContainerAppsJobNotFound\n",
+                "command-error",
+            ),
+            (["resource", "show", "--ids", target], service_error + "AuthorizationFailed (403)\n", "forbidden"),
+        ):
+            with self.subTest(command=command, stderr=stderr):
+                process = Mock(returncode=3)
+                process.communicate.return_value = ("", stderr)
+                with (
+                    patch.object(subprocess, "Popen", return_value=process),
+                    self.assertRaises(validation.CLIError) as failure,
+                ):
+                    validation.Azure(10)(command)
+                self.assertEqual(failure.exception.category, expected)
+
     def test_residual_scan_accepts_known_absent_parent_and_preserves_other_settings(self):
         self.lab.state.update(root_deployment="root", control_plane_id="abc123", setting_name="owned-setting")
         self.lab.state["evidence"]["preflight"] = {
