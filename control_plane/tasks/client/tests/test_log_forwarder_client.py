@@ -208,6 +208,8 @@ class TestLogForwarderClient(AsyncTestCase):
                                         "value": r'{"redact_ip": {"pattern": "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}", "replacement": "x.x.x.x"}}',
                                     },
                                     {"name": "DD_TELEMETRY", "value": "false"},
+                                    {"name": "SPLIT_VNET_FLOW_TUPLES", "value": "false"},
+                                    {"name": "SPLIT_NSG_FLOW_TUPLES", "value": "false"},
                                 ],
                                 "resources": {"cpu": 2.0, "memory": "4Gi"},
                             }
@@ -217,6 +219,25 @@ class TestLogForwarderClient(AsyncTestCase):
             ),
         )
         (await container_app_job_create()).result.assert_awaited_once_with()
+
+    def generated_settings(self) -> dict[str | None, str | None]:
+        return {setting.name: setting.value for setting in self.client.generate_forwarder_settings(CONFIG_ID1)}
+
+    def test_generate_forwarder_settings_disables_flow_split_settings_by_default(self):
+        with patch.dict(environ):
+            environ.pop("SPLIT_VNET_FLOW_TUPLES", None)
+            environ.pop("SPLIT_NSG_FLOW_TUPLES", None)
+            settings = self.generated_settings()
+
+        self.assertEqual(settings["SPLIT_VNET_FLOW_TUPLES"], "false")
+        self.assertEqual(settings["SPLIT_NSG_FLOW_TUPLES"], "false")
+
+    def test_generate_forwarder_settings_passes_through_flow_split_settings_lowercased(self):
+        with patch.dict(environ, {"SPLIT_VNET_FLOW_TUPLES": "True", "SPLIT_NSG_FLOW_TUPLES": "FALSE"}):
+            settings = self.generated_settings()
+
+        self.assertEqual(settings["SPLIT_VNET_FLOW_TUPLES"], "true")
+        self.assertEqual(settings["SPLIT_NSG_FLOW_TUPLES"], "false")
 
     async def test_create_log_forwarder_in_unsupported_region_falls_back_to_control_plane_region(self):
         (await self.container_client.download_blob()).content_as_bytes.return_value = b"some data"
@@ -284,6 +305,8 @@ class TestLogForwarderClient(AsyncTestCase):
                                         "value": r'{"redact_ip": {"pattern": "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}", "replacement": "x.x.x.x"}}',
                                     },
                                     {"name": "DD_TELEMETRY", "value": "false"},
+                                    {"name": "SPLIT_VNET_FLOW_TUPLES", "value": "false"},
+                                    {"name": "SPLIT_NSG_FLOW_TUPLES", "value": "false"},
                                 ],
                                 "resources": {"cpu": 2.0, "memory": "4Gi"},
                             }

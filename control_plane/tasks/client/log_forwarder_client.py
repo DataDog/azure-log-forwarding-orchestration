@@ -9,6 +9,7 @@ from contextlib import AbstractAsyncContextManager, suppress
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from logging import Logger
+from os import environ
 from types import TracebackType
 from typing import Any, Literal, Self, TypeAlias, TypeVar, cast
 
@@ -74,6 +75,8 @@ from cache.env import (
     DD_TELEMETRY_SETTING,
     FORWARDER_IMAGE_SETTING,
     PII_SCRUBBER_RULES_SETTING,
+    SPLIT_NSG_FLOW_TUPLES_SETTING,
+    SPLIT_VNET_FLOW_TUPLES_SETTING,
     STORAGE_CONNECTION_SETTING,
     get_config_option,
 )
@@ -414,6 +417,12 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
             EnvironmentVar(name=CONFIG_ID_SETTING, value=config_id),
             EnvironmentVar(name=PII_SCRUBBER_RULES_SETTING, value=self.pii_rules_json),
             EnvironmentVar(name=DD_TELEMETRY_SETTING, value=str(TELEMETRY_ENABLED).lower()),
+            EnvironmentVar(
+                name=SPLIT_VNET_FLOW_TUPLES_SETTING, value=environ.get(SPLIT_VNET_FLOW_TUPLES_SETTING, "false").lower()
+            ),
+            EnvironmentVar(
+                name=SPLIT_NSG_FLOW_TUPLES_SETTING, value=environ.get(SPLIT_NSG_FLOW_TUPLES_SETTING, "false").lower()
+            ),
         ]
 
     async def create_log_forwarder_containers(self, storage_account_name: str) -> None:
