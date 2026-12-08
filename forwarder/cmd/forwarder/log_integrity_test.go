@@ -301,9 +301,37 @@ func integrityFunctionPreflight(t *testing.T, data []byte, blob storage.Blob) {
 	}
 }
 
-func forwardIntegrityBlob(t *testing.T, c integrityCase, data []byte, checkpoints *cursor.Cursors, start int64, blob storage.Blob) ([]string, error) {
+type integrityChunkReader struct {
+	reader        io.Reader
+	limit         int
+	positiveReads int
+	maxRead       int
+	totalBytes    int
+}
+
+func (r *integrityChunkReader) Read(p []byte) (int, error) {
+	if len(p) > r.limit {
+		p = p[:r.limit]
+	}
+	n, err := r.reader.Read(p)
+	if n > 0 {
+		r.positiveReads++
+		r.maxRead = max(r.maxRead, n)
+		r.totalBytes += n
+	}
+	return n, err
+}
+
+func forwardIntegrityBlob(t *testing.T, c integrityCase, data []byte, checkpoints *cursor.Cursors, start int64, blob storage.Blob, chunkSize ...int) ([]string, error) {
 	t.Helper()
 	require.Less(t, len(data), logs.MaxLogSize)
+	require.GreaterOrEqual(t, start, int64(0))
+	require.LessOrEqual(t, start, int64(len(data)))
+	readLimit := 0
+	if len(chunkSize) > 0 {
+		readLimit = chunkSize[0]
+		require.Positive(t, readLimit)
+	}
 	if !strings.HasSuffix(blob.Name, ".txt") {
 		require.True(t, strings.HasSuffix(blob.Name, ".json"))
 	}
@@ -314,6 +342,7 @@ func forwardIntegrityBlob(t *testing.T, c integrityCase, data []byte, checkpoint
 	}
 	ctrl := gomock.NewController(t)
 	client := storagemocks.NewMockAzureBlobClient(ctrl)
+	var chunked *integrityChunkReader
 	client.EXPECT().DownloadStream(gomock.Any(), blob.Container.Name, blob.Name, gomock.Any()).DoAndReturn(
 		func(_ context.Context, _, _ string, options *azblob.DownloadStreamOptions) (azblob.DownloadStreamResponse, error) {
 			begin := options.Range.Offset
@@ -326,7 +355,12 @@ func forwardIntegrityBlob(t *testing.T, c integrityCase, data []byte, checkpoint
 				t.Errorf("invalid download range: [%d,%d), expected [%d,%d)", begin, end, expectedStart, blob.ContentLength)
 				return azblob.DownloadStreamResponse{}, fmt.Errorf("invalid integrity download range")
 			}
-			reader := io.NopCloser(bytes.NewReader(data[begin:end]))
+			var body io.Reader = bytes.NewReader(data[begin:end])
+			if readLimit > 0 {
+				chunked = &integrityChunkReader{reader: body, limit: readLimit}
+				body = chunked
+			}
+			reader := io.NopCloser(body)
 			t.Cleanup(func() { require.NoError(t, reader.Close()) })
 			response := azblob.DownloadStreamResponse{}
 			response.Body = reader
@@ -360,6 +394,18 @@ func forwardIntegrityBlob(t *testing.T, c integrityCase, data []byte, checkpoint
 	submitter := &integritySubmitter{}
 	require.NoError(t, processLogs(ctx, logs.NewClient(submitter), func() time.Time { return c.clock }, log.NewEntry(nullLogger()), input, make(chan string, len(collected)), make(chan resourceBytes, len(collected))))
 	require.NoError(t, ctx.Err(), "integrity pipeline deadline")
+	if readLimit > 0 {
+		require.NotNil(t, chunked, "chunked download must execute")
+		require.Greater(t, chunked.positiveReads, 1, "EOF reads do not establish chunking")
+		require.LessOrEqual(t, chunked.maxRead, readLimit)
+		expectedBytes := len(data) - int(start)
+		if c.flow() {
+			expectedBytes = len(data)
+		}
+		if chunked.totalBytes != expectedBytes {
+			t.Errorf("chunked download read %d bytes, expected %d", chunked.totalBytes, expectedBytes)
+		}
+	}
 	return submitter.messages, producerErr
 }
 
@@ -913,6 +959,114 @@ func TestLogIntegrityFlowRetry(t *testing.T) {
 				assertIntegrityMessages(t, messages, s, s)
 				require.NoError(t, err)
 			})
+		})
+	}
+}
+
+func TestLogIntegrityReadChunks(t *testing.T) {
+	for _, c := range integrityCases(t) {
+		t.Run(string(c.family)+"/"+c.name, func(t *testing.T) {
+			c.setup(t)
+			records := [][]byte{c.marked(t, "prefix", 0), c.marked(t, "middle", 1), c.marked(t, "suffix", 2)}
+			var expected []string
+			for _, record := range records {
+				expected = append(expected, integrityExpectedMessages(t, c, record)...)
+			}
+			require.Len(t, expected, 3*c.expectedCount(t))
+			data := c.document(t, records...)
+			if !c.flow() {
+				data = append(data, '\n')
+			}
+			checkpoints := cursor.New(nil)
+			blob := c.blob()
+			messages, err := forwardIntegrityBlob(t, c, data, checkpoints, 0, blob, 13)
+			assertIntegrityMessages(t, messages, expected, expected)
+			require.NoError(t, err)
+			require.Equal(t, int64(len(data)), checkpoints.Get(blob.Container.Name, blob.Name))
+			if c.family == integrityAzure && c.name == "ApplicationGateway" {
+				ordered := make([]string, len(messages))
+				for i, message := range messages {
+					ordered[i] = integrityCanonical(message)
+				}
+				for i := range expected {
+					expected[i] = integrityCanonical(expected[i])
+				}
+				require.Equal(t, expected, ordered, "download chunks must preserve record order")
+			}
+		})
+	}
+}
+
+func TestLogIntegrityGrowingLineBlobs(t *testing.T) {
+	var cases []integrityCase
+	for _, c := range integrityLineCases(t) {
+		if (c.family == integrityAzure && c.name == "ApplicationGateway") ||
+			(c.family == integrityFunction && c.name == "JavaScript") ||
+			(c.family == integrityAD && c.name == "auditlogs") {
+			cases = append(cases, c)
+		}
+	}
+	require.Len(t, cases, 3, "all representative line parser families must execute")
+	for _, c := range cases {
+		t.Run(string(c.family)+"/"+c.name, func(t *testing.T) {
+			c.setup(t)
+			prefix, twin, suffix := c.marked(t, "prefix", 0), c.marked(t, "middle", 1), c.marked(t, "suffix", 2)
+			control := func(record []byte) []string {
+				messages, err := forwardIntegrityBlob(t, c, record, cursor.New(nil), 0, c.blob())
+				assertIntegrityControl(t, c, record, messages)
+				require.NoError(t, err)
+				return messages
+			}
+			p, m, s := control(prefix), control(twin), control(suffix)
+			integrityDisjoint(t, m, append(append([]string{}, p...), s...))
+
+			t.Run("partial-append", func(t *testing.T) {
+				full := append(c.document(t, prefix, twin, suffix), '\n')
+				cut := 100
+				if c.family == integrityFunction {
+					// The missing-opening-brace suffix has an ordinary conversion error,
+					// unlike arbitrary JavaScript fragments that may panic in goja conversion.
+					cut = 1
+				}
+				require.Less(t, cut, len(twin))
+				partial := full[:len(prefix)+1+cut]
+				require.True(t, bytes.HasPrefix(full, partial), "snapshots must preserve every original byte")
+				checkpoints := cursor.New(nil)
+				blob := c.blob()
+				first, err := forwardIntegrityBlob(t, c, partial, checkpoints, 0, blob)
+				assertIntegrityMessages(t, first, p, p)
+				require.Error(t, err)
+				start := checkpoints.Get(blob.Container.Name, blob.Name)
+				t.Logf("append retry cursor=%d; complete-prefix boundary=%d", start, len(prefix)+1)
+				t.Run("appended-remainder", func(t *testing.T) {
+					second, _ := forwardIntegrityBlob(t, c, full, checkpoints, start, blob)
+					upper := append(append([]string{}, m...), s...)
+					assertIntegrityMessages(t, second, nil, upper)
+					all := append(append([]string{}, first...), second...)
+					assertIntegrityMessages(t, all, p, append(append([]string{}, p...), upper...))
+					// This checks fragment safety. The current line cursor may consume an
+					// incomplete record; recovery of that record is a separate policy change.
+				})
+			})
+
+			if c.family == integrityAzure {
+				t.Run("pretty-printed", func(t *testing.T) {
+					var formatted bytes.Buffer
+					require.NoError(t, json.Indent(&formatted, twin, "", "  "))
+					full := append(formatted.Bytes(), '\n')
+					require.True(t, bytes.HasPrefix(full, []byte("{\n")))
+					checkpoints := cursor.New(nil)
+					blob := c.blob()
+					first, err := forwardIntegrityBlob(t, c, full[:2], checkpoints, 0, blob)
+					assertIntegrityMessages(t, first, nil, nil)
+					require.ErrorIs(t, err, logs.ErrIncompleteLogFile)
+					start := checkpoints.Get(blob.Container.Name, blob.Name)
+					t.Run("continuation", func(t *testing.T) {
+						second, _ := forwardIntegrityBlob(t, c, full, checkpoints, start, blob)
+						assertIntegrityMessages(t, second, nil, nil)
+					})
+				})
+			}
 		})
 	}
 }
