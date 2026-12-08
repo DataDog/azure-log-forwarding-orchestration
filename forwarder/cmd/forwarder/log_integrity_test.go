@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -100,14 +101,26 @@ func integrityLineCases(t *testing.T) []integrityCase {
 	add(integrityAzure, "LAW", azure, "law_logs.json", nil)
 	add(integrityAzure, "WorkflowRuntime", azure, "workflowruntime_logs.json", nil)
 	for _, category := range []string{"ContainerAppConsoleLogs", "ContainerAppSystemLogs"} {
-		add(integrityAzure, category, azure, "container_app_logs.json", func(b []byte) bool { return bytes.Contains(b, []byte(category)) })
+		add(integrityAzure, category, azure, "container_app_logs.json", func(b []byte) bool {
+			var record struct{ Category string }
+			require.NoError(t, json.Unmarshal(b, &record))
+			return record.Category == category
+		})
 	}
 	for _, kind := range []string{"string", "integer"} {
 		add(integrityAzure, "level-"+kind, azure, "logs_with_level_as_int_or_string.json", func(b []byte) bool {
-			var m map[string]any
+			var m map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(b, &m))
-			_, isString := m["level"].(string)
-			return isString == (kind == "string")
+			value, exists := m["level"]
+			if !exists || bytes.Equal(value, []byte("null")) {
+				return false
+			}
+			if kind == "string" {
+				var level string
+				return json.Unmarshal(value, &level) == nil
+			}
+			var level int64
+			return json.Unmarshal(value, &level) == nil
 		})
 	}
 	for _, variant := range []struct{ name, fixture string }{
@@ -263,6 +276,8 @@ func (c integrityCase) expectedCount(t *testing.T) int {
 
 type integritySubmitter struct{ messages []string }
 
+var errIntegrityProducerExited = errors.New("integrity producer exited before getLogs returned")
+
 func (s *integritySubmitter) SubmitLog(_ context.Context, body []datadogV2.HTTPLogItem, _ ...datadogV2.SubmitLogOptionalParameters) (any, *http.Response, error) {
 	for _, item := range body {
 		s.messages = append(s.messages, strings.Clone(item.Message))
@@ -322,14 +337,21 @@ func forwardIntegrityBlob(t *testing.T, c integrityCase, data []byte, checkpoint
 	out := make(chan *logs.Log)
 	done := make(chan error, 1)
 	go func() {
-		defer close(out)
-		done <- getLogs(ctx, storage.NewClient(client), checkpoints, blob, newMockPiiScrubber(ctrl), out)
+		producerErr := errIntegrityProducerExited
+		defer func() {
+			done <- producerErr
+			close(out)
+		}()
+		producerErr = getLogs(ctx, storage.NewClient(client), checkpoints, blob, newMockPiiScrubber(ctrl), out)
 	}()
 	var collected []*logs.Log
 	for item := range out {
 		collected = append(collected, item)
 	}
 	producerErr := <-done
+	// gomock may call Goexit in the worker after an unexpected storage call.
+	// Its deferred result must still let this goroutine finish the named row.
+	require.False(t, errors.Is(producerErr, errIntegrityProducerExited), "%v", producerErr)
 	input := make(chan *logs.Log, len(collected))
 	for _, item := range collected {
 		input <- item
@@ -354,9 +376,25 @@ func integrityExpectedMessages(t *testing.T, c integrityCase, record []byte) []s
 			if token[0] == '"' {
 				return token
 			}
-			inner := strings.ReplaceAll(string(token[1:len(token)-1]), `\'`, `'`)
-			value, err := strconv.Unquote(`"` + strings.ReplaceAll(inner, `"`, `\"`) + `"`)
-			require.NoError(t, err, "fixture string literal %s", token)
+			normalized := []byte{'"'}
+			for i := 1; i < len(token)-1; i++ {
+				switch token[i] {
+				case '\\':
+					i++
+					require.Less(t, i, len(token)-1, "fixture string escape %s", token)
+					if token[i] != '\'' {
+						normalized = append(normalized, '\\')
+					}
+					normalized = append(normalized, token[i])
+				case '"':
+					normalized = append(normalized, '\\', '"')
+				default:
+					normalized = append(normalized, token[i])
+				}
+			}
+			normalized = append(normalized, '"')
+			var value string
+			require.NoError(t, json.Unmarshal(normalized, &value), "fixture string literal %s", token)
 			return integrityJSON(t, value)
 		})
 		require.True(t, json.Valid(expected), "fixture quote normalization: %s", expected)
@@ -450,8 +488,10 @@ func assertIntegrityControl(t *testing.T, c integrityCase, record []byte, messag
 }
 
 func integrityCanonical(message string) string {
+	decoder := json.NewDecoder(strings.NewReader(message))
+	decoder.UseNumber()
 	var v any
-	if json.Unmarshal([]byte(message), &v) == nil {
+	if decoder.Decode(&v) == nil && decoder.Decode(new(any)) == io.EOF {
 		b, _ := json.Marshal(v)
 		return string(b)
 	}
@@ -469,15 +509,26 @@ func integrityMultiset(messages []string) map[string]int {
 func assertIntegrityMessages(t *testing.T, actual, lower, upper []string) {
 	t.Helper()
 	got, minimum, maximum := integrityMultiset(actual), integrityMultiset(lower), integrityMultiset(upper)
+	var mismatches []string
+	excerpt := func(message string) string {
+		if len(message) > 1024 {
+			return message[:512] + fmt.Sprintf(" ... (%d bytes omitted) ... ", len(message)-1024) + message[len(message)-512:]
+		}
+		return message
+	}
 	for message, count := range got {
 		if count > maximum[message] {
-			t.Errorf("message outside valid multiset (got %d, allowed %d): %s", count, maximum[message], message)
+			mismatches = append(mismatches, fmt.Sprintf("message outside valid multiset (got %d, allowed %d): %s", count, maximum[message], excerpt(message)))
 		}
 	}
 	for message, count := range minimum {
 		if got[message] < count {
-			t.Errorf("missing complete prefix message (got %d, need %d): %s", got[message], count, message)
+			mismatches = append(mismatches, fmt.Sprintf("missing expected message (got %d, need %d): %s", got[message], count, excerpt(message)))
 		}
+	}
+	sort.Strings(mismatches)
+	for _, mismatch := range mismatches {
+		t.Error(mismatch)
 	}
 }
 
@@ -545,13 +596,14 @@ type integrityCorruption struct {
 	bad         []byte
 	missingHead bool
 	incomplete  bool
+	cutAtEOF    bool
 }
 
 func integrityCorruptions(t *testing.T, c integrityCase, twin []byte) []integrityCorruption {
 	t.Helper()
 	result := []integrityCorruption{
 		{name: "malformed", bad: append([]byte(`{"broken":!,`), twin[1:]...)},
-		{name: "truncated-quoted-value", bad: append(bytes.Clone(twin[:len(twin)-1]), []byte(`,"cut":"unterminated`)...), incomplete: c.family == integrityAzure},
+		{name: "truncated-quoted-value", bad: append(bytes.Clone(twin[:len(twin)-1]), []byte(`,"cut":"unterminated`)...), incomplete: c.family == integrityAzure, cutAtEOF: true},
 	}
 	if !c.flow() {
 		result = append(result, integrityCorruption{name: "missing-head", bad: bytes.Clone(twin[1:]), missingHead: true})
@@ -642,7 +694,7 @@ func TestLogIntegritySubmission(t *testing.T) {
 							}
 							data := c.document(t, records...)
 							// A final truncated record has no envelope or newline added after the cut.
-							if c.flow() && bad.name == "truncated-quoted-value" && arrangement != "prefix-bad-suffix" {
+							if c.flow() && bad.cutAtEOF && arrangement != "prefix-bad-suffix" {
 								data = data[:len(data)-2]
 							}
 							assertIntegrityMessages(t, submit(t, data, 0), lower, upper)
@@ -704,7 +756,7 @@ func TestLogIntegrityParsers(t *testing.T) {
 											data = append(append(data, '\n'), c.document(t, suffix)...)
 										}
 									}
-									if c.flow() && bad.name == "truncated-quoted-value" && arrangement != "prefix-bad-suffix" {
+									if c.flow() && bad.cutAtEOF && arrangement != "prefix-bad-suffix" {
 										data = data[:len(data)-2]
 									}
 									messages, err, _ := integrityParse(t, c, data, stream, 0)
@@ -783,15 +835,25 @@ func TestLogIntegrityCompatibility(t *testing.T) {
 			// and the required bundled fallback have equal counts but different content.
 			if c.family == integrityVNet {
 				flows := value["flowRecords"].(map[string]any)["flows"].([]any)
-				group := flows[0].(map[string]any)["flowGroups"].([]any)[0].(map[string]any)
-				group["flowTuples"] = []any{group["flowTuples"].([]any)[0], "invalid-optional-tuple"}
+				require.NotEmpty(t, flows, "fixture flowRecords.flows")
+				groups := flows[0].(map[string]any)["flowGroups"].([]any)
+				require.NotEmpty(t, groups, "fixture flowRecords.flows[0].flowGroups")
+				group := groups[0].(map[string]any)
+				tuples := group["flowTuples"].([]any)
+				require.NotEmpty(t, tuples, "fixture flowRecords.flows[0].flowGroups[0].flowTuples")
+				group["flowTuples"] = []any{tuples[0], "invalid-optional-tuple"}
 				flows[0].(map[string]any)["flowGroups"] = []any{group}
 				value["flowRecords"].(map[string]any)["flows"] = flows[:1]
 			} else {
 				properties := value["properties"].(map[string]any)
 				flows := properties["flows"].([]any)
-				nic := flows[0].(map[string]any)["flows"].([]any)[0].(map[string]any)
-				nic["flowTuples"] = []any{nic["flowTuples"].([]any)[0], "invalid-optional-tuple"}
+				require.NotEmpty(t, flows, "fixture properties.flows")
+				nics := flows[0].(map[string]any)["flows"].([]any)
+				require.NotEmpty(t, nics, "fixture properties.flows[0].flows")
+				nic := nics[0].(map[string]any)
+				tuples := nic["flowTuples"].([]any)
+				require.NotEmpty(t, tuples, "fixture properties.flows[0].flows[0].flowTuples")
+				nic["flowTuples"] = []any{tuples[0], "invalid-optional-tuple"}
 				flows[0].(map[string]any)["flows"] = []any{nic}
 				properties["flows"] = flows[:1]
 			}
