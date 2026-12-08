@@ -4299,7 +4299,7 @@ class Lab:
                 wanted = "Down" if expected == "Degraded" else "Up"
                 since = window["down_requested_at"] if wanted == "Down" else window["initial_online_observed_at"]
 
-                def export_ready() -> bool:
+                def export_ready(since: str = since, wanted: str = wanted) -> bool:
                     cutoff = {
                         "down_requested_at": since,
                         "up_requested_at": datetime.now(UTC).isoformat() if wanted == "Down" else since,

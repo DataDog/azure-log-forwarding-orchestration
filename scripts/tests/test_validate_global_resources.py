@@ -2470,7 +2470,7 @@ class TestLab(unittest.TestCase):
                 return None
             self.fail(str(args))
 
-        def snapshot(label):
+        def snapshot(label: str, *, catalog: dict[str, Any] | None = catalog) -> dict[str, Any]:
             original = self.lab.az
             try:
                 self.lab.az = buffers_az
@@ -2489,7 +2489,8 @@ class TestLab(unittest.TestCase):
         def wait(probe, seconds):
             nonlocal elapsed
             self.assertEqual(seconds, 10800)
-            for elapsed in (elapsed, 3600, 7300):
+            for observed_elapsed in (elapsed, 3600, 7300):
+                elapsed = observed_elapsed
                 clock.now.return_value = validation.datetime.fromtimestamp(base_time + elapsed, validation.UTC)
                 if probe():
                     return
@@ -2884,7 +2885,9 @@ class TestLab(unittest.TestCase):
         self.assertEqual(azure.resources, {})
         self.assertEqual(events[:5], ["quiescent", "stop-exports", "exports", "independent-scan", "delete-grants"])
         self.assertEqual(events[5 : 5 + len(lab.group_ids())], ["delete-group"] * len(lab.group_ids()))
+        assert isinstance(lab.shutdown_lab, Mock)
         lab.shutdown_lab.assert_not_called()
+        assert isinstance(lab.require_retained_drain, Mock)
         lab.require_retained_drain.assert_not_called()
         operations = copy.deepcopy(lab.state["operations"])
         lab.down()
@@ -2900,6 +2903,7 @@ class TestLab(unittest.TestCase):
         self.assertEqual(lab.state["evidence"]["run-failure"], failure)
         self.assertEqual(azure.resources, {})
         self.assertLess(events.index("independent-scan"), events.index("delete-grants"))
+        assert isinstance(lab.shutdown_lab, Mock)
         lab.shutdown_lab.assert_not_called()
         before = copy.deepcopy(lab.state["operations"])
         lab.down()
@@ -2913,6 +2917,7 @@ class TestLab(unittest.TestCase):
         with self.assertRaises(validation.ValidationError):
             lab.down()
         self.assertEqual(azure.resources, before)
+        assert isinstance(lab.delete_grants, Mock)
         lab.delete_grants.assert_not_called()
         self.assertNotIn("delete-group", events)
 
@@ -2927,6 +2932,7 @@ class TestLab(unittest.TestCase):
         with self.assertRaises(validation.ValidationError):
             lab.down(discard_failed_lab_data=True)
         self.assertEqual(azure.resources, before)
+        assert isinstance(lab.delete_grants, Mock)
         lab.delete_grants.assert_not_called()
         self.assertNotIn("delete-group", events)
 
@@ -2977,6 +2983,7 @@ class TestLab(unittest.TestCase):
                 with self.assertRaises(validation.ValidationError):
                     lab.down(discard_failed_lab_data=True)
                 self.assertEqual(azure.resources, before)
+                assert isinstance(lab.delete_grants, Mock)
                 lab.delete_grants.assert_not_called()
                 self.assertNotIn("delete-group", events)
 
@@ -2997,6 +3004,7 @@ class TestLab(unittest.TestCase):
                     with self.assertRaises(validation.ValidationError):
                         lab.down()
                     self.assertEqual(azure.resources, before)
+                    assert isinstance(grants, Mock)
                     grants.assert_not_called()
                 else:
                     lab.down()
@@ -3006,9 +3014,12 @@ class TestLab(unittest.TestCase):
                     self.assertEqual(lab.state["evidence"]["run-failure"], failure)
 
     def test_disposable_failed_data_flag_is_rejected_outside_down(self):
-        with patch.object(validation, "Lab") as lab, contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as result:
-                validation.main(["verify", "--run-dir", str(self.root), "--discard-failed-lab-data"])
+        with (
+            patch.object(validation, "Lab") as lab,
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as result,
+        ):
+            validation.main(["verify", "--run-dir", str(self.root), "--discard-failed-lab-data"])
         self.assertEqual(result.exception.code, 2)
         lab.assert_not_called()
 
@@ -5304,111 +5315,119 @@ class TestLab(unittest.TestCase):
         )
 
     def test_probe_restoration_waits_for_original_down_export(self):
-        for missing in (None, "Down", "Up"):
-            with self.subTest(missing=missing):
-                sources, _, _ = self.delivery_fixture()
-                source, info = next((s, i) for s, i in sources.items() if i["kind"] == "tm")
-                self.lab.state["sources"] = {source: info}
-                info.update(group="source-b", name="global")
-                self.lab.probes = validation.Lab.probes.__get__(self.lab)
-                original_az = self.lab.az
-                paths = []
-                reads = {"Up": 0, "Down": 0}
-                emitted = None
-                original_down_observed = False
-                initial_export_observed = False
+        self.assert_probe_export_required(None)
 
-                def mutate(label, target, args):
-                    nonlocal emitted
-                    path = args[args.index("--path") + 1]
-                    if path == "/health" and "/missing" in paths:
-                        self.assertTrue(original_down_observed, "Restored before the original Down event was exported")
-                    paths.append(path)
-                    if path == "/missing":
-                        self.assertTrue(
-                            initial_export_observed, "Stimulated failure before diagnostics exported initial health"
-                        )
-                        emitted = validation.datetime.now(validation.UTC).isoformat()
+    def test_probe_restoration_refuses_a_missing_down_export(self):
+        self.assert_probe_export_required("Down")
 
-                def az(args):
-                    nonlocal original_down_observed, initial_export_observed
-                    if args[:4] == ["network", "traffic-manager", "endpoint", "show"]:
-                        return {"endpointMonitorStatus": "Degraded" if paths[-1] == "/missing" else "Online"}
-                    if args[:3] == ["storage", "container", "list"]:
-                        return [{"name": "insights-logs-probehealthstatusevents"}]
-                    if args[:3] == ["storage", "blob", "list"]:
-                        return [{"name": "current-hour.json"}]
-                    if args[:3] == ["storage", "blob", "download"]:
-                        wanted = "Down" if paths[-1] == "/missing" else "Up"
-                        reads[wanted] += 1
-                        records = [
-                            {
-                                "time": "2020-01-01T00:00:00Z",
-                                "resourceId": source,
-                                "properties": {"endpoint": info["endpoint_name"], "status": "Down"},
-                            },
-                            {
-                                "time": emitted,
-                                "resourceId": source,
-                                "properties": {"endpoint": "foreign-endpoint", "status": "Down"},
-                            },
-                            {
-                                "time": emitted,
-                                "resourceId": source + "-foreign",
-                                "properties": {"endpoint": info["endpoint_name"], "status": "Down"},
-                            },
-                        ]
-                        payload = json.dumps({"records": records})
-                        if missing != wanted and reads[wanted] >= 3:
-                            payload += json.dumps(
+    def test_probe_restoration_refuses_a_missing_initial_up_export(self):
+        self.assert_probe_export_required("Up")
+
+    def assert_probe_export_required(self, missing):
+        sources, _, _ = self.delivery_fixture()
+        source, info = next((s, i) for s, i in sources.items() if i["kind"] == "tm")
+        self.lab.state["sources"] = {source: info}
+        info.update(group="source-b", name="global")
+        self.lab.probes = validation.Lab.probes.__get__(self.lab)
+        original_az = self.lab.az
+        paths = []
+        reads = {"Up": 0, "Down": 0}
+        emitted = None
+        original_down_observed = False
+        initial_export_observed = False
+
+        def mutate(label, target, args):
+            nonlocal emitted
+            path = args[args.index("--path") + 1]
+            if path == "/health" and "/missing" in paths:
+                self.assertTrue(original_down_observed, "Restored before the original Down event was exported")
+            paths.append(path)
+            if path == "/missing":
+                self.assertTrue(
+                    initial_export_observed, "Stimulated failure before diagnostics exported initial health"
+                )
+                emitted = validation.datetime.now(validation.UTC).isoformat()
+
+        def az(args):
+            nonlocal original_down_observed, initial_export_observed
+            if args[:4] == ["network", "traffic-manager", "endpoint", "show"]:
+                return {"endpointMonitorStatus": "Degraded" if paths[-1] == "/missing" else "Online"}
+            if args[:3] == ["storage", "container", "list"]:
+                return [{"name": "insights-logs-probehealthstatusevents"}]
+            if args[:3] == ["storage", "blob", "list"]:
+                return [{"name": "current-hour.json"}]
+            if args[:3] == ["storage", "blob", "download"]:
+                wanted = "Down" if paths[-1] == "/missing" else "Up"
+                reads[wanted] += 1
+                records = [
+                    {
+                        "time": "2020-01-01T00:00:00Z",
+                        "resourceId": source,
+                        "properties": {"endpoint": info["endpoint_name"], "status": "Down"},
+                    },
+                    {
+                        "time": emitted,
+                        "resourceId": source,
+                        "properties": {"endpoint": "foreign-endpoint", "status": "Down"},
+                    },
+                    {
+                        "time": emitted,
+                        "resourceId": source + "-foreign",
+                        "properties": {"endpoint": info["endpoint_name"], "status": "Down"},
+                    },
+                ]
+                payload = json.dumps({"records": records})
+                if missing != wanted and reads[wanted] >= 3:
+                    payload += json.dumps(
+                        {
+                            "records": [
                                 {
-                                    "records": [
-                                        {
-                                            "time": emitted
-                                            if wanted == "Down"
-                                            else validation.datetime.now(validation.UTC).isoformat(),
-                                            "resourceId": source,
-                                            "properties": {
-                                                "endpoint": info["endpoint_name"],
-                                                "status": wanted,
-                                                "message": "SECRET_LOG_BODY_CANARY",
-                                            },
-                                        }
-                                    ]
+                                    "time": emitted
+                                    if wanted == "Down"
+                                    else validation.datetime.now(validation.UTC).isoformat(),
+                                    "resourceId": source,
+                                    "properties": {
+                                        "endpoint": info["endpoint_name"],
+                                        "status": wanted,
+                                        "message": "SECRET_LOG_BODY_CANARY",
+                                    },
                                 }
-                            )
-                            if wanted == "Down":
-                                original_down_observed = True
-                            else:
-                                initial_export_observed = True
-                        Path(args[args.index("--file") + 1]).write_text(payload)
-                        return None
-                    return original_az(args)
+                            ]
+                        }
+                    )
+                    if wanted == "Down":
+                        original_down_observed = True
+                    else:
+                        initial_export_observed = True
+                Path(args[args.index("--file") + 1]).write_text(payload)
+                return None
+            return original_az(args)
 
-                def wait(probe, seconds):
-                    self.assertEqual(seconds, self.config["deadlines"]["export"])
-                    for _ in range(4):
-                        if probe():
-                            return
-                    raise validation.ValidationError("Observation deadline expired")
+        def wait(probe, seconds):
+            self.assertEqual(seconds, self.config["deadlines"]["export"])
+            for _ in range(4):
+                if probe():
+                    return
+            raise validation.ValidationError("Observation deadline expired")
 
-                self.lab.az = az
-                self.lab.mutate = Mock(side_effect=mutate)
-                self.lab.wait = wait
-                self.lab.storage_auth = Mock(side_effect=lambda *args: contextlib.nullcontext())
-                self.lab.observe_buffers = Mock()
-                if missing is None:
-                    self.lab.delivery("candidate", True)
-                    self.assertEqual(paths, ["/health", "/missing", "/health"])
-                    self.assertEqual(reads, {"Up": 3, "Down": 3})
-                    self.assertTrue(self.lab.state["evidence"]["delivery-candidate"]["complete"])
-                else:
-                    with self.assertRaisesRegex(validation.ValidationError, "deadline expired"):
-                        self.lab.delivery("candidate", True)
-                    self.assertEqual(paths, ["/health", "/missing"] if missing == "Down" else ["/health"])
-                    self.assertFalse(self.lab.state["evidence"]["delivery-candidate"]["complete"])
-                    self.lab.observe_blob_and_datadog.assert_not_called()
-                self.assertNotIn("SECRET_LOG_BODY_CANARY", self.lab.path.read_text())
+        self.lab.az = az
+        self.lab.mutate = Mock(side_effect=mutate)
+        self.lab.wait = wait
+        self.lab.storage_auth = Mock(side_effect=lambda *args: contextlib.nullcontext())
+        self.lab.observe_buffers = Mock()
+        if missing is None:
+            self.lab.delivery("candidate", True)
+            self.assertEqual(paths, ["/health", "/missing", "/health"])
+            self.assertEqual(reads, {"Up": 3, "Down": 3})
+            self.assertTrue(self.lab.state["evidence"]["delivery-candidate"]["complete"])
+        else:
+            with self.assertRaisesRegex(validation.ValidationError, "deadline expired"):
+                self.lab.delivery("candidate", True)
+            self.assertEqual(paths, ["/health", "/missing"] if missing == "Down" else ["/health"])
+            self.assertFalse(self.lab.state["evidence"]["delivery-candidate"]["complete"])
+            assert isinstance(self.lab.observe_blob_and_datadog, Mock)
+            self.lab.observe_blob_and_datadog.assert_not_called()
+        self.assertNotIn("SECRET_LOG_BODY_CANARY", self.lab.path.read_text())
 
     def forwarder_artifact_fixture(self):
         sub = self.lab.sub_a
