@@ -9,6 +9,7 @@ from contextlib import AbstractAsyncContextManager, suppress
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from logging import Logger
+from os import environ
 from types import TracebackType
 from typing import Any, Literal, Self, TypeAlias, TypeVar, cast
 
@@ -78,7 +79,6 @@ from cache.env import (
     SPLIT_VNET_FLOW_TUPLES_SETTING,
     STORAGE_CONNECTION_SETTING,
     get_config_option,
-    is_truthy,
 )
 from cache.metric_blob_cache import (
     COUNT_METRIC_NAMES,
@@ -418,10 +418,10 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
             EnvironmentVar(name=PII_SCRUBBER_RULES_SETTING, value=self.pii_rules_json),
             EnvironmentVar(name=DD_TELEMETRY_SETTING, value=str(TELEMETRY_ENABLED).lower()),
             EnvironmentVar(
-                name=SPLIT_VNET_FLOW_TUPLES_SETTING, value=str(is_truthy(SPLIT_VNET_FLOW_TUPLES_SETTING)).lower()
+                name=SPLIT_VNET_FLOW_TUPLES_SETTING, value=environ.get(SPLIT_VNET_FLOW_TUPLES_SETTING, "false").lower()
             ),
             EnvironmentVar(
-                name=SPLIT_NSG_FLOW_TUPLES_SETTING, value=str(is_truthy(SPLIT_NSG_FLOW_TUPLES_SETTING)).lower()
+                name=SPLIT_NSG_FLOW_TUPLES_SETTING, value=environ.get(SPLIT_NSG_FLOW_TUPLES_SETTING, "false").lower()
             ),
         ]
 

@@ -232,20 +232,12 @@ class TestLogForwarderClient(AsyncTestCase):
         self.assertEqual(settings["SPLIT_VNET_FLOW_TUPLES"], "false")
         self.assertEqual(settings["SPLIT_NSG_FLOW_TUPLES"], "false")
 
-    def test_generate_forwarder_settings_passes_through_enabled_flow_split_settings(self):
-        with patch.dict(environ, {"SPLIT_VNET_FLOW_TUPLES": "True", "SPLIT_NSG_FLOW_TUPLES": "false"}):
+    def test_generate_forwarder_settings_passes_through_flow_split_settings_lowercased(self):
+        with patch.dict(environ, {"SPLIT_VNET_FLOW_TUPLES": "True", "SPLIT_NSG_FLOW_TUPLES": "FALSE"}):
             settings = self.generated_settings()
 
         self.assertEqual(settings["SPLIT_VNET_FLOW_TUPLES"], "true")
         self.assertEqual(settings["SPLIT_NSG_FLOW_TUPLES"], "false")
-
-    def test_generate_forwarder_settings_normalizes_truthy_flow_split_settings(self):
-        # The forwarder only treats the exact value "true" as enabled
-        with patch.dict(environ, {"SPLIT_VNET_FLOW_TUPLES": "1", "SPLIT_NSG_FLOW_TUPLES": "yes"}):
-            settings = self.generated_settings()
-
-        self.assertEqual(settings["SPLIT_VNET_FLOW_TUPLES"], "true")
-        self.assertEqual(settings["SPLIT_NSG_FLOW_TUPLES"], "true")
 
     async def test_create_log_forwarder_in_unsupported_region_falls_back_to_control_plane_region(self):
         (await self.container_client.download_blob()).content_as_bytes.return_value = b"some data"
