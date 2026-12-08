@@ -2891,6 +2891,45 @@ class TestLab(unittest.TestCase):
         self.assertEqual(lab.state["operations"], operations)
         self.assertNotIn("teardown-shutdown", lab.state["evidence"])
 
+    def test_explicit_failed_fresh_reset_disposal_preserves_failure_and_is_repeatable(self):
+        lab, azure, events, failure = self.failed_lab_disposal_fixture("fresh")
+        failure["phase"] = "fresh-transition"
+        lab.state["cleanup_holds"] = {key: {"reason": "reset failed"} for key in ("fresh-reset", "fresh-replay")}
+        lab.down(discard_failed_lab_data=True)
+        self.assertEqual(lab.state["phase"], "disposed")
+        self.assertEqual(lab.state["evidence"]["run-failure"], failure)
+        self.assertEqual(azure.resources, {})
+        self.assertLess(events.index("independent-scan"), events.index("delete-grants"))
+        lab.shutdown_lab.assert_not_called()
+        before = copy.deepcopy(lab.state["operations"])
+        lab.down()
+        self.assertEqual(lab.state["operations"], before)
+
+    def test_failed_fresh_reset_holds_require_explicit_disposal(self):
+        lab, azure, events, failure = self.failed_lab_disposal_fixture("fresh")
+        failure["phase"] = "fresh-transition"
+        lab.state["cleanup_holds"] = {key: {"reason": "reset failed"} for key in ("fresh-reset", "fresh-replay")}
+        before = copy.deepcopy(azure.resources)
+        with self.assertRaises(validation.ValidationError):
+            lab.down()
+        self.assertEqual(azure.resources, before)
+        lab.delete_grants.assert_not_called()
+        self.assertNotIn("delete-group", events)
+
+    def test_failed_fresh_reset_disposal_retains_unknown_phase_and_holds(self):
+        lab, azure, events, failure = self.failed_lab_disposal_fixture("fresh")
+        lab.state["cleanup_holds"] = {"fresh-reset": {"reason": "reset failed"}}
+        before = copy.deepcopy(azure.resources)
+        with self.assertRaises(validation.ValidationError):
+            lab.down(discard_failed_lab_data=True)
+        failure["phase"] = "fresh-transition"
+        lab.state["cleanup_holds"]["export-inventory"] = {"reason": "unknown source"}
+        with self.assertRaises(validation.ValidationError):
+            lab.down(discard_failed_lab_data=True)
+        self.assertEqual(azure.resources, before)
+        lab.delete_grants.assert_not_called()
+        self.assertNotIn("delete-group", events)
+
     def test_failed_lab_disposal_refuses_unproved_context_before_grant_or_scope_deletion(self):
         for fault in (
             "missing-failure",
@@ -2902,6 +2941,7 @@ class TestLab(unittest.TestCase):
             "independent-scan",
             "outside-setting",
             "unknown-hold",
+            "fresh-hold-in-upgrade",
         ):
             with self.subTest(fault=fault):
                 lab, azure, events, _ = self.failed_lab_disposal_fixture("disposable-" + fault)
@@ -2928,6 +2968,9 @@ class TestLab(unittest.TestCase):
                             }
                         ]
                     )
+                elif fault == "fresh-hold-in-upgrade":
+                    lab.state["evidence"]["run-failure"]["phase"] = "fresh-transition"
+                    lab.state["cleanup_holds"]["fresh-reset"] = {"reason": "wrong scenario"}
                 else:
                     lab.state["cleanup_holds"]["export-inventory"] = {"reason": "unknown source"}
                 before = copy.deepcopy(azure.resources)

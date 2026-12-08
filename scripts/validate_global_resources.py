@@ -6868,14 +6868,21 @@ class Lab:
                 self.discover_tasks()
         with contextlib.suppress(ValidationError):
             self.pause()
+        shutdown_holds = {"preserved-regional-routes", "lab-shutdown", "export-drain", "teardown"}
+        if (
+            (discard_failed_lab_data or "failed-lab-disposal" in self.state["evidence"])
+            and self.config["scenario"] == "fresh"
+            and self.state["evidence"].get("run-failure", {}).get("phase") == "fresh-transition"
+        ):
+            shutdown_holds.update({"fresh-reset", "fresh-replay"})
         if (self.state.get("root_deployment") or self.state.get("tasks")) and not set(
             self.state.get("cleanup_holds", {})
-        ) - {"preserved-regional-routes", "lab-shutdown", "export-drain", "teardown"}:
+        ) - shutdown_holds:
             try:
                 with self.cleanup_hold("teardown", "Installed runtime disposal preparation is incomplete"):
                     if discard_failed_lab_data or "failed-lab-disposal" in self.state["evidence"]:
                         self.prepare_failed_lab_disposal()
-                        for key in ("export-drain", "lab-shutdown", "preserved-regional-routes"):
+                        for key in shutdown_holds - {"teardown"}:
                             self.state["cleanup_holds"].pop(key, None)
                         self.save()
                     else:
