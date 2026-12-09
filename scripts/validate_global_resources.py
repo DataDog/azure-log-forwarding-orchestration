@@ -311,13 +311,15 @@ class Azure:
         self.timeout = timeout
 
     def __call__(self, args: list[str]) -> Any:
-        if not (
+        rest_get = (
             args[:1] == ["rest"]
             and args.count("--method") == 1
             and args.index("--method") + 1 < len(args)
             and args[args.index("--method") + 1].lower() == "get"
             and "--body" not in args
-        ):
+        )
+        execution_list = args[:4] == ["containerapp", "job", "execution", "list"]
+        if not (rest_get or execution_list):
             return self._run(args)
         deadline = time.monotonic() + self.timeout
         for attempt in range(4):
@@ -327,9 +329,14 @@ class Azure:
             try:
                 return self._run(args, timeout=remaining)
             except CLIError as exc:
-                if exc.category != "throttled" or attempt == 3:
+                if attempt == 3:
                     raise
-                delay = max(1, exc.retry_after if exc.retry_after is not None else 60 * 2**attempt)
+                if rest_get and exc.category == "throttled":
+                    delay = max(1, exc.retry_after if exc.retry_after is not None else 60 * 2**attempt)
+                elif execution_list and exc.category == "connection-interrupted":
+                    delay = 2**attempt
+                else:
+                    raise
                 if delay >= deadline - time.monotonic():
                     raise
                 time.sleep(delay)
@@ -404,6 +411,10 @@ class Azure:
                     r"\((?:ResourceNotFound|ResourceGroupNotFound|ParentResourceNotFound|DeploymentNotFound|RoleAssignmentNotFound|RoleDefinitionDoesNotExist)\)",
                     stderr,
                 )
+                else "connection-interrupted"
+                if args[:4] == ["containerapp", "job", "execution", "list"]
+                and "connection aborted" in stderr.lower()
+                and "remotedisconnected" in stderr.lower()
                 else "command-error"
             )
             raise CLIError(

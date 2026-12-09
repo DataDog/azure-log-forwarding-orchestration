@@ -6150,6 +6150,99 @@ class AzureReadThrottleTests(unittest.TestCase):
                 azure(self.READ)
             self.assertEqual(popen.call_count, 1)
 
+    EXECUTIONS = [
+        "containerapp",
+        "job",
+        "execution",
+        "list",
+        "--subscription",
+        "00000000-0000-0000-0000-000000000001",
+        "--resource-group",
+        "lab",
+        "--name",
+        "scaling",
+    ]
+    DISCONNECTED = "ERROR: ('Connection aborted.', RemoteDisconnected('Remote end closed connection; sig=private password=secret'))"
+
+    def test_execution_list_recovers_connection_drop_with_original_deadline(self):
+        with self.backend([(1, "", self.DISCONNECTED, 45), (0, '[{"status":"Succeeded"}]', "", 0)]) as (
+            azure,
+            popen,
+            sleep,
+            processes,
+        ):
+            self.assertEqual(azure(self.EXECUTIONS), [{"status": "Succeeded"}])
+            self.assertEqual(popen.call_count, 2)
+            sleep.assert_called_once_with(1)
+            self.assertEqual(processes[0].communicate.call_args.kwargs["timeout"], 1000)
+            self.assertEqual(processes[1].communicate.call_args.kwargs["timeout"], 954)
+
+    def test_execution_list_connection_retries_are_finite_and_redacted(self):
+        with self.backend([(1, "", self.DISCONNECTED, 0)] * 4) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError) as failure:
+                azure(self.EXECUTIONS)
+            self.assertEqual(popen.call_count, 4)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+            self.assertEqual(failure.exception.category, "connection-interrupted")
+            self.assertNotIn("secret", str(failure.exception))
+            self.assertNotIn("private", str(failure.exception))
+
+    def test_execution_list_other_errors_are_not_retried(self):
+        responses = [
+            (1, "", "ERROR: (AuthorizationFailed) 403 " + self.DISCONNECTED, 0),
+            (1, "", "ERROR: (ResourceNotFound) " + self.DISCONNECTED, 0),
+            (1, "", self.THROTTLED + " " + self.DISCONNECTED, 0),
+            (1, "", "ERROR: Internal Server Error", 0),
+            (1, "", "ERROR: connection aborted without a typed remote disconnect", 0),
+            (1, "", "ERROR: RemoteDisconnected without connection-aborted evidence", 0),
+            (0, "not JSON", self.DISCONNECTED, 0),
+        ]
+        for response in responses:
+            with self.subTest(response=response[:1]), self.backend([response]) as (azure, popen, sleep, _):
+                with self.assertRaises(validation.CLIError):
+                    azure(self.EXECUTIONS)
+                self.assertEqual(popen.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_connection_drop_on_other_commands_is_not_retried(self):
+        commands = [
+            ["containerapp", "job", "start"],
+            ["containerapp", "job", "stop"],
+            ["containerapp", "job", "update"],
+            ["containerapp", "job", "execution", "show"],
+            ["resource", "show"],
+            self.READ,
+            ["rest", "--method", "post", "--body", "{}", "--url", self.READ[-1]],
+        ]
+        for command in commands:
+            with (
+                self.subTest(command=command),
+                self.backend([(1, "", self.DISCONNECTED, 0)]) as (
+                    azure,
+                    popen,
+                    sleep,
+                    _,
+                ),
+            ):
+                with self.assertRaises(validation.CLIError):
+                    azure(command)
+                self.assertEqual(popen.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_execution_list_connection_retry_cannot_exceed_command_budget(self):
+        with self.backend([(1, "", self.DISCONNECTED, 29)], timeout=30) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError):
+                azure(self.EXECUTIONS)
+            self.assertEqual(popen.call_count, 1)
+            sleep.assert_not_called()
+
+    def test_execution_list_connection_backoff_remains_interruptible(self):
+        with self.backend([(1, "", self.DISCONNECTED, 0)]) as (azure, popen, sleep, _):
+            sleep.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                azure(self.EXECUTIONS)
+            self.assertEqual(popen.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
