@@ -30,6 +30,7 @@ from cache.common import (
 )
 from cache.env import (
     CONTROL_PLANE_REGION_SETTING,
+    MONITORED_SUBSCRIPTIONS_SETTING,
     PII_SCRUBBER_RULES_SETTING,
     RESOURCE_GROUP_SETTING,
     SCALING_PERCENTAGE_SETTING,
@@ -37,7 +38,13 @@ from cache.env import (
     parse_config_option,
 )
 from cache.metric_blob_cache import MetricBlobEntry
-from cache.resources_cache import INCLUDE_KEY, RESOURCE_CACHE_BLOB, ResourceCache, deserialize_resource_cache
+from cache.resources_cache import (
+    INCLUDE_KEY,
+    RESOURCE_CACHE_BLOB,
+    ResourceCache,
+    deserialize_monitored_subscriptions,
+    deserialize_resource_cache,
+)
 from cache.user_config import convert_pii_rules_to_json
 from tasks.client.datadog_api_client import StatusCode
 from tasks.client.log_forwarder_client import LogForwarderClient, ManagedEnvironmentState
@@ -146,6 +153,12 @@ class ScalingTask(Task):
         self.wait_on_envs = wait_on_envs
         self.now = datetime.now()
 
+        # None means every subscription the credential can see is monitored
+        monitored_subscriptions = deserialize_monitored_subscriptions(getenv(MONITORED_SUBSCRIPTIONS_SETTING) or "")
+        # an explicitly empty list (e.g. a templating mishap) must not read as "every subscription was
+        # removed from monitoring", which would tear down all of them; treat it as unset instead
+        self.monitored_subscriptions = monitored_subscriptions or None
+
         # Resource Cache
         resource_cache, _ = deserialize_resource_cache(resource_cache_state)
         if resource_cache is None:
@@ -169,14 +182,77 @@ class ScalingTask(Task):
         message_suffix = "" if self.wait_on_envs else " for the second time."
         await self.submit_status_update("task_start", StatusCode.OK, f"Scaling task started{message_suffix}")
         all_subscriptions = set(self.resource_cache.keys()) | set(self._assignment_cache_initial_state.keys())
+        removed_subscriptions = {
+            sub_id for sub_id in self._assignment_cache_initial_state if self.is_unmonitored_subscription(sub_id)
+        }
         # one failing subscription must not stop the others: let them all finish, save, then fail the run
         results = await gather(
-            *(self.process_subscription(sub_id) for sub_id in all_subscriptions), return_exceptions=True
+            *(self.process_subscription(sub_id) for sub_id in all_subscriptions - removed_subscriptions),
+            *(self.remove_subscription(sub_id) for sub_id in removed_subscriptions),
+            return_exceptions=True,
         )
         if errors := log_errors(self.log, "Failed to process subscriptions", *results):
             await self.write_caches()
             raise errors[0]
         await self.submit_status_update("task_complete", StatusCode.OK, "Scaling task completed")
+
+    def is_unmonitored_subscription(self, subscription_id: str) -> bool:
+        """Whether the subscription was removed from monitoring and should be dropped from the assignment cache.
+
+        A subscription is only removed when we can prove it was deliberately removed from monitoring: it is
+        absent from the resource cache AND the monitored subscriptions setting is a list that excludes it.
+        When the setting is unset (monitor every subscription), an absent subscription may just be a
+        transient discovery failure, so we leave its cache entries alone and let region cleanup handle them."""
+        return (
+            subscription_id not in self.resource_cache
+            and self.monitored_subscriptions is not None
+            and subscription_id not in self.monitored_subscriptions
+        )
+
+    async def remove_subscription(self, subscription_id: str) -> None:
+        """Tears down a subscription that is no longer monitored: deletes its forwarders and envs best-effort,
+        then drops it from the assignment cache so it is never processed again (CLOUDS-9033).
+
+        Unlike `delete_region`, forwarder deletion is not gated on forwarder metrics: the subscription is no
+        longer monitored, so any logs its resources still ship are out of scope, and for a subscription we
+        have lost access to (disabled or deregistered) the metric calls fail — which is what previously left
+        the region entries in the assignment cache forever, failing every run. If deletion fails we still
+        drop the cache entries and surface that the Azure resources need manual cleanup."""
+        regions = self._assignment_cache_initial_state.get(subscription_id, {})
+        forwarder_ids = [
+            config_id for region_config in regions.values() for config_id in region_config["configurations"]
+        ]
+        # never delete control plane region env, it is either used by the deployer task or potentially
+        # unsupported regions; if the region is supported by container apps, it has its own env
+        env_regions = [
+            region
+            for region in regions
+            if region != self.control_plane_region and region in ALLOWED_CONTAINER_APP_REGIONS
+        ]
+        self.log.info("Removing unmonitored subscription %s with regions %s", subscription_id, list(regions.keys()))
+        async with LogForwarderClient(
+            self.log, self.credential, subscription_id, self.resource_group, self.pii_rules_json
+        ) as client:
+            # delete the forwarders first so the env deletions below never race a forwarder deletion
+            forwarder_deletions = await gather(
+                *(client.delete_log_forwarder(config_id, raise_error=False) for config_id in forwarder_ids)
+            )
+            env_deletions = await gather(
+                *(client.delete_log_forwarder_env(region, raise_error=False) for region in env_regions)
+            )
+        cleanup_failed = not (all(forwarder_deletions) and all(env_deletions))
+
+        self.assignment_cache.pop(subscription_id, None)
+        await self.write_caches()
+
+        if cleanup_failed:
+            message = (
+                f"Removed unmonitored subscription {subscription_id} from the assignment cache, but some of its "
+                "log forwarders or envs could not be deleted. Manual cleanup of the leftover Azure resources "
+                "may be required."
+            )
+            self.log.error(message)
+            await self.submit_status_update("remove_subscription", StatusCode.AZURE_RESPONSE_ERROR, message)
 
     async def process_subscription(self, subscription_id: str) -> None:
         regions_with_forwarders = {
