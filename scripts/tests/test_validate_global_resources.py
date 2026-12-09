@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import zipfile
+from datetime import datetime, timedelta
 from email.message import Message
 from pathlib import Path
 from typing import Any
@@ -5339,7 +5340,12 @@ class TestLab(unittest.TestCase):
         def mutate(label, target, args):
             nonlocal emitted
             path = args[args.index("--path") + 1]
-            if path == "/health" and "/missing" in paths:
+            if label.startswith("Prime Traffic Manager probe "):
+                self.assertEqual(path, "/missing")
+                self.assertEqual(paths, [])
+                paths.append(path)
+                return
+            if path == "/health" and initial_export_observed:
                 self.assertTrue(original_down_observed, "Restored before the original Down event was exported")
             paths.append(path)
             if path == "/missing":
@@ -5417,17 +5423,94 @@ class TestLab(unittest.TestCase):
         self.lab.observe_buffers = Mock()
         if missing is None:
             self.lab.delivery("candidate", True)
-            self.assertEqual(paths, ["/health", "/missing", "/health"])
+            self.assertEqual(paths, ["/missing", "/health", "/missing", "/health"])
             self.assertEqual(reads, {"Up": 3, "Down": 3})
             self.assertTrue(self.lab.state["evidence"]["delivery-candidate"]["complete"])
         else:
             with self.assertRaisesRegex(validation.ValidationError, "deadline expired"):
                 self.lab.delivery("candidate", True)
-            self.assertEqual(paths, ["/health", "/missing"] if missing == "Down" else ["/health"])
+            self.assertEqual(paths, ["/missing"] + (["/health", "/missing"] if missing == "Down" else ["/health"]))
             self.assertFalse(self.lab.state["evidence"]["delivery-candidate"]["complete"])
             assert isinstance(self.lab.observe_blob_and_datadog, Mock)
             self.lab.observe_blob_and_datadog.assert_not_called()
         self.assertNotIn("SECRET_LOG_BODY_CANARY", self.lab.path.read_text())
+
+    def test_probe_creates_fresh_exports_for_an_already_online_endpoint(self):
+        self.assert_probe_state_changes("Online")
+
+    def test_probe_accepts_an_event_emitted_before_the_online_status_poll(self):
+        self.assert_probe_state_changes("Degraded")
+
+    def assert_probe_state_changes(self, initial_status):
+        sources, _, _ = self.delivery_fixture()
+        source, info = next((s, i) for s, i in sources.items() if i["kind"] == "tm")
+        info.update(group="source-b", name="global")
+        self.lab.probes = validation.Lab.probes.__get__(self.lab)
+        clock = [datetime(2026, 12, 9, tzinfo=validation.UTC)]
+        state = {"status": initial_status}
+        records = []
+
+        class ProbeClock:
+            fromisoformat = staticmethod(datetime.fromisoformat)
+
+            @staticmethod
+            def now(tz):
+                return clock[0]
+
+        def mutate(label, target, args):
+            self.assertEqual(target, source)
+            path = args[args.index("--path") + 1]
+            next_status = "Online" if path == "/health" else "Degraded"
+            if next_status != state["status"]:
+                records.append(
+                    {
+                        "time": clock[0].isoformat(),
+                        "resourceId": source,
+                        "properties": {
+                            "endpoint": info["endpoint_name"],
+                            "status": "Up" if next_status == "Online" else "Down",
+                        },
+                    }
+                )
+            state["status"] = next_status
+            clock[0] += timedelta(seconds=1)
+
+        def az(args):
+            if args[:4] == ["network", "traffic-manager", "endpoint", "show"]:
+                clock[0] += timedelta(seconds=1)
+                return {"endpointMonitorStatus": state["status"]}
+            if args[:3] == ["storage", "container", "list"]:
+                return [{"name": "insights-logs-probehealthstatusevents"}]
+            if args[:3] == ["storage", "blob", "list"]:
+                return [{"name": "current-hour.json"}]
+            if args[:3] == ["storage", "blob", "download"]:
+                Path(args[args.index("--file") + 1]).write_text(json.dumps({"records": records}))
+                return None
+            self.fail("Unexpected Azure operation in probe fixture")
+
+        def wait(probe, seconds):
+            self.assertEqual(seconds, self.config["deadlines"]["export"])
+            for _ in range(5):
+                if probe():
+                    return
+                clock[0] += timedelta(seconds=1)
+            raise validation.ValidationError("State-change-only emitter observation deadline expired")
+
+        self.lab.az = az
+        self.lab.mutate = Mock(side_effect=mutate)
+        self.lab.wait = wait
+        self.lab.storage_auth = Mock(side_effect=lambda *args: contextlib.nullcontext())
+        self.lab.observe_buffers = Mock()
+        with patch.object(validation, "datetime", ProbeClock):
+            window = self.lab.probes(source, info, "owned-store")
+        self.assertEqual(state["status"], "Online")
+        selected = validation.probe_records({"records": records}, source, info["endpoint_name"], window)
+        self.assertEqual(len(selected), 2)
+        self.assertEqual({record["status"] for record in selected}, {"Down", "Up"})
+        self.assertLess(
+            datetime.fromisoformat(window["down_requested_at"]),
+            datetime.fromisoformat(window["up_requested_at"]),
+        )
 
     def forwarder_artifact_fixture(self):
         sub = self.lab.sub_a

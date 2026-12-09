@@ -4269,17 +4269,15 @@ class Lab:
             )
             return result.get("endpointMonitorStatus") == expected
 
-        for path, expected in (
-            ("/health", "Online"),
-            ("/missing", "Degraded"),
-            ("/health", "Online"),
+        for path, expected, phase in (
+            ("/missing", "Degraded", "priming_down"),
+            ("/health", "Online", "initial_online"),
+            ("/missing", "Degraded", "down"),
+            ("/health", "Online", "up"),
         ):
-            if expected == "Degraded":
-                window["down_requested_at"] = datetime.now(UTC).isoformat()
-            elif window:
-                window["up_requested_at"] = datetime.now(UTC).isoformat()
+            window[phase + "_requested_at"] = datetime.now(UTC).isoformat()
             self.mutate(
-                "Traffic Manager probe " + path,
+                ("Prime Traffic Manager probe " if phase == "priming_down" else "Traffic Manager probe ") + path,
                 source,
                 [
                     "network",
@@ -4300,15 +4298,10 @@ class Lab:
                 lambda expected=expected: status(expected),
                 self.config["deadlines"]["export"],
             )
-            observed_key = (
-                "down_observed_at"
-                if expected == "Degraded"
-                else ("up_observed_at" if "up_requested_at" in window else "initial_online_observed_at")
-            )
-            window[observed_key] = datetime.now(UTC).isoformat()
-            if expected == "Degraded" or "down_requested_at" not in window:
-                wanted = "Down" if expected == "Degraded" else "Up"
-                since = window["down_requested_at"] if wanted == "Down" else window["initial_online_observed_at"]
+            window[phase + "_observed_at"] = datetime.now(UTC).isoformat()
+            if phase in {"initial_online", "down"}:
+                wanted = "Down" if phase == "down" else "Up"
+                since = window[phase + "_requested_at"]
 
                 def export_ready(since: str = since, wanted: str = wanted) -> bool:
                     cutoff = {
