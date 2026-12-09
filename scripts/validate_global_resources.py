@@ -307,19 +307,68 @@ def delivery_event_matches(
 
 
 class Azure:
+    READ_OPERATIONS = frozenset(
+        {
+            ("account", "show"),
+            ("acr", "repository", "show"),
+            ("acr", "show"),
+            ("cloud", "show"),
+            ("containerapp", "job", "execution", "list"),
+            ("deployment", "sub", "list"),
+            ("extension", "list"),
+            ("functionapp", "config", "appsettings", "list"),
+            ("functionapp", "function", "list"),
+            ("functionapp", "keys", "list"),
+            ("functionapp", "show"),
+            ("group", "show"),
+            ("monitor", "activity-log", "list"),
+            ("monitor", "diagnostic-settings", "categories", "list"),
+            ("monitor", "diagnostic-settings", "list"),
+            ("network", "traffic-manager", "endpoint", "show"),
+            ("policy", "assignment", "list"),
+            ("provider", "show"),
+            ("resource", "list"),
+            ("resource", "show"),
+            ("role", "assignment", "list"),
+            ("role", "definition", "list"),
+            ("storage", "account", "keys", "list"),
+            ("storage", "account", "show"),
+            ("storage", "blob", "exists"),
+            ("storage", "blob", "list"),
+            ("storage", "blob", "show"),
+            ("storage", "container", "list"),
+            ("webapp", "list-runtimes"),
+        }
+    )
+
     def __init__(self, timeout: int):
         self.timeout = timeout
 
-    def __call__(self, args: list[str]) -> Any:
-        rest_get = (
-            args[:1] == ["rest"]
+    @classmethod
+    def _read_only(cls, args: list[str]) -> bool:
+        operation = tuple(args[: next((i for i, value in enumerate(args) if value.startswith("--")), len(args))])
+        if operation in cls.READ_OPERATIONS:
+            return True
+        if operation == ("storage", "blob", "download"):
+            return (
+                args.count("--overwrite") == 1
+                and args.index("--overwrite") + 1 < len(args)
+                and args[args.index("--overwrite") + 1].lower() == "true"
+                and not any(value.startswith("--ov") and value != "--overwrite" for value in args)
+            )
+        return (
+            operation == ("rest",)
             and args.count("--method") == 1
             and args.index("--method") + 1 < len(args)
             and args[args.index("--method") + 1].lower() == "get"
-            and "--body" not in args
+            and not any(
+                (value.startswith("--m") and value != "--method") or value.startswith(("-m", "--b", "-b"))
+                for value in args
+            )
         )
-        execution_list = args[:4] == ["containerapp", "job", "execution", "list"]
-        if not (rest_get or execution_list):
+
+    def __call__(self, args: list[str]) -> Any:
+        if not self._read_only(args):
             return self._run(args)
         deadline = time.monotonic() + self.timeout
         for attempt in range(4):
@@ -331,11 +380,9 @@ class Azure:
             except CLIError as exc:
                 if attempt == 3:
                     raise
-                if rest_get and exc.category == "throttled":
+                if exc.category == "throttled":
                     delay = max(1, exc.retry_after if exc.retry_after is not None else 60 * 2**attempt)
-                elif (rest_get and exc.category == "name-resolution") or (
-                    execution_list and exc.category == "connection-interrupted"
-                ):
+                elif exc.category in {"name-resolution", "connection-interrupted"}:
                     delay = 2**attempt
                 else:
                     raise
@@ -401,9 +448,16 @@ class Azure:
                 )
                 is not None
             )
+            security_error = re.search(
+                r"SSL(?:Error|CertVerificationError)|CERTIFICATE_VERIFY_FAILED|AuthenticationFailed|InvalidAuthenticationToken|ExpiredAuthenticationToken|\b401\b",
+                stderr,
+                re.I,
+            )
             category = (
                 "forbidden"
                 if re.search(r"AuthorizationFailed|Forbidden|\b403\b", stderr, re.I)
+                else "command-error"
+                if security_error
                 else "throttled"
                 if re.search(r"(?m)^ERROR:\s*Too Many Requests(?:\(|\s*$)", stderr)
                 else "not-found"
@@ -414,13 +468,10 @@ class Azure:
                     stderr,
                 )
                 else "connection-interrupted"
-                if args[:4] == ["containerapp", "job", "execution", "list"]
-                and "connection aborted" in stderr.lower()
-                and "remotedisconnected" in stderr.lower()
+                if "connection aborted" in stderr.lower()
+                and re.search(r"RemoteDisconnected|ConnectionResetError|connection reset", stderr, re.I)
                 else "name-resolution"
-                if "NameResolutionError" in stderr
-                and "failed to resolve" in stderr.lower()
-                and not re.search(r"SSLError|CERTIFICATE_VERIFY_FAILED", stderr, re.I)
+                if "NameResolutionError" in stderr and "failed to resolve" in stderr.lower()
                 else "command-error"
             )
             raise CLIError(

@@ -1,12 +1,14 @@
 # Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2 License.
 # Copyright 2026 Datadog, Inc.
 
+import ast
 import contextlib
 import copy
 import hashlib
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -6181,7 +6183,7 @@ class AzureReadThrottleTests(unittest.TestCase):
             self.assertNotIn("private", str(failure.exception))
             self.assertNotIn("secret", str(failure.exception))
 
-    def test_dns_does_not_retry_writes_implicit_gets_or_other_commands(self):
+    def test_dns_does_not_retry_writes_implicit_gets_or_unrecognized_commands(self):
         commands = [
             ["rest", "--method", method, "--url", self.READ[-1]] for method in ("put", "post", "patch", "delete")
         ]
@@ -6189,8 +6191,10 @@ class AzureReadThrottleTests(unittest.TestCase):
             self.READ + ["--body", "{}"],
             self.READ + ["--method", "delete"],
             ["rest", "--url", self.READ[-1]],
-            ["resource", "show"],
-            self.EXECUTIONS,
+            ["unknown-command", "show"],
+            ["resource", "show", "delete"],
+            ["storage", "blob", "download"],
+            ["storage", "blob", "download", "--overwrite", "false"],
         ]
         for command in commands:
             with self.subTest(command=command), self.backend([(1, "", self.DNS_FAILED, 0)]) as (azure, popen, sleep, _):
@@ -6310,6 +6314,116 @@ class AzureReadThrottleTests(unittest.TestCase):
         "scaling",
     ]
     DISCONNECTED = "ERROR: ('Connection aborted.', RemoteDisconnected('Remote end closed connection; sig=private password=secret'))"
+    RESET = "ERROR: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer; sig=private password=secret'))"
+
+    def caller_reads(self):
+        operations = set()
+        for node in ast.walk(ast.parse(Path(validation.__file__).read_text())):
+            if not isinstance(node, ast.List):
+                continue
+            words = []
+            for child in node.elts:
+                if not isinstance(child, ast.Constant) or not isinstance(child.value, str):
+                    break
+                if not re.fullmatch(r"[a-z][a-z0-9-]*", child.value):
+                    break
+                words.append(child.value)
+            if len(words) > 1 and words[-1] in {"show", "list", "exists", "list-runtimes"}:
+                operations.add(tuple(words))
+        self.assertGreater(len(operations), 20)
+        return [list(operation) for operation in sorted(operations)] + [
+            self.READ,
+            ["storage", "blob", "download", "--overwrite", "true"],
+        ]
+
+    def test_all_harness_reads_recover_network_errors_with_one_original_deadline(self):
+        for command in self.caller_reads():
+            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET):
+                with (
+                    self.subTest(command=command, error=error),
+                    self.backend([(1, "", error, 45), (0, '{"ok":true}', "", 0)]) as (azure, popen, sleep, processes),
+                ):
+                    self.assertEqual(azure(command), {"ok": True})
+                    self.assertEqual(popen.call_count, 2)
+                    sleep.assert_called_once_with(1)
+                    self.assertEqual(processes[1].communicate.call_args.kwargs["timeout"], 954)
+
+    def test_all_harness_reads_recover_throttling_with_one_original_deadline(self):
+        for command in self.caller_reads():
+            with (
+                self.subTest(command=command),
+                self.backend([(1, "", self.THROTTLED, 45), (0, '{"ok":true}', "", 0)]) as (
+                    azure,
+                    popen,
+                    sleep,
+                    processes,
+                ),
+            ):
+                self.assertEqual(azure(command), {"ok": True})
+                self.assertEqual(popen.call_count, 2)
+                sleep.assert_called_once_with(60)
+                self.assertEqual(processes[1].communicate.call_args.kwargs["timeout"], 895)
+
+    def test_read_transport_recovery_never_retries_security_errors(self):
+        for command in (self.READ, self.EXECUTIONS):
+            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET):
+                for security in (
+                    "AuthenticationFailed 401",
+                    "AuthorizationFailed 403",
+                    "SSLError",
+                    "CERTIFICATE_VERIFY_FAILED",
+                ):
+                    with (
+                        self.subTest(command=command, security=security),
+                        self.backend([(1, "", error + " " + security, 0)]) as (azure, popen, sleep, _),
+                    ):
+                        with self.assertRaises(validation.CLIError):
+                            azure(command)
+                        self.assertEqual(popen.call_count, 1)
+                        sleep.assert_not_called()
+
+    def test_reset_recovery_is_finite_and_redacted(self):
+        with self.backend([(1, "", self.RESET, 0)] * 4) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError) as failure:
+                azure(self.EXECUTIONS)
+            self.assertEqual(popen.call_count, 4)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+            self.assertEqual(failure.exception.category, "connection-interrupted")
+            self.assertNotIn("secret", str(failure.exception))
+            self.assertNotIn("private", str(failure.exception))
+
+    def test_transport_errors_never_repeat_mutations_or_ambiguous_read_flags(self):
+        commands = [
+            ["resource", "delete"],
+            ["resource", "update"],
+            ["containerapp", "job", "start"],
+            ["containerapp", "job", "update"],
+            ["monitor", "diagnostic-settings", "delete"],
+            ["role", "assignment", "create"],
+            ["storage", "blob", "upload"],
+            ["storage", "blob", "delete"],
+            ["storage", "blob", "download", "--overwrite", "true", "--overwrite=false"],
+            self.READ + ["--method=delete"],
+            self.READ + ["-m", "delete"],
+            self.READ + ["-mdelete"],
+            self.READ + ["--body={}"],
+            self.READ + ["-b", "{}"],
+        ]
+        for command in commands:
+            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET, self.THROTTLED):
+                with (
+                    self.subTest(command=command, error=error),
+                    self.backend([(1, "", error, 0)]) as (
+                        azure,
+                        popen,
+                        sleep,
+                        _,
+                    ),
+                ):
+                    with self.assertRaises(validation.CLIError):
+                        azure(command)
+                    self.assertEqual(popen.call_count, 1)
+                    sleep.assert_not_called()
 
     def test_execution_list_recovers_connection_drop_with_original_deadline(self):
         with self.backend([(1, "", self.DISCONNECTED, 45), (0, '[{"status":"Succeeded"}]', "", 0)]) as (
@@ -6338,7 +6452,6 @@ class AzureReadThrottleTests(unittest.TestCase):
         responses = [
             (1, "", "ERROR: (AuthorizationFailed) 403 " + self.DISCONNECTED, 0),
             (1, "", "ERROR: (ResourceNotFound) " + self.DISCONNECTED, 0),
-            (1, "", self.THROTTLED + " " + self.DISCONNECTED, 0),
             (1, "", "ERROR: Internal Server Error", 0),
             (1, "", "ERROR: connection aborted without a typed remote disconnect", 0),
             (1, "", "ERROR: RemoteDisconnected without connection-aborted evidence", 0),
@@ -6357,8 +6470,7 @@ class AzureReadThrottleTests(unittest.TestCase):
             ["containerapp", "job", "stop"],
             ["containerapp", "job", "update"],
             ["containerapp", "job", "execution", "show"],
-            ["resource", "show"],
-            self.READ,
+            ["unknown-command", "show"],
             ["rest", "--method", "post", "--body", "{}", "--url", self.READ[-1]],
         ]
         for command in commands:
