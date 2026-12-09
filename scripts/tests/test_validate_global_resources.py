@@ -6124,6 +6124,7 @@ class AzureReadThrottleTests(unittest.TestCase):
         "https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/lab/providers/Microsoft.App/jobs/scaling?api-version=2026-01-01",
     ]
     THROTTLED = 'ERROR: Too Many Requests({"error":{"code":"TooManyRequests","message":"sig=private password=secret"}})'
+    DNS_FAILED = "ERROR: Max retries exceeded with url: /private (Caused by NameResolutionError(\"Failed to resolve 'management.azure.com'; sig=private password=secret\"))"
 
     @contextlib.contextmanager
     def backend(self, responses, timeout=1000):
@@ -6157,6 +6158,69 @@ class AzureReadThrottleTests(unittest.TestCase):
             sleep.assert_called_once_with(60)
             self.assertEqual(processes[0].communicate.call_args.kwargs["timeout"], 1000)
             self.assertEqual(processes[1].communicate.call_args.kwargs["timeout"], 940)
+
+    def test_rest_get_recovers_typed_dns_failure_with_original_deadline(self):
+        with self.backend([(1, "", self.DNS_FAILED, 45), (0, '{"ok":true}', "", 0)]) as (
+            azure,
+            popen,
+            sleep,
+            processes,
+        ):
+            self.assertEqual(azure(self.READ), {"ok": True})
+            self.assertEqual(popen.call_count, 2)
+            sleep.assert_called_once_with(1)
+            self.assertEqual(processes[1].communicate.call_args.kwargs["timeout"], 954)
+
+    def test_rest_get_dns_retries_are_finite_and_redacted(self):
+        with self.backend([(1, "", self.DNS_FAILED, 0)] * 4) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError) as failure:
+                azure(self.READ)
+            self.assertEqual(popen.call_count, 4)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+            self.assertEqual(failure.exception.category, "name-resolution")
+            self.assertNotIn("private", str(failure.exception))
+            self.assertNotIn("secret", str(failure.exception))
+
+    def test_dns_does_not_retry_writes_implicit_gets_or_other_commands(self):
+        commands = [
+            ["rest", "--method", method, "--url", self.READ[-1]] for method in ("put", "post", "patch", "delete")
+        ]
+        commands += [
+            self.READ + ["--body", "{}"],
+            self.READ + ["--method", "delete"],
+            ["rest", "--url", self.READ[-1]],
+            ["resource", "show"],
+            self.EXECUTIONS,
+        ]
+        for command in commands:
+            with self.subTest(command=command), self.backend([(1, "", self.DNS_FAILED, 0)]) as (azure, popen, sleep, _):
+                with self.assertRaises(validation.CLIError):
+                    azure(command)
+                self.assertEqual(popen.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_dns_read_does_not_retry_untyped_or_certificate_and_permission_errors(self):
+        errors = [
+            "ERROR: Max retries exceeded",
+            "ERROR: NameResolutionError without failed-resolution details",
+            "ERROR: Failed to resolve host without a typed DNS failure",
+            self.DNS_FAILED + " CERTIFICATE_VERIFY_FAILED",
+            self.DNS_FAILED + " SSLError",
+            self.DNS_FAILED + " AuthorizationFailed 403",
+        ]
+        for stderr in errors:
+            with self.subTest(stderr=stderr), self.backend([(1, "", stderr, 0)]) as (azure, popen, sleep, _):
+                with self.assertRaises(validation.CLIError):
+                    azure(self.READ)
+                self.assertEqual(popen.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_dns_retry_stops_when_backoff_would_exhaust_original_budget(self):
+        with self.backend([(1, "", self.DNS_FAILED, 29)], timeout=30) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError):
+                azure(self.READ)
+            self.assertEqual(popen.call_count, 1)
+            sleep.assert_not_called()
 
     def test_read_respects_exposed_retry_after_seconds_or_date(self):
         for value, expected in (("7", 7), ("0", 1), ("Thu, 01 Jan 1970 00:02:00 GMT", 120), ("invalid secret", 60)):

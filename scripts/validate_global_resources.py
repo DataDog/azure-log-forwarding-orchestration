@@ -333,7 +333,9 @@ class Azure:
                     raise
                 if rest_get and exc.category == "throttled":
                     delay = max(1, exc.retry_after if exc.retry_after is not None else 60 * 2**attempt)
-                elif execution_list and exc.category == "connection-interrupted":
+                elif (rest_get and exc.category == "name-resolution") or (
+                    execution_list and exc.category == "connection-interrupted"
+                ):
                     delay = 2**attempt
                 else:
                     raise
@@ -415,6 +417,10 @@ class Azure:
                 if args[:4] == ["containerapp", "job", "execution", "list"]
                 and "connection aborted" in stderr.lower()
                 and "remotedisconnected" in stderr.lower()
+                else "name-resolution"
+                if "NameResolutionError" in stderr
+                and "failed to resolve" in stderr.lower()
+                and not re.search(r"SSLError|CERTIFICATE_VERIFY_FAILED", stderr, re.I)
                 else "command-error"
             )
             raise CLIError(
