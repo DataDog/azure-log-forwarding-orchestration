@@ -3014,7 +3014,7 @@ class Lab:
 
         self.wait(stable, self.config["deadlines"]["provision"])
 
-    def pause(self) -> None:
+    def pause(self, *, finish_running: bool = False) -> None:
         self.state["paused"] = False
         self.save()
         if self.state.get("tasks"):
@@ -3066,7 +3066,7 @@ class Lab:
                     body.unlink(missing_ok=True)
                 executions = self.job_executions(task_id)
                 self.evidence("executions-before-pause-" + task, executions)
-                if any(e["properties"]["status"] not in TERMINAL for e in executions):
+                if not finish_running and any(e["properties"]["status"] not in TERMINAL for e in executions):
                     self.mutate(
                         "stop job " + task,
                         task_id,
@@ -4859,7 +4859,7 @@ class Lab:
         self.wait(discovered, self.config["deadlines"]["export"])
         self.delivery("late", globals_expected=True)
         self.observe_buffers("candidate-before-filters")
-        self.pause()
+        self.pause(finish_running=True)
         self.capture_periodic_artifacts()
         self.exercise_filters()
         self.pause()

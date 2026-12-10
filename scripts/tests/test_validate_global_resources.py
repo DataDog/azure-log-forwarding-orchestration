@@ -2162,6 +2162,172 @@ class TestLab(unittest.TestCase):
         self.lab.job_executions = Mock(side_effect=lambda target: copy.deepcopy(executions[target.lower()]))
         return resources, executions
 
+    def test_periodic_pause_finishes_running_executions_without_stopping_them(self):
+        self.lab.context()
+        resources, executions = self.periodic_artifact_fixture()
+        group = self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+        self.lab.state["groups"][group] = {}
+        for job in resources.values():
+            job["properties"]["configuration"]["triggerType"] = "Schedule"
+        for rows in executions.values():
+            rows[0]["properties"]["status"] = "Running"
+        commands = []
+
+        def mutate(label, target, args):
+            commands.append(args)
+            self.assertEqual(args[:3], ["rest", "--method", "patch"])
+            body = json.loads(Path(args[-1][1:]).read_text())
+            resources[target.lower()]["properties"]["configuration"] = body["properties"]["configuration"]
+
+        def wait(probe, seconds):
+            self.assertEqual(seconds, self.lab.config["deadlines"]["provision"])
+            self.assertFalse(probe())
+            for target, rows in executions.items():
+                if resources[target]["properties"]["configuration"]["triggerType"] == "Manual":
+                    rows[0]["properties"]["status"] = "Succeeded"
+            self.assertTrue(probe())
+
+        with (
+            patch.object(
+                self.lab,
+                "az",
+                side_effect=lambda args: copy.deepcopy(resources[urllib.parse.urlsplit(args[-1]).path.lower()]),
+            ),
+            patch.object(self.lab, "group_owned", return_value=True),
+            patch.object(self.lab, "mutate", side_effect=mutate),
+            patch.object(self.lab, "wait", side_effect=wait),
+        ):
+            self.lab.pause(finish_running=True)
+        self.assertTrue(self.lab.state["paused"])
+        self.assertEqual(len(commands), len(validation.TASKS))
+        self.lab.capture_periodic_artifacts()
+        self.assertTrue(self.lab.state["evidence"]["periodic-candidate-artifacts"]["complete"])
+        assert isinstance(self.lab.wait_for_quiescence, Mock)
+        self.lab.wait_for_quiescence.assert_called()
+
+    def test_default_pause_still_stops_running_executions(self):
+        self.lab.context()
+        resources, executions = self.periodic_artifact_fixture()
+        group = self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+        self.lab.state["groups"][group] = {}
+        for rows in executions.values():
+            rows[0]["properties"]["status"] = "Running"
+        stops = []
+
+        def mutate(label, target, args):
+            if args[:3] == ["containerapp", "job", "stop"]:
+                stops.append(target)
+                executions[target.lower()][0]["properties"]["status"] = "Stopped"
+
+        with (
+            patch.object(
+                self.lab,
+                "az",
+                side_effect=lambda args: copy.deepcopy(resources[urllib.parse.urlsplit(args[-1]).path.lower()]),
+            ),
+            patch.object(self.lab, "group_owned", return_value=True),
+            patch.object(self.lab, "mutate", side_effect=mutate),
+            patch.object(
+                self.lab,
+                "wait",
+                side_effect=lambda probe, seconds: self.assertTrue(probe()),
+            ),
+        ):
+            self.lab.pause()
+        self.assertEqual(set(stops), set(self.lab.state["tasks"].values()))
+        self.assertTrue(self.lab.state["paused"])
+        with self.assertRaisesRegex(validation.ValidationError, "successful terminal evidence"):
+            self.lab.capture_periodic_artifacts()
+        self.assertFalse(self.lab.state["evidence"]["periodic-candidate-artifacts"]["complete"])
+
+    def test_periodic_pause_timeout_keeps_writers_unqualified(self):
+        self.lab.context()
+        resources, executions = self.periodic_artifact_fixture()
+        group = self.lab.rg(self.lab.sub_b, self.config["control_plane_group"])
+        self.lab.state["groups"][group] = {}
+        for rows in executions.values():
+            rows[0]["properties"]["status"] = "Running"
+
+        def timeout(probe, seconds):
+            self.assertEqual(seconds, self.lab.config["deadlines"]["provision"])
+            self.assertFalse(probe())
+            raise validation.ValidationError("Bounded wait expired")
+
+        with (
+            patch.object(
+                self.lab,
+                "az",
+                side_effect=lambda args: copy.deepcopy(resources[urllib.parse.urlsplit(args[-1]).path.lower()]),
+            ),
+            patch.object(self.lab, "group_owned", return_value=True),
+            patch.object(self.lab, "mutate") as mutate,
+            patch.object(self.lab, "wait", side_effect=timeout),
+            self.assertRaisesRegex(validation.ValidationError, "Bounded wait expired"),
+        ):
+            self.lab.pause(finish_running=True)
+        self.assertFalse(self.lab.state["paused"])
+        self.assertEqual(mutate.call_count, 1)
+        self.assertEqual(mutate.call_args.args[2][:3], ["rest", "--method", "patch"])
+        with self.assertRaises(validation.ValidationError):
+            self.lab.capture_periodic_artifacts()
+
+    def test_verify_finishes_scheduled_executions_before_collecting_periodic_evidence(
+        self,
+    ):
+        self.lab.config["scenario"] = "upgrade"
+        self.lab.state["phase"] = "baseline"
+        source = self.lab.rg(self.lab.sub_a, "owned") + "/providers/Microsoft.Web/sites/regional"
+        self.lab.state["sources"] = {
+            source: {
+                "subscription": self.lab.sub_a,
+                "kind": "regional",
+                "host": "origin.example",
+            }
+        }
+        resources = {self.lab.sub_a: {self.config["region"]: {source.lower(): {"include": True}}}}
+        assignments = {self.lab.sub_a: {self.config["region"]: {"resources": {source.lower(): "config-id"}}}}
+        self.lab.state["evidence"]["assignments-baseline"] = copy.deepcopy(assignments)
+        with contextlib.ExitStack() as stack:
+            for name in (
+                "delivery",
+                "stage_tasks",
+                "capture_exports",
+                "capture_grants",
+                "capture_forwarder_artifacts",
+                "capture_bootstrap_registry",
+                "run_task_once",
+                "resume_periodic",
+                "traffic_manager",
+                "observe_buffers",
+            ):
+                stack.enter_context(patch.object(self.lab, name))
+            pause = stack.enter_context(patch.object(self.lab, "pause"))
+            stack.enter_context(patch.object(self.lab, "routes_ready", return_value=True))
+            stack.enter_context(
+                patch.object(
+                    self.lab,
+                    "wait",
+                    side_effect=lambda probe, seconds: self.assertTrue(probe()),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    self.lab,
+                    "cache",
+                    side_effect=lambda name: resources if name == "resources.json" else assignments,
+                )
+            )
+
+            def collect():
+                self.assertEqual(pause.call_args.kwargs, {"finish_running": True})
+                raise validation.ValidationError("Evidence boundary reached")
+
+            stack.enter_context(patch.object(self.lab, "capture_periodic_artifacts", side_effect=collect))
+            with self.assertRaisesRegex(validation.ValidationError, "Evidence boundary reached"):
+                self.lab.verify()
+            self.assertEqual(pause.call_count, 2)
+            self.assertEqual(pause.call_args_list[0].kwargs, {})
+
     def test_periodic_observation_binds_all_task_artifacts_and_runtime_records_without_values(self):
         _, executions = self.periodic_artifact_fixture()
         for rows in executions.values():
@@ -2180,7 +2346,7 @@ class TestLab(unittest.TestCase):
         self.assertEqual(self.lab.state["operations"], [])
 
     def test_periodic_observation_rejects_old_only_failed_foreign_and_wrong_image_executions(self):
-        for fault in ("old", "absent", "failed", "foreign", "image", "failed-after-success"):
+        for fault in ("old", "absent", "failed", "stopped", "foreign", "image", "failed-after-success"):
             with self.subTest(fault=fault):
                 _, executions = self.periodic_artifact_fixture()
                 rows = next(iter(executions.values()))
@@ -2188,8 +2354,8 @@ class TestLab(unittest.TestCase):
                     rows[0]["properties"]["startTime"] = "2026-12-03T23:00:00Z"
                 elif fault == "absent":
                     rows.clear()
-                elif fault == "failed":
-                    rows[0]["properties"]["status"] = "Failed"
+                elif fault in {"failed", "stopped"}:
+                    rows[0]["properties"]["status"] = "Failed" if fault == "failed" else "Stopped"
                 elif fault == "foreign":
                     rows[0]["id"] = "/foreign/executions/" + rows[0]["name"]
                 elif fault == "image":
