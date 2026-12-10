@@ -3653,6 +3653,114 @@ class TestLab(unittest.TestCase):
             self.lab.observe_buffers("invalid-cursor")
         self.assertNotIn("buffers-invalid-cursor", self.lab.state["evidence"])
 
+    def test_completed_input_ack_survives_unrelated_writes_but_requires_own_stability(self):
+        config_id = "123456abcdef"
+        self.lab.cache = Mock(
+            return_value={self.lab.sub_a: {self.config["region"]: {"configurations": {config_id: "container_app"}}}}
+        )
+        self.lab.storage_auth = Mock(return_value=contextlib.nullcontext())
+        self.lab.job_executions = Mock(return_value=[])
+
+        def exercise(change):
+            self.lab.state["buffer_acknowledgements"] = {}
+            self.lab.state["evidence"] = {}
+            phase, active_size, closed_etag = 0, 1, "closed-original"
+            inventories = []
+
+            def az(args):
+                nonlocal active_size, closed_etag
+                if args[:2] == ["resource", "show"]:
+                    return {"id": args[-1], "location": self.config["region"]}
+                if args[:3] == ["storage", "container", "list"]:
+                    return [{"name": "output"}]
+                if args[:3] == ["storage", "blob", "list"]:
+                    recent = "00:55:00" if phase == 0 else "03:55:00"
+                    closed = {
+                        "name": "closed.json",
+                        "properties": {
+                            "contentLength": 12,
+                            "etag": closed_etag,
+                            "lastModified": "2026-12-04T00:10:00+00:00",
+                            "creationTime": "2026-12-04T00:00:00+00:00",
+                        },
+                    }
+                    active = {
+                        "name": "active.json",
+                        "properties": {
+                            "contentLength": active_size,
+                            "etag": str(active_size),
+                            "lastModified": "2026-12-04T" + recent + "+00:00",
+                            "creationTime": "2026-12-04T" + recent + "+00:00",
+                        },
+                    }
+                    rows = [active] if change == "appeared" and not inventories else [closed, active]
+                    inventories.append(copy.deepcopy(rows))
+                    return rows
+                if args[:3] == ["storage", "blob", "exists"]:
+                    return {"exists": True}
+                if args[:3] == ["storage", "blob", "download"]:
+                    name = args[args.index("--name") + 1]
+                    cursors = {"output/active.json": active_size}
+                    if phase == 0:
+                        cursors["output/closed.json"] = 12
+                    Path(args[args.index("--file") + 1]).write_text(
+                        json.dumps(cursors if name == "cursors.json" else [])
+                    )
+                    if name == "cursors.json":
+                        active_size += 1
+                        if change == "rewritten" and phase == 0:
+                            closed_etag = "closed-replacement"
+                    return None
+                self.fail(str(args))
+
+            self.lab.az = az
+            clock = Mock(wraps=validation.datetime)
+            clock.now.return_value = validation.datetime.fromisoformat("2026-12-04T01:00:00+00:00")
+            with patch.object(validation, "datetime", clock):
+                first = self.lab.observe_buffers("first-two-inputs")["accounts"][0]
+            self.assertFalse(first["stable_blobs"])
+            closed = next(row for row in first["blobs"] if row["blob"] == "closed.json")
+            self.assertEqual((closed["cursor"], closed["bytes"]), (12, 12))
+            original = next((row for row in inventories[0] if row["name"] == "closed.json"), None)
+            observed = next(row for row in inventories[1] if row["name"] == "closed.json")
+            self.assertEqual(original == observed, change == "unrelated")
+            self.assertEqual(len(self.lab.state["buffer_acknowledgements"]), int(change == "unrelated"))
+            phase = 1
+            clock.now.return_value = validation.datetime.fromisoformat("2026-12-04T04:00:00+00:00")
+            with patch.object(validation, "datetime", clock):
+                second = self.lab.observe_buffers("after-cursor-expiry")["accounts"][0]
+            self.assertFalse(second["stable_blobs"])
+            expired = next(row for row in second["blobs"] if row["blob"] == "closed.json")
+            self.assertFalse(expired["cursor_present"])
+            self.assertEqual(expired["acknowledged_bytes"], 12 if change == "unrelated" else 0)
+            self.assertEqual(second["pending_bytes"], 1 if change == "unrelated" else 13)
+
+        for change in ("unrelated", "rewritten", "appeared"):
+            with self.subTest(change=change):
+                exercise(change)
+
+    def test_legacy_unstable_inventory_does_not_prove_individual_acknowledgements(self):
+        row = {
+            "container": "output",
+            "blob": "closed.json",
+            "bytes": 12,
+            "cursor": 12,
+            "etag": "closed-original",
+            "last_modified": "2026-12-04T00:10:00+00:00",
+            "created_at": "2026-12-04T00:00:00+00:00",
+        }
+        for stable in (False, True):
+            with self.subTest(legacy_account_stable=stable):
+                self.lab.state["buffer_acknowledgements"] = {}
+                self.lab.remember_buffer_acknowledgements(
+                    {
+                        "observed_at": "2026-12-04T01:00:00+00:00",
+                        "accounts": [{"storage_id": "owned-storage", "stable_blobs": stable, "blobs": [row]}],
+                    },
+                    "buffers-legacy-observation",
+                )
+                self.assertEqual(len(self.lab.state["buffer_acknowledgements"]), int(stable))
+
     def test_expired_missing_cursor_requires_a_complete_unchanged_native_acknowledgement(self):
         config_id = "123456abcdef"
         storage = (
@@ -6481,6 +6589,7 @@ class AzureReadThrottleTests(unittest.TestCase):
     ]
     DISCONNECTED = "ERROR: ('Connection aborted.', RemoteDisconnected('Remote end closed connection; sig=private password=secret'))"
     RESET = "ERROR: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer; sig=private password=secret'))"
+    UNREACHABLE = "ERROR: Max retries exceeded (Caused by NewConnectionError('[Errno 101] Network is unreachable; sig=private password=secret'))"
 
     def caller_reads(self):
         operations = set()
@@ -6504,7 +6613,7 @@ class AzureReadThrottleTests(unittest.TestCase):
 
     def test_all_harness_reads_recover_network_errors_with_one_original_deadline(self):
         for command in self.caller_reads():
-            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET):
+            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET, self.UNREACHABLE):
                 with (
                     self.subTest(command=command, error=error),
                     self.backend([(1, "", error, 45), (0, '{"ok":true}', "", 0)]) as (azure, popen, sleep, processes),
@@ -6532,7 +6641,7 @@ class AzureReadThrottleTests(unittest.TestCase):
 
     def test_read_transport_recovery_never_retries_security_errors(self):
         for command in (self.READ, self.EXECUTIONS):
-            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET):
+            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET, self.UNREACHABLE):
                 for security in (
                     "AuthenticationFailed 401",
                     "AuthorizationFailed 403",
@@ -6558,6 +6667,54 @@ class AzureReadThrottleTests(unittest.TestCase):
             self.assertNotIn("secret", str(failure.exception))
             self.assertNotIn("private", str(failure.exception))
 
+    def test_network_unreachable_retry_preserves_original_deadline_and_retry_bound(self):
+        with self.backend([(1, "", self.UNREACHABLE, 45), (0, '{"ok":true}', "", 0)]) as (
+            azure,
+            popen,
+            sleep,
+            processes,
+        ):
+            self.assertEqual(azure(self.READ), {"ok": True})
+            self.assertEqual(popen.call_count, 2)
+            sleep.assert_called_once_with(1)
+            self.assertEqual(processes[1].communicate.call_args.kwargs["timeout"], 954)
+        with self.backend([(1, "", self.UNREACHABLE, 0)] * 4) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError) as failure:
+                azure(self.READ)
+            self.assertEqual(popen.call_count, 4)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+            self.assertEqual(failure.exception.category, "connection-interrupted")
+            self.assertNotIn("secret", str(failure.exception))
+            self.assertNotIn("private", str(failure.exception))
+        with self.backend([(1, "", self.UNREACHABLE, 29)], timeout=30) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError):
+                azure(self.READ)
+            self.assertEqual(popen.call_count, 1)
+            sleep.assert_not_called()
+
+    def test_network_unreachable_requires_typed_errno_and_preserves_security_failures(self):
+        errors = [
+            "ERROR: Network is unreachable",
+            "ERROR: NewConnectionError without the observed errno",
+            "ERROR: [Errno 101] Network is unreachable without a typed exception",
+            "ERROR: NewConnectionError('[Errno 113] No route to host')",
+            *[
+                self.UNREACHABLE + " " + security
+                for security in (
+                    "AuthenticationFailed 401",
+                    "AuthorizationFailed 403",
+                    "SSLError",
+                    "CERTIFICATE_VERIFY_FAILED",
+                )
+            ],
+        ]
+        for error in errors:
+            with self.subTest(error=error), self.backend([(1, "", error, 0)]) as (azure, popen, sleep, _):
+                with self.assertRaises(validation.CLIError):
+                    azure(self.READ)
+                self.assertEqual(popen.call_count, 1)
+                sleep.assert_not_called()
+
     def test_transport_errors_never_repeat_mutations_or_ambiguous_read_flags(self):
         commands = [
             ["resource", "delete"],
@@ -6576,7 +6733,7 @@ class AzureReadThrottleTests(unittest.TestCase):
             self.READ + ["-b", "{}"],
         ]
         for command in commands:
-            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET, self.THROTTLED):
+            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET, self.UNREACHABLE, self.THROTTLED):
                 with (
                     self.subTest(command=command, error=error),
                     self.backend([(1, "", error, 0)]) as (

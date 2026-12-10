@@ -121,7 +121,7 @@ def buffer_input(row: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value
         for key, value in row.items()
-        if key not in {"cursor", "cursor_present", "acknowledged_bytes", "acknowledgement_evidence"}
+        if key not in {"cursor", "cursor_present", "acknowledged_bytes", "acknowledgement_evidence", "stable_input"}
     }
 
 
@@ -468,8 +468,14 @@ class Azure:
                     stderr,
                 )
                 else "connection-interrupted"
-                if "connection aborted" in stderr.lower()
-                and re.search(r"RemoteDisconnected|ConnectionResetError|connection reset", stderr, re.I)
+                if (
+                    "connection aborted" in stderr.lower()
+                    and re.search(r"RemoteDisconnected|ConnectionResetError|connection reset", stderr, re.I)
+                )
+                or (
+                    "NewConnectionError" in stderr
+                    and re.search(r"\[Errno 101\]\s+Network is unreachable", stderr, re.I)
+                )
                 else "name-resolution"
                 if "NameResolutionError" in stderr and "failed to resolve" in stderr.lower()
                 else "command-error"
@@ -3856,11 +3862,10 @@ class Lab:
 
     def remember_buffer_acknowledgements(self, observation: dict[str, Any], label: str) -> None:
         for account in observation.get("accounts", []):
-            if account.get("stable_blobs") is not True:
-                continue
             for row in account["blobs"]:
                 if (
-                    row["cursor"] != row["bytes"]
+                    row.get("stable_input", account.get("stable_blobs")) is not True
+                    or row["cursor"] != row["bytes"]
                     or not row["bytes"]
                     or not all(row.get(key) for key in ("etag", "last_modified"))
                 ):
@@ -4028,7 +4033,9 @@ class Lab:
                         after = inventory(common)
                         after_executions = self.job_executions(job_id)
                     stable_blobs = before == after
+                    before_inputs = {(row["container"], row["blob"]): row for row in before}
                     for row in after:
+                        row["stable_input"] = before_inputs.get((row["container"], row["blob"])) == row
                         cursor_key = row["container"] + "/" + row["blob"]
                         row["cursor"] = cursors.get(cursor_key, 0)
                         row["cursor_present"] = cursor_key in cursors
@@ -4038,7 +4045,7 @@ class Lab:
                         prior = self.state["buffer_acknowledgements"].get(buffer_acknowledgement_key(storage_id, row))
                         created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
                         if (
-                            stable_blobs
+                            row["stable_input"]
                             and not row["cursor_present"]
                             and (datetime.now(UTC) - created).total_seconds() >= lookback_seconds
                             and prior is not None
