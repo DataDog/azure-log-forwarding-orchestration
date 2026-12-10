@@ -6590,6 +6590,17 @@ class AzureReadThrottleTests(unittest.TestCase):
     DISCONNECTED = "ERROR: ('Connection aborted.', RemoteDisconnected('Remote end closed connection; sig=private password=secret'))"
     RESET = "ERROR: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer; sig=private password=secret'))"
     UNREACHABLE = "ERROR: Max retries exceeded (Caused by NewConnectionError('[Errno 101] Network is unreachable; sig=private password=secret'))"
+    UNAVAILABLE = (
+        "ERROR: The command failed with an unexpected error.\n"
+        "azure.cli.core.azclierror.HTTPError: Service Unavailable(<!DOCTYPE html>"
+        "<style>body {color: red;}</style>sig=private password=secret)\n"
+        "json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+    )
+    UNAVAILABLE_RENDERINGS = (
+        UNAVAILABLE,
+        "ERROR: Service Unavailable(<!DOCTYPE html><style>body {color: red;}</style>sig=private password=secret)",
+        "ERROR: (ServiceUnavailable) sig=private password=secret\nCode: ServiceUnavailable",
+    )
 
     def caller_reads(self):
         operations = set()
@@ -6641,7 +6652,13 @@ class AzureReadThrottleTests(unittest.TestCase):
 
     def test_read_transport_recovery_never_retries_security_errors(self):
         for command in (self.READ, self.EXECUTIONS):
-            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET, self.UNREACHABLE):
+            for error in (
+                self.DNS_FAILED,
+                self.DISCONNECTED,
+                self.RESET,
+                self.UNREACHABLE,
+                *self.UNAVAILABLE_RENDERINGS,
+            ):
                 for security in (
                     "AuthenticationFailed 401",
                     "AuthorizationFailed 403",
@@ -6715,6 +6732,79 @@ class AzureReadThrottleTests(unittest.TestCase):
                 self.assertEqual(popen.call_count, 1)
                 sleep.assert_not_called()
 
+    def test_all_reads_recover_original_service_unavailable_semantics(self):
+        for command in self.caller_reads():
+            for error in self.UNAVAILABLE_RENDERINGS:
+                with (
+                    self.subTest(command=command, error=error),
+                    self.backend([(1, "", error, 153), (0, '{"ok":true}', "", 0)]) as (azure, popen, sleep, processes),
+                ):
+                    self.assertEqual(azure(command), {"ok": True})
+                    self.assertEqual(popen.call_count, 2)
+                    sleep.assert_called_once_with(1)
+                    self.assertEqual(processes[0].communicate.call_args.kwargs["timeout"], 1000)
+                    self.assertEqual(processes[1].communicate.call_args.kwargs["timeout"], 846)
+
+    def test_service_unavailable_retries_are_finite_and_redacted(self):
+        with self.backend([(1, "", self.UNAVAILABLE, 0)] * 4) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError) as failure:
+                azure(self.EXECUTIONS)
+            self.assertEqual(popen.call_count, 4)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+            self.assertEqual(failure.exception.category, "service-unavailable")
+            self.assertNotIn("private", str(failure.exception))
+            self.assertNotIn("secret", str(failure.exception))
+            self.assertNotIn("JSONDecodeError", str(failure.exception))
+
+    def test_service_unavailable_honors_retry_after_and_original_budget(self):
+        for value, expected in (("7", 7), ("0", 1), ("Thu, 01 Jan 1970 00:02:00 GMT", 120), ("invalid secret", 1)):
+            with (
+                self.subTest(value=value),
+                self.backend([(1, "", self.UNAVAILABLE + "\nRetry-After: " + value, 0), (0, "{}", "", 0)]) as (
+                    azure,
+                    _,
+                    sleep,
+                    processes,
+                ),
+            ):
+                self.assertEqual(azure(self.READ), {})
+                sleep.assert_called_once_with(expected)
+                self.assertEqual(processes[1].communicate.call_args.kwargs["timeout"], 1000 - expected)
+        for response, timeout in (
+            ((1, "", self.UNAVAILABLE, 29), 30),
+            ((1, "", self.UNAVAILABLE + "\nRetry-After: 120", 0), 90),
+        ):
+            with self.subTest(timeout=timeout), self.backend([response], timeout=timeout) as (azure, popen, sleep, _):
+                with self.assertRaises(validation.CLIError):
+                    azure(self.READ)
+                self.assertEqual(popen.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_service_unavailable_does_not_retry_generic_JSON_or_other_HTTP_failures(self):
+        errors = (
+            "ERROR: JSONDecodeError: Expecting property name; Service Unavailable",
+            "ERROR: Invalid configuration mentions Service Unavailable",
+            "HTTPError: Service Unavailable(unknown source)",
+            "azure.cli.core.azclierror.HTTPError: Bad Request(body mentions Service Unavailable)",
+            "ERROR: Service UnavailableForResource(unknown)",
+            "ERROR: (ServiceUnavailableForResource) unknown",
+            "ERROR: Internal Server Error(unrecognized)",
+            "ERROR: Bad Gateway(unrecognized)",
+            "ERROR: Gateway Timeout(unrecognized)",
+        )
+        for error in errors:
+            with self.subTest(error=error), self.backend([(1, "", error, 0)]) as (azure, popen, sleep, _):
+                with self.assertRaises(validation.CLIError):
+                    azure(self.READ)
+                self.assertEqual(popen.call_count, 1)
+                sleep.assert_not_called()
+        with self.backend([(0, "not JSON", self.UNAVAILABLE, 0)]) as (azure, popen, sleep, _):
+            with self.assertRaises(validation.CLIError) as failure:
+                azure(self.READ)
+            self.assertEqual(failure.exception.category, "non-JSON response")
+            self.assertEqual(popen.call_count, 1)
+            sleep.assert_not_called()
+
     def test_transport_errors_never_repeat_mutations_or_ambiguous_read_flags(self):
         commands = [
             ["resource", "delete"],
@@ -6733,7 +6823,14 @@ class AzureReadThrottleTests(unittest.TestCase):
             self.READ + ["-b", "{}"],
         ]
         for command in commands:
-            for error in (self.DNS_FAILED, self.DISCONNECTED, self.RESET, self.UNREACHABLE, self.THROTTLED):
+            for error in (
+                self.DNS_FAILED,
+                self.DISCONNECTED,
+                self.RESET,
+                self.UNREACHABLE,
+                self.THROTTLED,
+                *self.UNAVAILABLE_RENDERINGS,
+            ):
                 with (
                     self.subTest(command=command, error=error),
                     self.backend([(1, "", error, 0)]) as (

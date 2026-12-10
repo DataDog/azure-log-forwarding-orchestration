@@ -382,6 +382,8 @@ class Azure:
                     raise
                 if exc.category == "throttled":
                     delay = max(1, exc.retry_after if exc.retry_after is not None else 60 * 2**attempt)
+                elif exc.category == "service-unavailable":
+                    delay = max(1, exc.retry_after if exc.retry_after is not None else 2**attempt)
                 elif exc.category in {"name-resolution", "connection-interrupted"}:
                     delay = 2**attempt
                 else:
@@ -458,6 +460,12 @@ class Azure:
                 if re.search(r"AuthorizationFailed|Forbidden|\b403\b", stderr, re.I)
                 else "command-error"
                 if security_error
+                else "service-unavailable"
+                if error_code == "ServiceUnavailable"
+                or re.search(
+                    r"(?m)^(?:ERROR:\s*Service Unavailable(?:\(|\s*$)|azure\.cli\.core\.azclierror\.HTTPError:\s*Service Unavailable\()",
+                    stderr,
+                )
                 else "throttled"
                 if re.search(r"(?m)^ERROR:\s*Too Many Requests(?:\(|\s*$)", stderr)
                 else "not-found"
@@ -485,7 +493,7 @@ class Azure:
                 process.returncode,
                 error_code if code or rest_code in absent_codes or job_absent else None,
                 command=args,
-                retry_after=cli_retry_after(stderr) if category == "throttled" else None,
+                retry_after=cli_retry_after(stderr) if category in {"throttled", "service-unavailable"} else None,
             )
         try:
             result = json.loads(stdout) if stdout.strip() else None
