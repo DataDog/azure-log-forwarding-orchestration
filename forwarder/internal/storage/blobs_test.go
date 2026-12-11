@@ -283,6 +283,33 @@ func TestCurrent(t *testing.T) {
 	})
 }
 
+func TestCurrentWithDelayedWrites(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 11, 14, 5, 6, 535909000, time.UTC)
+	cases := []struct {
+		name     string
+		created  time.Time
+		modified time.Time
+		want     bool
+	}{
+		{"first growing input", time.Date(2026, 12, 11, 12, 4, 4, 0, time.UTC), time.Date(2026, 12, 11, 14, 4, 50, 0, time.UTC), true},
+		{"second growing input", time.Date(2026, 12, 11, 12, 4, 18, 0, time.UTC), time.Date(2026, 12, 11, 14, 4, 51, 0, time.UTC), true},
+		{"untouched input", now.Add(-3 * time.Hour), now.Add(-3 * time.Hour), false},
+		{"exact cutoff", now.Add(-3 * time.Hour), now.Add(-2 * time.Hour), false},
+		{"recent creation without modification metadata", now.Add(-time.Hour), time.Time{}, true},
+		{"old creation without modification metadata", now.Add(-3 * time.Hour), time.Time{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			blob := storage.NewBlob(storage.Container{}, &container.BlobItem{
+				Properties: &container.BlobProperties{CreationTime: &tc.created, LastModified: &tc.modified},
+			})
+			assert.Equal(t, tc.want, blob.IsCurrent(now))
+		})
+	}
+}
+
 func TestResourceId(t *testing.T) {
 	t.Parallel()
 

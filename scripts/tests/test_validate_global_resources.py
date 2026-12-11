@@ -3914,6 +3914,18 @@ class TestLab(unittest.TestCase):
             ({}, {"lastModified": "2026-12-04T00:02:00+00:00"}, {}, 12),
             ({}, {"creationTime": "2026-12-04T00:30:00+00:00"}, {}, 12),
             ({}, {"creationTime": "2026-12-04T02:00:01+00:00"}, {}, 12),
+            (
+                {"last_modified": "2026-12-04T03:50:00+00:00"},
+                {"lastModified": "2026-12-04T03:50:00+00:00"},
+                {},
+                12,
+            ),
+            (
+                {"last_modified": "2026-12-04T02:00:00+00:00"},
+                {"lastModified": "2026-12-04T02:00:00+00:00"},
+                {},
+                0,
+            ),
         ]
         clock = Mock(wraps=validation.datetime)
         clock.now.return_value = validation.datetime.fromisoformat("2026-12-04T04:00:00+00:00")
@@ -3925,7 +3937,7 @@ class TestLab(unittest.TestCase):
                     prior_row.pop("created_at", None)
                 self.lab.state["evidence"] = {
                     "buffers-earlier": {
-                        "observed_at": "2026-12-04T00:02:00+00:00",
+                        "observed_at": "2026-12-04T03:55:00+00:00",
                         "accounts": [{"storage_id": storage, "stable_blobs": True, "blobs": [prior_row]}],
                     }
                 }

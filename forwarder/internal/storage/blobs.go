@@ -48,9 +48,10 @@ type Blob struct {
 	LastModified  time.Time
 }
 
-// IsCurrent returns true if the blob was created within the look back period
+// IsCurrent returns true if the blob was created or modified within the look back period.
 func (b *Blob) IsCurrent(now time.Time) bool {
-	return b.CreationTime.After(now.Add(LookBackPeriod))
+	cutoff := now.Add(LookBackPeriod)
+	return b.CreationTime.After(cutoff) || b.LastModified.After(cutoff)
 }
 
 // IsJson returns true if the blob is a json file.

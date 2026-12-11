@@ -3899,8 +3899,14 @@ class Lab:
         ignored = set(json.loads("[" + declaration[1] + "]"))
         blobs_source = (Path(__file__).resolve().parents[1] / "forwarder/internal/storage/blobs.go").read_text()
         lookback = re.search(r"const LookBackPeriod = -(\d+) \* time.Hour", blobs_source)
-        if lookback is None or "return b.CreationTime.After(now.Add(LookBackPeriod))" not in blobs_source:
-            raise ValidationError("Cannot derive the forwarder's creation-time cursor expiry")
+        current = re.search(
+            r"func \(b \*Blob\) IsCurrent\(now time.Time\) bool \{\s*"
+            r"cutoff := now.Add\(LookBackPeriod\)\s*"
+            r"return b.CreationTime.After\(cutoff\) \|\| b.LastModified.After\(cutoff\)\s*\}",
+            blobs_source,
+        )
+        if lookback is None or current is None:
+            raise ValidationError("Cannot derive the forwarder's creation/modification cursor expiry")
         lookback_seconds = int(lookback[1]) * 3600
         if "buffer_acknowledgements" not in self.state:
             self.state["buffer_acknowledgements"] = {}
@@ -4052,10 +4058,11 @@ class Lab:
                         row["acknowledged_bytes"] = row["cursor"]
                         prior = self.state["buffer_acknowledgements"].get(buffer_acknowledgement_key(storage_id, row))
                         created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+                        modified = datetime.fromisoformat(row["last_modified"].replace("Z", "+00:00"))
                         if (
                             row["stable_input"]
                             and not row["cursor_present"]
-                            and (datetime.now(UTC) - created).total_seconds() >= lookback_seconds
+                            and (datetime.now(UTC) - max(created, modified)).total_seconds() >= lookback_seconds
                             and prior is not None
                             and prior["input"].get("created_at", row["created_at"]) == row["created_at"]
                         ):
