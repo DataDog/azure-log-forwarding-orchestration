@@ -36,6 +36,7 @@ from cache.env import (
     DD_API_KEY_SECRET,
     DD_API_KEY_SETTING,
     DD_SITE_SETTING,
+    MONITORED_SUBSCRIPTIONS_SETTING,
     RESOURCE_GROUP_SETTING,
     SCALING_PERCENTAGE_SETTING,
     STORAGE_CONNECTION_SETTING,
@@ -144,6 +145,8 @@ class TestScalingTask(TaskTestCase):
             CONTROL_PLANE_ID_SETTING: CONTROL_PLANE_ID,
             CONTROL_PLANE_REGION_SETTING: EAST_US_2,
             SCALING_PERCENTAGE_SETTING: "0.7",
+            # pin monitor-all mode so a host-exported value cannot flip tests to the teardown path
+            MONITORED_SUBSCRIPTIONS_SETTING: "",
         }
         p = patch.dict(
             environ,
@@ -1792,6 +1795,199 @@ class TestScalingTask(TaskTestCase):
         self.client.delete_log_forwarder.assert_not_called()
         self.client.delete_log_forwarder_env.assert_not_called()
         self.assertEqual(task.assignment_cache[SUB_ID1][EAST_US]["resources"], {"resource1": OLD_LOG_FORWARDER_ID})
+
+    # ---- CLOUDS-9033 regression tests ----
+    def monitor_only(self, *subscription_ids: str) -> None:
+        """Restrict the monitored subscriptions setting to the given ids, like a customer removing one"""
+        p = patch.dict(environ, {MONITORED_SUBSCRIPTIONS_SETTING: dumps(list(subscription_ids))})
+        p.start()
+        self.addCleanup(p.stop)
+
+    async def test_unmonitored_subscription_is_torn_down_and_pruned(self):
+        # GIVEN a subscription in the assignment cache that is no longer in the monitored subscriptions
+        # list, with forwarders in a supported region and in the control plane region
+        self.monitor_only(SUB_ID2)
+        unmonitored_cache: AssignmentCache = {
+            SUB_ID1: {
+                EAST_US: {
+                    "resources": {"resource1": OLD_LOG_FORWARDER_ID},
+                    "configurations": {OLD_LOG_FORWARDER_ID: STORAGE_ACCOUNT_TYPE},
+                },
+                EAST_US_2: {  # the control plane region
+                    "resources": {"resource2": OLD_LOG_FORWARDER_ID},
+                    "configurations": {OLD_LOG_FORWARDER_ID: STORAGE_ACCOUNT_TYPE},
+                },
+            }
+        }
+
+        # WHEN
+        await self.run_scaling_task(
+            resource_cache_state={SUB_ID2: {}},
+            assignment_cache_state=unmonitored_cache,
+        )
+
+        # THEN its forwarders are deleted best-effort, only the env of the supported
+        # non-control-plane region is deleted, and it is gone from the cache
+        self.assertEqual(self.client.delete_log_forwarder.await_count, 2)
+        self.client.delete_log_forwarder.assert_has_awaits(
+            [call(OLD_LOG_FORWARDER_ID, raise_error=False), call(OLD_LOG_FORWARDER_ID, raise_error=False)]
+        )
+        self.client.delete_log_forwarder_env.assert_awaited_once_with(EAST_US, raise_error=False)
+        self.assertEqual(self.cache, {SUB_ID2: {}})
+
+    async def test_unmonitored_subscription_pruned_even_when_cleanup_fails(self):
+        # GIVEN an unmonitored subscription we have lost access to, so every deletion fails
+        self.monitor_only(SUB_ID2)
+        self.client.delete_log_forwarder.return_value = False
+        self.client.delete_log_forwarder_env.return_value = False
+
+        # WHEN
+        await self.run_scaling_task(
+            resource_cache_state={},
+            assignment_cache_state={
+                SUB_ID1: {
+                    EAST_US: {
+                        "resources": {"resource1": OLD_LOG_FORWARDER_ID},
+                        "configurations": {OLD_LOG_FORWARDER_ID: STORAGE_ACCOUNT_TYPE},
+                    }
+                }
+            },
+        )
+
+        # THEN the subscription is still dropped from the cache, with a call for manual cleanup
+        self.assertEqual(self.cache, {})
+        self.log.error.assert_called_once()
+        self.assertIn(SUB_ID1, str(self.log.error.call_args))
+
+    async def test_absent_subscription_still_monitored_is_not_torn_down(self):
+        # GIVEN a subscription that is missing from the resource cache (e.g. discovery failed
+        # or it was disabled) but is still in the monitored subscriptions list
+        self.monitor_only(SUB_ID1)
+
+        # WHEN
+        await self.run_scaling_task(
+            resource_cache_state={},
+            assignment_cache_state={
+                SUB_ID1: {
+                    EAST_US: {
+                        "resources": {"resource1": OLD_LOG_FORWARDER_ID},
+                        "configurations": {OLD_LOG_FORWARDER_ID: STORAGE_ACCOUNT_TYPE},
+                    }
+                }
+            },
+        )
+
+        # THEN it goes through normal region cleanup instead of subscription teardown,
+        # and the subscription itself stays in the cache
+        self.client.delete_log_forwarder.assert_awaited_once_with(OLD_LOG_FORWARDER_ID)
+        self.client.delete_log_forwarder_env.assert_not_called()
+        self.assertEqual(
+            self.cache,
+            {SUB_ID1: {EAST_US: {"resources": {}, "configurations": {}}}},
+        )
+
+    async def test_absent_subscription_is_not_torn_down_when_monitoring_all_subscriptions(self):
+        # GIVEN no monitored subscriptions setting (monitor every subscription), so absence from
+        # the resource cache may just be a transient discovery failure
+        # (asyncSetUp sets no monitored subscriptions, so this is the default)
+
+        # WHEN
+        await self.run_scaling_task(
+            resource_cache_state={},
+            assignment_cache_state={
+                SUB_ID1: {
+                    EAST_US: {
+                        "resources": {"resource1": OLD_LOG_FORWARDER_ID},
+                        "configurations": {OLD_LOG_FORWARDER_ID: STORAGE_ACCOUNT_TYPE},
+                    }
+                }
+            },
+        )
+
+        # THEN the subscription is not torn down, its regions just go through cleanup
+        self.client.delete_log_forwarder.assert_awaited_once_with(OLD_LOG_FORWARDER_ID)
+        self.assertEqual(
+            self.cache,
+            {SUB_ID1: {EAST_US: {"resources": {}, "configurations": {}}}},
+        )
+
+    async def test_empty_monitored_subscriptions_list_is_treated_as_monitoring_all(self):
+        # GIVEN an explicitly empty monitored subscriptions list (e.g. a templating mishap),
+        # which must not read as "every subscription was removed from monitoring"
+        self.monitor_only()
+        assignment_cache: AssignmentCache = {
+            SUB_ID1: {
+                EAST_US: {
+                    "resources": {"resource1": OLD_LOG_FORWARDER_ID},
+                    "configurations": {OLD_LOG_FORWARDER_ID: STORAGE_ACCOUNT_TYPE},
+                }
+            }
+        }
+
+        # WHEN
+        task = await self.run_scaling_task(
+            resource_cache_state={},
+            assignment_cache_state=assignment_cache,
+        )
+
+        # THEN no subscription is torn down via the unmonitored-subscription path
+        self.assertIsNone(task.monitored_subscriptions)
+        self.client.delete_log_forwarder.assert_awaited_once_with(OLD_LOG_FORWARDER_ID)
+        self.assertEqual(
+            self.cache,
+            {SUB_ID1: {EAST_US: {"resources": {}, "configurations": {}}}},
+        )
+
+    async def test_invalid_monitored_subscriptions_setting_is_treated_as_monitoring_all(self):
+        # GIVEN a monitored subscriptions setting that fails to parse, so no subscription can be
+        # proven to have been deliberately removed from monitoring
+        invalid_env = patch.dict(environ, {MONITORED_SUBSCRIPTIONS_SETTING: "not json"})
+        invalid_env.start()
+        self.addCleanup(invalid_env.stop)
+
+        # WHEN
+        task = await self.run_scaling_task(
+            resource_cache_state={},
+            assignment_cache_state={
+                SUB_ID1: {
+                    EAST_US: {
+                        "resources": {"resource1": OLD_LOG_FORWARDER_ID},
+                        "configurations": {OLD_LOG_FORWARDER_ID: STORAGE_ACCOUNT_TYPE},
+                    }
+                }
+            },
+        )
+
+        # THEN no subscription is torn down via the unmonitored-subscription path
+        self.assertIsNone(task.monitored_subscriptions)
+        self.client.delete_log_forwarder.assert_awaited_once_with(OLD_LOG_FORWARDER_ID)
+        self.assertEqual(
+            self.cache,
+            {SUB_ID1: {EAST_US: {"resources": {}, "configurations": {}}}},
+        )
+
+    async def test_unmonitored_subscription_does_not_delete_shared_env_for_unsupported_region(self):
+        # GIVEN an unmonitored subscription with a forwarder in a region container apps does not
+        # support; its forwarders live in the shared control plane region env, which must not be deleted
+        self.monitor_only(SUB_ID2)
+
+        # WHEN
+        await self.run_scaling_task(
+            resource_cache_state={SUB_ID2: {}},
+            assignment_cache_state={
+                SUB_ID1: {
+                    NEW_ZEALAND_NORTH: {
+                        "resources": {"resource1": OLD_LOG_FORWARDER_ID},
+                        "configurations": {OLD_LOG_FORWARDER_ID: STORAGE_ACCOUNT_TYPE},
+                    }
+                }
+            },
+        )
+
+        # THEN the forwarder is deleted but the shared env is not
+        self.client.delete_log_forwarder.assert_awaited_once_with(OLD_LOG_FORWARDER_ID, raise_error=False)
+        self.client.delete_log_forwarder_env.assert_not_called()
+        self.assertEqual(self.cache, {SUB_ID2: {}})
 
 
 class TestIsConsistentlyOverThreshold(TestCase):
