@@ -79,6 +79,9 @@ var (
 	//go:embed fixtures/aks_logs.json
 	aksLogData []byte
 
+	//go:embed fixtures/application_gateway_unquoted_properties.json
+	appGatewayUnquotedPropertiesLogData []byte
+
 	//go:embed fixtures/function_app_logs.json
 	functionAppLogData []byte
 
@@ -532,4 +535,77 @@ func TestParseContainerAppLogs(t *testing.T) {
 	assert.Equal(t, 3, got)
 	// Two console records get per-app resource_id; the system record (no ContainerAppName) gets none.
 	assert.ElementsMatch(t, []string{rundeckResourceId, workerResourceId}, resourceIdTags)
+}
+
+func TestParseApplicationGatewayUnquotedProperties(t *testing.T) {
+	t.Parallel()
+
+	// CLOUDS-9154: Azure emits the properties value as a raw base64 run
+	// instead of a JSON string on some ApplicationGatewayAccessLog records.
+	// The malformed line must be repaired and delivered like its valid twin,
+	// and must not stop the records around it from parsing.
+	unquotedLine := bytes.TrimSuffix(bytes.Clone(appGatewayUnquotedPropertiesLogData), []byte("\n"))
+	// Twin: the same record with the base64 value properly quoted.
+	validLine := append(bytes.TrimSuffix(bytes.Clone(unquotedLine), []byte("}")), '"', '}')
+	validLine = bytes.Replace(validLine, []byte(`"properties":`), []byte(`"properties":"`), 1)
+	// The twin must itself be valid JSON with the base64 value quoted.
+	require.True(t, json.Valid(validLine), "valid twin must parse: %s", validLine)
+
+	document := append(append(append([]byte{},
+		append(bytes.Clone(validLine), '\n')...),
+		append(bytes.Clone(unquotedLine), '\n')...),
+		append(bytes.Clone(validLine), '\n')...)
+
+	// WHEN
+	reader := io.NopCloser(bytes.NewReader(document))
+	parsedLogsIter, completeBytes, _ := logs.Parse(reader, newBlob(resourceId, "insights-logs-applicationgatewayaccesslog"), MockScrubber(t, document))
+
+	var got int
+	var contents []string
+	for parsedLog := range parsedLogsIter {
+		require.NoError(t, parsedLog.Err)
+		require.NotNil(t, parsedLog.ParsedLog)
+		require.Equal(t, "ApplicationGatewayAccessLog", parsedLog.ParsedLog.Category)
+		require.False(t, parsedLog.ParsedLog.Time.IsZero())
+		contents = append(contents, string(parsedLog.ParsedLog.Content))
+		got++
+	}
+
+	// THEN: all three records parse, the repaired record is forwarded like its
+	// twin, and the whole document (every line is newline-terminated) is
+	// checkpointed.
+	assert.Equal(t, 3, got)
+	assert.Equal(t, []string{string(validLine), string(validLine), string(validLine)}, contents)
+	assert.Equal(t, len(document), *completeBytes)
+}
+
+func TestParseHoldsBackIncompleteFinalLine(t *testing.T) {
+	t.Parallel()
+
+	// A downloaded range can end mid-line while Azure is still appending to the
+	// blob. The incomplete tail must neither be yielded as a log nor counted in
+	// the reported byte total, so the caller checkpoints the cursor at the
+	// start of the incomplete line and the next run re-reads it whole.
+	validLine := bytes.TrimSuffix(bytes.Clone(appGatewayUnquotedPropertiesLogData), []byte("\n"))
+	partialLine := []byte(`{"time":"2026-12-02T15:00:01Z","resourceId":"/subscriptions/000000`)
+
+	document := append(append([]byte{}, append(bytes.Clone(validLine), '\n')...), partialLine...)
+	require.False(t, bytes.HasSuffix(document, []byte("\n")))
+
+	// WHEN
+	reader := io.NopCloser(bytes.NewReader(document))
+	parsedLogsIter, completeBytes, _ := logs.Parse(reader, newBlob(resourceId, "insights-logs-applicationgatewayaccesslog"), MockScrubber(t, document))
+
+	var got int
+	for parsedLog := range parsedLogsIter {
+		require.NoError(t, parsedLog.Err)
+		require.NotNil(t, parsedLog.ParsedLog)
+		got++
+	}
+
+	// THEN: only the complete line is yielded, and the byte count stops at the
+	// last newline so the cursor never advances into the incomplete line.
+	assert.Equal(t, 1, got)
+	assert.Equal(t, len(validLine)+1, *completeBytes)
+	assert.Less(t, *completeBytes, len(document))
 }

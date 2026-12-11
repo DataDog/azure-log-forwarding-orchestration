@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,6 +89,13 @@ type Log struct {
 	Level            string
 }
 
+// unquotedPropertiesPattern matches the known Azure writer bug where the
+// properties value is emitted as a raw base64 run instead of a JSON string
+// (seen on ApplicationGatewayAccessLog records; CLOUDS-9154). Valid records
+// carry the same base64 value quoted, and azureLogProperties already accepts
+// properties as a plain string, so re-quoting the run restores the record.
+var unquotedPropertiesPattern = regexp.MustCompile(`("properties"\s*:\s*)([A-Za-z0-9+/=]+)(\s*[,}])`)
+
 // NewLog creates a new Log from the given log bytes.
 func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize int64) (*Log, error) {
 	var currLog azureLog
@@ -98,7 +106,22 @@ func NewLog(logBytes []byte, blob storage.Blob, scrubber Scrubber, originalSize 
 			if err.Error() == "unexpected end of JSON input" {
 				return nil, ErrIncompleteLogFile
 			}
-			return nil, err
+			var syntaxErr *json.SyntaxError
+			if errors.As(err, &syntaxErr) && unquotedPropertiesPattern.Match(logBytes) {
+				// Repair only when the unquoted properties run is the sole defect:
+				// the quoted line must unmarshal cleanly, otherwise the original
+				// error is returned and the line is handled as any other malformed
+				// record.
+				repaired := unquotedPropertiesPattern.ReplaceAll(logBytes, []byte(`$1"$2"$3`))
+				if retryErr := json.Unmarshal(repaired, &currLog); retryErr == nil {
+					// Forward the repaired record, not the malformed bytes.
+					logBytes = repaired
+					err = nil
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 

@@ -261,7 +261,8 @@ func (c integrityCase) marked(t *testing.T, marker string, minutes int) []byte {
 func (c integrityCase) document(t *testing.T, records ...[]byte) []byte {
 	t.Helper()
 	if !c.flow() {
-		return bytes.Join(records, []byte{'\n'})
+		// Like real line-oriented blobs, every record is newline-terminated.
+		return append(bytes.Join(records, []byte{'\n'}), '\n')
 	}
 	// Deliberately concatenate here: malformed records cannot pass json.Marshal.
 	return []byte(`{"records":[` + string(bytes.Join(records, []byte{','})) + `]}`)
@@ -647,6 +648,10 @@ type integrityCorruption struct {
 	missingHead bool
 	incomplete  bool
 	cutAtEOF    bool
+	// repaired marks the known Azure writer bug (unquoted base64 properties,
+	// CLOUDS-9154) that the parser repairs: the record is forwarded like its
+	// valid twin instead of being rejected.
+	repaired bool
 }
 
 func integrityCorruptions(t *testing.T, c integrityCase, twin []byte) []integrityCorruption {
@@ -684,7 +689,7 @@ func integrityCorruptions(t *testing.T, c integrityCase, twin []byte) []integrit
 		if c.name == "ApplicationGateway" {
 			bad := bytes.Replace(twin, []byte(`"eyJodHRwU3RhdHVzIjo1MDB9"`), []byte(`eyJodHRwU3RhdHVzIjo1MDB9`), 1)
 			require.NotEqual(t, string(twin), string(bad))
-			result = append(result, integrityCorruption{name: "historical-unquoted-properties", bad: bad})
+			result = append(result, integrityCorruption{name: "historical-unquoted-properties", bad: bad, repaired: true})
 		}
 	}
 	if c.family == integrityAD {
@@ -748,7 +753,17 @@ func TestLogIntegritySubmission(t *testing.T) {
 							if c.flow() && bad.cutAtEOF && arrangement != "prefix-bad-suffix" {
 								data = data[:len(data)-2]
 							}
-							assertIntegrityMessages(t, submit(t, data, 0), lower, upper)
+							messages := submit(t, data, 0)
+							if bad.repaired {
+								// The repaired record is submitted exactly like its valid twin.
+								expected := append(append([]string{}, lower...), twinMessages...)
+								if arrangement == "prefix-bad-suffix" {
+									expected = append(expected, suffixMessages...)
+								}
+								assertIntegrityMessages(t, messages, expected, expected)
+							} else {
+								assertIntegrityMessages(t, messages, lower, upper)
+							}
 						})
 					}
 					if bad.missingHead {
@@ -795,26 +810,41 @@ func TestLogIntegrityParsers(t *testing.T) {
 										upper = p
 										if c.flow() && stream {
 											data = c.document(t, prefix, bad.bad)
-										} else {
+										} else if c.flow() {
+											// Flow documents are not newline-terminated; join the snapshots on a newline.
 											data = append(append(c.document(t, prefix), '\n'), data...)
+										} else {
+											data = append(c.document(t, prefix), data...)
 										}
 									}
 									if arrangement == "prefix-bad-suffix" {
 										upper = allowed
 										if c.flow() && stream {
 											data = c.document(t, prefix, bad.bad, suffix)
-										} else {
+										} else if c.flow() {
 											data = append(append(data, '\n'), c.document(t, suffix)...)
+										} else {
+											data = append(data, c.document(t, suffix)...)
 										}
 									}
 									if c.flow() && bad.cutAtEOF && arrangement != "prefix-bad-suffix" {
 										data = data[:len(data)-2]
 									}
 									messages, err, _ := integrityParse(t, c, data, stream, 0)
-									assertIntegrityMessages(t, messages, lower, upper)
-									require.Error(t, err, "bad record must be rejected")
-									if bad.incomplete {
-										require.ErrorIs(t, err, logs.ErrIncompleteLogFile)
+									if bad.repaired {
+										// The repaired record is delivered exactly like its valid twin.
+										expected := append(append([]string{}, lower...), b...)
+										if arrangement == "prefix-bad-suffix" {
+											expected = append(expected, s...)
+										}
+										assertIntegrityMessages(t, messages, expected, expected)
+										require.NoError(t, err)
+									} else {
+										assertIntegrityMessages(t, messages, lower, upper)
+										require.Error(t, err, "bad record must be rejected")
+										if bad.incomplete {
+											require.ErrorIs(t, err, logs.ErrIncompleteLogFile)
+										}
 									}
 								})
 							}
@@ -979,9 +1009,6 @@ func TestLogIntegrityReadChunks(t *testing.T) {
 			}
 			require.Len(t, expected, 3*c.expectedCount(t))
 			data := c.document(t, records...)
-			if !c.flow() {
-				data = append(data, '\n')
-			}
 			checkpoints := cursor.New(nil)
 			blob := c.blob()
 			messages, err := forwardIntegrityBlob(t, c, data, checkpoints, 0, blob, 13)
@@ -1026,7 +1053,7 @@ func TestLogIntegrityGrowingLineBlobs(t *testing.T) {
 			integrityDisjoint(t, m, append(append([]string{}, p...), s...))
 
 			t.Run("partial-append", func(t *testing.T) {
-				full := append(c.document(t, prefix, twin, suffix), '\n')
+				full := c.document(t, prefix, twin, suffix)
 				cut := 100
 				if c.family == integrityFunction {
 					// The missing-opening-brace suffix has an ordinary conversion error,
@@ -1040,17 +1067,21 @@ func TestLogIntegrityGrowingLineBlobs(t *testing.T) {
 				blob := c.blob()
 				first, err := forwardIntegrityBlob(t, c, partial, checkpoints, 0, blob)
 				assertIntegrityMessages(t, first, p, p)
-				require.Error(t, err)
+				require.NoError(t, err, "a held-back partial line must not error the run")
 				start := checkpoints.Get(blob.Container.Name, blob.Name)
-				t.Logf("append retry cursor=%d; complete-prefix boundary=%d", start, len(prefix)+1)
+				// The cursor must hold at the start of the incomplete line, never
+				// inside it, so the next run re-reads the line whole.
+				require.Equal(t, int64(len(prefix))+1, start, "cursor must hold at the incomplete line's first byte")
 				t.Run("appended-remainder", func(t *testing.T) {
-					second, _ := forwardIntegrityBlob(t, c, full, checkpoints, start, blob)
-					upper := append(append([]string{}, m...), s...)
-					assertIntegrityMessages(t, second, nil, upper)
+					second, err := forwardIntegrityBlob(t, c, full, checkpoints, start, blob)
+					require.NoError(t, err)
+					expected := append(append([]string{}, m...), s...)
+					assertIntegrityMessages(t, second, expected, expected)
 					all := append(append([]string{}, first...), second...)
-					assertIntegrityMessages(t, all, p, append(append([]string{}, p...), upper...))
-					// This checks fragment safety. The current line cursor may consume an
-					// incomplete record; recovery of that record is a separate policy change.
+					assertIntegrityMessages(t, all, append(append([]string{}, p...), expected...), append(append([]string{}, p...), expected...))
+					// Fragment safety: once Azure completes the line, the record is
+					// delivered whole, exactly once, with no partial fragments and no
+					// duplicates of the prefix.
 				})
 			})
 
