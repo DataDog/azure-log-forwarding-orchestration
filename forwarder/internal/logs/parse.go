@@ -259,11 +259,74 @@ func (a AzureLogParser) Valid(blob storage.Blob) bool {
 }
 
 // Parse reads logs from a reader and parses them into Log objects.
-// It returns a sequence of ParsedLogResponse and a pointer to number of bytes read and an error if any.
+// It returns a sequence of ParsedLogResponse, a pointer to the number of bytes
+// that are safe to checkpoint, and an error if any.
+//
+// Azure appends to blobs while the forwarder is reading them, so a downloaded
+// range can end in the middle of a line that Azure is still writing. The
+// scanner therefore holds back a final line that lacks its newline when the
+// line parser for the blob family would reject it: those bytes are neither
+// yielded nor counted, the caller checkpoints the cursor at the start of the
+// incomplete line, and the next run re-reads the line whole once Azure has
+// finished appending it. A final line the parser would accept (a complete
+// record whose writer simply has not flushed the newline yet) is forwarded
+// immediately. A blob that never grows again is bounded by the storage
+// look-back window.
+//
+// Flow-event blobs are exempt: they grow inside a JSON array rather than by
+// appending whole lines, and their growth is handled by per-record
+// checkpoints in ParseFlowEvents.
 func Parse(reader io.ReadCloser, blob storage.Blob, piiScrubber Scrubber) (iter.Seq[ParsedLogResponse], *int, error) {
 	var totalBytes int
+	var completeBytes int
+	// tailIsForwardable reports whether an unterminated final line holds a
+	// record the family parser accepts (and may therefore be forwarded), or
+	// must be held back as possibly mid-write. nil means always forward.
+	var tailIsForwardable func(line []byte) bool
+	var selected Parser
+	for _, parser := range parsers {
+		if !parser.Valid(blob) {
+			continue
+		}
+		selected = parser
+		switch parser.(type) {
+		case FlowEventParser:
+			// Flow blobs are never read through Parse in production; keep the
+			// legacy behavior for direct Parse calls.
+			tailIsForwardable = func([]byte) bool { return true }
+		case FunctionAppParser:
+			tailIsForwardable = func(line []byte) bool {
+				_, err := BytesFromJavaScriptObject(line)
+				return err == nil
+			}
+		default:
+			// AzureLogParser and ActiveDirectoryParser lines are JSON when the
+			// blob is; raw text (.txt) lines are forwarded as-is.
+			if blob.IsJson() {
+				tailIsForwardable = json.Valid
+			} else {
+				tailIsForwardable = func([]byte) bool { return true }
+			}
+		}
+		break
+	}
+
 	scanLines := func(data []byte, atEOF bool) (advance int, token []byte, err error) {
 		currAdvance, token, err := bufio.ScanLines(data, atEOF)
+		if err == nil && atEOF && currAdvance == len(data) && len(data) > 0 && data[len(data)-1] != '\n' {
+			// The final line is unterminated: Azure may still be appending to it.
+			if tailIsForwardable == nil || !tailIsForwardable(data) {
+				// Do not yield it and do not count it; the next run re-reads it whole.
+				return 0, nil, nil
+			}
+			// A complete record without its newline yet: forward it and count it.
+			completeBytes += currAdvance
+			totalBytes += currAdvance
+			return currAdvance, token, err
+		}
+		if currAdvance > 0 && currAdvance <= len(data) && data[currAdvance-1] == '\n' {
+			completeBytes += currAdvance
+		}
 		totalBytes += currAdvance
 		return currAdvance, token, err
 	}
@@ -274,12 +337,8 @@ func Parse(reader io.ReadCloser, blob storage.Blob, piiScrubber Scrubber) (iter.
 	// set buffer size so we can process logs bigger than 65kb
 	buffer := make([]byte, initialBufferSize)
 	scanner.Buffer(buffer, maxBufferSize)
-	// iterate over parsers
-	for _, parser := range parsers {
-		if parser.Valid(blob) {
-			return parser.Parse(scanner, blob, piiScrubber), &totalBytes, nil
-		}
+	if tailIsForwardable == nil {
+		return nil, &totalBytes, errors.New("no parser found for blob")
 	}
-
-	return nil, &totalBytes, errors.New("no parser found for blob")
+	return selected.Parse(scanner, blob, piiScrubber), &completeBytes, nil
 }

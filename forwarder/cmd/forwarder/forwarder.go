@@ -76,7 +76,10 @@ func getLogs(ctx context.Context, storageClient *storage.Client, cursors *cursor
 		return errors.Join(err, fmt.Errorf("processed more bytes than expected for %s", blob.Name))
 	}
 
-	// we have processed and submitted logs up to cursorOffset+processedRawBytes whether the error is nil or not
+	// we have processed and submitted logs up to cursorOffset+processedRawBytes
+	// whether the error is nil or not. processedRawBytes only covers complete
+	// (newline-terminated) lines: a trailing line Azure is still appending is
+	// re-read whole by the next run, so a partial line is never fragmented.
 	cursors.Set(blob.Container.Name, blob.Name, cursorOffset+processedRawBytes)
 
 	return err
@@ -118,20 +121,31 @@ func getFlowEventLogs(ctx context.Context, storageClient *storage.Client, cursor
 	return nil
 }
 
+// parseLogs parses a downloaded range into logs. A line that fails to parse is
+// isolated: it is skipped and the scan continues, so one malformed record can
+// no longer stall the blob for a run or lose the records after it. The skipped
+// line's bytes are newline-terminated, so the cursor still advances past it —
+// re-reading would fail identically. A summary error is returned so the caller
+// can warn about the dropped records.
 func parseLogs(ctx context.Context, reader io.ReadCloser, blob storage.Blob, piiScrubber logs.Scrubber, logsChannel chan<- *logs.Log) (int64, int64, error) {
 	var processedLogs int64
+	var skippedLines int
+	var firstSkipErr error
 
 	var currLog *logs.Log
 
-	parsedLogsIter, totalBytes, err := logs.Parse(reader, blob, piiScrubber)
+	parsedLogsIter, completeBytes, err := logs.Parse(reader, blob, piiScrubber)
 	if err != nil {
 		return 0, 0, fmt.Errorf("error parsing logs: %w", err)
 	}
 
 	for parsedLog := range parsedLogsIter {
 		if parsedLog.Err != nil {
-			err = fmt.Errorf("error parsing log: %w", parsedLog.Err)
-			break
+			skippedLines++
+			if firstSkipErr == nil {
+				firstSkipErr = parsedLog.Err
+			}
+			continue
 		}
 		currLog = parsedLog.ParsedLog
 
@@ -139,10 +153,13 @@ func parseLogs(ctx context.Context, reader io.ReadCloser, blob storage.Blob, pii
 		case logsChannel <- currLog:
 			processedLogs += 1
 		case <-ctx.Done():
-			return int64(*totalBytes), processedLogs, err
+			return int64(*completeBytes), processedLogs, err
 		}
 	}
-	return int64(*totalBytes), processedLogs, err
+	if skippedLines > 0 {
+		err = errors.Join(err, fmt.Errorf("skipped %d malformed lines in %s (first: %w)", skippedLines, blob.Name, firstSkipErr))
+	}
+	return int64(*completeBytes), processedLogs, err
 }
 
 func processLogs(ctx context.Context, logsClient *logs.Client, now customtime.Now, logger *log.Entry, logsCh <-chan *logs.Log, resourceIdCh chan<- string, resourceBytesCh chan<- resourceBytes) (err error) {
