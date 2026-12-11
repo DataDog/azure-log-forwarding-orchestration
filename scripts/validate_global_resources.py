@@ -6831,9 +6831,53 @@ class Lab:
         )
         return residuals
 
+    def failed_lab_failure(self) -> dict[str, Any] | None:
+        evidence = self.state["evidence"]
+        failure = evidence.get("run-failure")
+        if failure is not None:
+            if not isinstance(failure, dict) or not failure:
+                raise ValidationError("Invalid recorded run failure")
+            return failure
+        observations = evidence.get("scenario-observations", {})
+        bound = (
+            isinstance(observations, dict)
+            and observations.get("complete") is True
+            and observations.get("run_id") == self.run_id
+            and observations.get("config_digest") == self.state["config_digest"]
+            and observations.get("collector_sha256") in {item["harness_sha256"] for item in self.state["invocations"]}
+        )
+        cleanup = evidence.get("cleanup-failure")
+        if cleanup is not None:
+            if (
+                not isinstance(cleanup, dict)
+                or not bound
+                or cleanup.get("phase") != "cleanup-failed"
+                or cleanup.get("run_id") != self.run_id
+                or cleanup.get("config_digest") != self.state["config_digest"]
+                or cleanup.get("scenario_observations_sha256") != digest(observations)
+            ):
+                raise ValidationError("Recorded cleanup failure differs from its run or functional observations")
+            return cleanup
+        if bound and self.state["phase"] == "cleanup-failed" and self.state.get("cleanup_holds"):
+            self.evidence(
+                "cleanup-failure",
+                {
+                    "phase": "cleanup-failed",
+                    "type": "CleanupFailure",
+                    "run_id": self.run_id,
+                    "config_digest": self.state["config_digest"],
+                    "scenario_observations_sha256": digest(observations),
+                    "holds": self.state["cleanup_holds"],
+                    "recorded_at": datetime.now(UTC).isoformat(),
+                    "scope": "Recorded cleanup holds after completed functional observations; no full-run acceptance",
+                },
+            )
+            return evidence["cleanup-failure"]
+        return None
+
     def prepare_failed_lab_disposal(self) -> None:
-        failure = self.state["evidence"].get("run-failure")
-        if not isinstance(failure, dict) or not failure:
+        failure = self.failed_lab_failure()
+        if failure is None:
             raise ValidationError("Discarding disposable lab data requires a recorded failed run")
         receipt = self.state["evidence"].get("failed-lab-disposal")
         if receipt is not None:
@@ -6896,7 +6940,7 @@ class Lab:
 
     def down(self, *, discard_failed_lab_data: bool = False) -> None:
         self.context()
-        if discard_failed_lab_data and not self.state["evidence"].get("run-failure"):
+        if discard_failed_lab_data and self.failed_lab_failure() is None:
             raise ValidationError("Discarding disposable lab data requires a recorded failed run")
         if self.state["phase"] == "disposed":
             residuals = []

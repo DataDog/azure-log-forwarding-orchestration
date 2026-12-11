@@ -3063,6 +3063,108 @@ class TestLab(unittest.TestCase):
         self.assertEqual(lab.state["operations"], operations)
         self.assertNotIn("teardown-shutdown", lab.state["evidence"])
 
+    def test_explicit_cleanup_only_disposal_preserves_successful_observations(self):
+        lab, azure, events, _ = self.failed_lab_disposal_fixture("cleanup-only")
+        lab.state["evidence"].pop("run-failure")
+        lab.state["phase"] = "cleanup-failed"
+        observations = {
+            "complete": True,
+            "run_id": lab.run_id,
+            "config_digest": lab.state["config_digest"],
+            "collector_sha256": validation.HARNESS_SHA256,
+        }
+        lab.state["evidence"]["scenario-observations"] = copy.deepcopy(observations)
+
+        def grants():
+            receipt = lab.state["evidence"]["failed-lab-disposal"]
+            failure = lab.state["evidence"]["cleanup-failure"]
+            self.assertEqual(receipt["original_failure_sha256"], validation.digest(failure))
+            self.assertFalse(receipt["drain_proven"])
+            self.assertFalse(receipt["functional_acceptance_credit"])
+            events.append("delete-grants")
+
+        lab.delete_grants = Mock(side_effect=grants)
+        lab.down(discard_failed_lab_data=True)
+        self.assertEqual(lab.state["phase"], "disposed")
+        self.assertEqual(azure.resources, {})
+        self.assertNotIn("run-failure", lab.state["evidence"])
+        self.assertEqual(lab.state["evidence"]["scenario-observations"], observations)
+        self.assertEqual(
+            lab.state["evidence"]["cleanup-failure"]["scenario_observations_sha256"],
+            validation.digest(observations),
+        )
+        self.assertLess(events.index("independent-scan"), events.index("delete-grants"))
+        before = copy.deepcopy(lab.state["operations"])
+        lab.down()
+        self.assertEqual(lab.state["operations"], before)
+
+    def test_cleanup_only_disposal_resume_rejects_changed_observations(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                lab, azure, events, _ = self.failed_lab_disposal_fixture("cleanup-only-resume-" + str(changed))
+                lab.state["evidence"].pop("run-failure")
+                lab.state["phase"] = "cleanup-failed"
+                observations = {
+                    "complete": True,
+                    "run_id": lab.run_id,
+                    "config_digest": lab.state["config_digest"],
+                    "collector_sha256": validation.HARNESS_SHA256,
+                }
+                lab.state["evidence"]["scenario-observations"] = observations
+                lab.delete_grants = Mock(side_effect=validation.ValidationError("temporary grant delete failure"))
+                before = copy.deepcopy(azure.resources)
+                with self.assertRaises(validation.ValidationError):
+                    lab.down(discard_failed_lab_data=True)
+                failure = copy.deepcopy(lab.state["evidence"]["cleanup-failure"])
+                self.assertEqual(azure.resources, before)
+                lab.delete_grants = Mock()
+                if changed:
+                    observations["another-observation"] = True
+                    with self.assertRaises(validation.ValidationError):
+                        lab.down()
+                    self.assertEqual(azure.resources, before)
+                    lab.delete_grants.assert_not_called()
+                else:
+                    lab.down()
+                    self.assertEqual(azure.resources, {})
+                    self.assertEqual(lab.state["phase"], "disposed")
+                    self.assertEqual(events.count("stop-exports"), 1)
+                self.assertNotIn("run-failure", lab.state["evidence"])
+                self.assertEqual(lab.state["evidence"]["cleanup-failure"], failure)
+
+    def test_cleanup_only_disposal_requires_a_bound_failed_cleanup_journal(self):
+        for fault in ("phase", "holds", "incomplete", "run", "config", "collector"):
+            with self.subTest(fault=fault):
+                lab, azure, events, _ = self.failed_lab_disposal_fixture("cleanup-only-" + fault)
+                lab.state["evidence"].pop("run-failure")
+                lab.state["phase"] = "cleanup-failed"
+                observations = {
+                    "complete": True,
+                    "run_id": lab.run_id,
+                    "config_digest": lab.state["config_digest"],
+                    "collector_sha256": validation.HARNESS_SHA256,
+                }
+                lab.state["evidence"]["scenario-observations"] = observations
+                if fault == "phase":
+                    lab.state["phase"] = "delivery-observed"
+                elif fault == "holds":
+                    lab.state.pop("cleanup_holds")
+                elif fault == "incomplete":
+                    observations["complete"] = False
+                elif fault == "run":
+                    observations["run_id"] = "another-run"
+                elif fault == "config":
+                    observations["config_digest"] = "another-config"
+                else:
+                    observations["collector_sha256"] = "unobserved-collector"
+                before = copy.deepcopy(azure.resources)
+                with self.assertRaises(validation.ValidationError):
+                    lab.down(discard_failed_lab_data=True)
+                self.assertEqual(azure.resources, before)
+                self.assertNotIn("delete-grants", events)
+                self.assertNotIn("delete-group", events)
+                self.assertNotIn("cleanup-failure", lab.state["evidence"])
+
     def test_explicit_failed_fresh_reset_disposal_preserves_failure_and_is_repeatable(self):
         lab, azure, events, failure = self.failed_lab_disposal_fixture("fresh")
         failure["phase"] = "fresh-transition"
