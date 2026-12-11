@@ -243,9 +243,9 @@
       },
       "qa_artifact_id": "https://lfoqa.blob.core.windows.net/lfo/global-resource-support/f090893c7f50-recovery/",
       "qa_download_digest_verification": true,
-      "local_verification": "Actual digest-matched recovery resources_task.zip rejects every supported global type/case; explicit mixed-case shared-environment cleanup test passed. See verify-recovery-rejection-explicit.log and verify-recovery-cleanup-explicit.log. Original 114-test run excluded only four initial_run tests.",
+      "local_verification": "The original selected recovery suite recorded 114 passed, with four initial_run tests deselected. The actual digest-matched recovery resources_task.zip rejects every supported global type/case. The explicit mixed-case shared-environment cleanup check recorded 1 passed, 66 deselected. See verify-recovery.log, verify-recovery-rejection-explicit.log and verify-recovery-cleanup-explicit.log.",
       "full_stamped_suite": "not used: existing status fixtures hardcode unknown version; see verify-candidate-stamped-suite.log",
-      "full_source_suite": "408 passed before version stamping, aligned with CI"
+      "full_source_suite": "408 passed on normal feature source f090893c7f50a82d7d53c0e5b7ca376094e95052 before version stamping, aligned with CI. Recovery verification is recorded separately in local_verification."
     }
   },
   "platform_validation": {
@@ -256,5 +256,43 @@
     "updated_at": "2026-12-04T09:02:17.841082+00:00"
   },
   "recovery_patch_sha256": "61687c0f1fd28a89032284cb63f48d6f65b057e9d56142a1a5bf81670ccbeedf",
-  "status": "Scoped QA publication and ETag/SHA-256/registry digest equality verified; functional native acceptance and recovery rehearsal incomplete"
+  "status": "Scoped QA publication and digest equality verified for the control planes and corrected standalone forwarder; full CAJ fresh, upgrade and recovery acceptance remains pending",
+  "forwarder": {
+    "production_source_revision": "11689e19a75841e48a9a5b01f9ab5d48d1def859",
+    "build_source_base_revision": "f090893c7f50a82d7d53c0e5b7ca376094e95052",
+    "build_source_patch": "--- a/forwarder/internal/storage/blobs.go\n+++ b/forwarder/internal/storage/blobs.go\n@@ -48,9 +48,10 @@\n \tLastModified  time.Time\n }\n \n-// IsCurrent returns true if the blob was created within the look back period\n+// IsCurrent returns true if the blob was created or modified within the look back period.\n func (b *Blob) IsCurrent(now time.Time) bool {\n-\treturn b.CreationTime.After(now.Add(LookBackPeriod))\n+\tcutoff := now.Add(LookBackPeriod)\n+\treturn b.CreationTime.After(cutoff) || b.LastModified.After(cutoff)\n }\n \n // IsJson returns true if the blob is a json file.\n",
+    "build_source_patch_sha256": "581887fef3af4d00209023af2f3e296a252314e9358da413cca4e1b1519275f5",
+    "production_source_files_matched_to_branch": 30,
+    "version": "0.0.0-global-lookback-proposal-f090",
+    "qa_tested": false,
+    "image": "lfoqa.azurecr.io/global-resource-support/11689e19-lookback-bootstrap/forwarder@sha256:9b6432f1fba91e916469db588ca99b98b436e241e60ab01fb66f3a874569e5a5",
+    "linux_amd64_manifest_digest": "sha256:f62c2198d8a0bdd54962733519d2c3f1cc1f2860300ca5c9437328c6cb091993",
+    "build_toolchain": "Go 1.26.2, CGO_ENABLED=0, linux/amd64 cross-compilation from the native builder",
+    "final_image_content": "Forwarder executable and public CA certificate bundle only",
+    "behavior": "Keep blobs eligible when creation or last modification is within the existing two-hour lookback. Cursor schema and duration are unchanged.",
+    "validation": "Both observed delayed-write cases fail against the old predicate. Full Go suite with race detection, 233 validation-harness tests and all 17 CI checks pass at the production source revision. The full CAJ live matrix is pending.",
+    "caj_matrix_role": "Common prerequisite for the pre-feature baseline and candidate/recovery control-plane comparisons. Upgrading from the old standalone Go image is not exercised by this matrix.",
+    "bootstrap_registry": "lfoqa.azurecr.io/global-resource-support/11689e19-lookback-bootstrap",
+    "baseline_copies": [
+      {
+        "component": "deployer-caj",
+        "image": "lfoqa.azurecr.io/global-resource-support/11689e19-lookback-bootstrap/deployer-caj@sha256:b071af16506456f16e9c6e4b93056fcad2648021865aaa6c07a230bfd0daa1e9"
+      },
+      {
+        "component": "resources-task",
+        "image": "lfoqa.azurecr.io/global-resource-support/11689e19-lookback-bootstrap/resources-task@sha256:ab9698ac5340d388095a5cd2b449288051556f1be855b5397a84078abe828e01"
+      },
+      {
+        "component": "scaling-task",
+        "image": "lfoqa.azurecr.io/global-resource-support/11689e19-lookback-bootstrap/scaling-task@sha256:338434ba9bfc82210b71e89f495a3221d2a32c7915463827c4ca7baf78028850"
+      },
+      {
+        "component": "diagnostic-settings-task",
+        "image": "lfoqa.azurecr.io/global-resource-support/11689e19-lookback-bootstrap/diagnostic-settings-task@sha256:e4cf8ca65481cfc3230dbc0a9821fdb6704853b38bf12d0cf13e0f7fba810654"
+      }
+    ],
+    "publication": "Anonymous index/platform digest checks passed. Four baseline copies are exact existing audited public images. Shared defaults, older isolated aliases, registry policy and runtime grants were preserved. The successful first push was reconciled after a tag-only verification helper rejected a digest URL; the image was not pushed again.",
+    "runtime_pull_digest_proven": false,
+    "public_promotion": false
+  }
 }
