@@ -4622,7 +4622,18 @@ class TestLab(unittest.TestCase):
         self.assertIn("export-drain", self.lab.state["cleanup_holds"])
         self.assertNotIn("drain-accepted", self.lab.state["evidence"])
 
-    def test_full_drain_completes_with_healthy_minutely_forwarding_executions(self):
+    def assert_minutely_drain(
+        self,
+        sample_seconds: int,
+        first_read_offset: int,
+        inventory_seconds: int,
+        *,
+        change_inputs: str | None = None,
+        restore_export: bool = False,
+    ):
+        run = self.root / f"cadence-{sample_seconds}-{first_read_offset}-{inventory_seconds}-{change_inputs}"
+        run.mkdir()
+        self.lab = validation.Lab(run, self.config, self.azure)
         (regional, global_source), _, snapshot = self.export_stop_fixture()
         before = copy.deepcopy(snapshot)
         for item in snapshot["sources"]:
@@ -4647,6 +4658,8 @@ class TestLab(unittest.TestCase):
         )
         clock = {"now": 0}
         injected = False
+        inputs_changed = False
+        scans = 0
 
         def inject(*args, **kwargs):
             nonlocal injected
@@ -4654,12 +4667,18 @@ class TestLab(unittest.TestCase):
             return {"storage_id": storage, "container": "validation", "blob": "delayed.json", "bytes": 20}
 
         def capture(label):
-            clock["now"] += 75
+            nonlocal inputs_changed, scans
+            scans += 1
+            clock["now"] += inventory_seconds
+            if scans == 1 and change_inputs:
+                inputs_changed = True
+            if scans == 2 and restore_export:
+                snapshot["sources"][1]["current"] = copy.deepcopy(before["sources"][1]["current"])
             return snapshot
 
         def observe(label, *, catalog=None):
-            first_execution_read = clock["now"] + 16
-            clock["now"] += 35
+            first_execution_read = clock["now"] + first_read_offset
+            clock["now"] += sample_seconds
             last_execution_read = clock["now"]
             stable = (
                 first_execution_read // 60 == last_execution_read // 60
@@ -4667,6 +4686,11 @@ class TestLab(unittest.TestCase):
                 and last_execution_read % 60 >= 20
             )
             blobs = [{"container": "input", "blob": "data.json", "bytes": 10, "cursor": 10}]
+            if inputs_changed:
+                if change_inputs == "append":
+                    blobs.append({"container": "input", "blob": "late.json", "bytes": 5, "cursor": 5})
+                else:
+                    blobs[0]["etag"] = "changed-during-inventory"
             if injected:
                 blobs.append({"container": "validation", "blob": "delayed.json", "bytes": 20, "cursor": 20})
             return {
@@ -4695,7 +4719,7 @@ class TestLab(unittest.TestCase):
             clock["now"] += seconds
 
         self.lab.rehearse_delayed_buffer = inject
-        self.lab.capture_exports = capture
+        self.lab.capture_exports = Mock(side_effect=capture)
         self.lab.observe_buffers = observe
         with (
             patch.object(validation.time, "monotonic", side_effect=lambda: clock["now"]),
@@ -4707,6 +4731,21 @@ class TestLab(unittest.TestCase):
         self.assertLess(clock["now"], self.lab.config["deadlines"]["export"])
         self.assertNotIn("export-drain", self.lab.state.get("cleanup_holds", {}))
         self.assertEqual(self.lab.state["evidence"]["drain-accepted"], proof)
+
+    def test_full_drain_completes_with_healthy_minutely_forwarding_executions(self):
+        for sample, first_read, inventory in ((35, 16, 75), (44, 11, 95)):
+            with self.subTest(sample=sample, first_read=first_read, inventory=inventory):
+                self.assert_minutely_drain(sample, first_read, inventory)
+
+    def test_final_export_inventory_is_repeated_when_inputs_change_while_forwarding_finishes(self):
+        for change in ("append", "metadata"):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(validation.ValidationError, "every inventoried owned export"):
+                    self.assert_minutely_drain(44, 11, 95, change_inputs=change, restore_export=True)
+                assert isinstance(self.lab.capture_exports, Mock)
+                self.assertEqual(self.lab.capture_exports.call_count, 2)
+                self.assertIn("export-drain", self.lab.state.get("cleanup_holds", {}))
+                self.assertNotIn("drain-accepted", self.lab.state["evidence"])
 
     def test_cache_inventory_uses_product_names_and_rejects_unknown_or_versioned_blobs(self):
         self.lab.state["cache_account"] = "lfostorage111111111111"

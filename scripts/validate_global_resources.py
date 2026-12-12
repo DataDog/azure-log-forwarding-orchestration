@@ -5962,6 +5962,7 @@ class Lab:
             deadline = time.monotonic() + self.config["deadlines"]["export"]
             self.wait(drained, self.config["deadlines"]["export"])
             while True:
+                inputs_before_inventory = previous
                 snapshot = self.capture_exports("post-drain")
                 if any(
                     preserve_regional and item["location"].lower() == "global" and item["current"] != item["before"]
@@ -5992,6 +5993,8 @@ class Lab:
                 if remaining <= 0:
                     raise ValidationError("Final drain observation deadline expired; retain destinations")
                 self.wait(drained, remaining)
+                if previous == inputs_before_inventory:
+                    break
             if protected_regional:
                 self.state.setdefault("cleanup_holds", {})["preserved-regional-routes"] = {
                     "since": datetime.now(UTC).isoformat(),
