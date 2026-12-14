@@ -21,24 +21,32 @@ SITES = [
 ]
 
 
+def configuration_for_site(site: str) -> Configuration:
+    # Configuration() overwrites server_variables["site"] with DD_SITE from the environment,
+    # so set the site afterwards to keep the test independent of the CI environment.
+    configuration = Configuration()
+    configuration.server_variables["site"] = site
+    return configuration
+
+
 class TestDatadogSiteSupport(TestCase):
     """The Datadog client accepts every site the control plane can be deployed against.
 
     The client reads DD_SITE into the "site" server variable and rejects any value outside its
-    generated enum, which stops the control plane from submitting telemetry logs.
+    generated enum, which stops the control plane from submitting telemetry logs and events.
     """
 
     def test_default_servers_accept_site(self):
         for site in SITES:
             with self.subTest(site=site):
-                configuration = Configuration(server_variables={"site": site})
+                configuration = configuration_for_site(site)
 
                 self.assertIn(site, configuration.host)
 
     def test_submit_log_servers_accept_site(self):
         for site in SITES:
             with self.subTest(site=site):
-                configuration = Configuration(server_variables={"site": site})
+                configuration = configuration_for_site(site)
                 logs_api = LogsApi(ApiClient(configuration))
                 servers = logs_api._submit_log_endpoint.settings["servers"]
 
