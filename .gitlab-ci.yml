@@ -342,6 +342,10 @@ forwarder-tests:
   image: $CI_IMAGE
   stage: test
   tags: ["docker-in-docker:amd64"]
+  # Compiling the generated datadog-api-client-go package with -race needs more than the 6Gi default
+  variables:
+    KUBERNETES_MEMORY_REQUEST: "12Gi"
+    KUBERNETES_MEMORY_LIMIT: "12Gi"
   script:
     - ci/scripts/forwarder/test.sh
   artifacts:
@@ -394,6 +398,10 @@ forwarder-vet:
   image: $CI_IMAGE
   stage: test
   tags: ["arch:amd64"]
+  # Type-checking the generated datadog-api-client-go package needs more than the 6Gi default
+  variables:
+    KUBERNETES_MEMORY_REQUEST: "12Gi"
+    KUBERNETES_MEMORY_LIMIT: "12Gi"
   script:
     - cd forwarder
     - go vet ./...
