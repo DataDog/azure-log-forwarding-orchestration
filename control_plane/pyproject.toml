@@ -8,7 +8,7 @@ dependencies = [
     "aiohttp==3.14.5",
     "azure-identity==1.21.0",
     "azure-storage-blob==12.25.1",
-    "datadog-api-client[async]==2.51.0",
+    "datadog-api-client[async]==2.63.0",
     "jsonschema==4.23.0",
     "datadog-serverless-compat==0.5.0",
     "ddtrace==4.16.1",
