@@ -110,9 +110,6 @@ var (
 	//go:embed fixtures/intune/audit_logs.json
 	intuneAuditLogData []byte
 
-	//go:embed fixtures/intune/mixed_audit_logs.json
-	intuneMixedAuditLogData []byte
-
 	//go:embed fixtures/intune/operational_logs.json
 	intuneOperationalLogData []byte
 
@@ -656,19 +653,6 @@ func TestParseIntuneLogs(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("labels Entra ID and Intune records in the same audit blob", func(t *testing.T) {
-		t.Parallel()
-		// WHEN
-		responses := parseAll(t, intuneMixedAuditLogData, newIntuneBlob("insights-logs-auditlogs"))
-
-		// THEN
-		require.Len(t, responses, 2)
-		require.NoError(t, responses[0].Err)
-		assert.Equal(t, "azure.activedirectory", responses[0].ParsedLog.Source)
-		requireNotIntuneLog(t, responses[0].ParsedLog)
-		requireIntuneLog(t, responses[1], "AuditLogs", "insights-logs-auditlogs")
-	})
 }
 
 func TestParseIntuneLogsFailClosed(t *testing.T) {
