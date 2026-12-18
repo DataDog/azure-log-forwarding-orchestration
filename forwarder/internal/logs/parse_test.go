@@ -20,6 +20,7 @@ import (
 	// project
 	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/environment"
 	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/logs"
+	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/storage"
 )
 
 func vnetFlowTupleCount(t *testing.T, data []byte) int {
@@ -105,6 +106,21 @@ var (
 
 	//go:embed fixtures/container_app_logs.json
 	containerAppLogData []byte
+
+	//go:embed fixtures/intune/audit_logs.json
+	intuneAuditLogData []byte
+
+	//go:embed fixtures/intune/mixed_audit_logs.json
+	intuneMixedAuditLogData []byte
+
+	//go:embed fixtures/intune/operational_logs.json
+	intuneOperationalLogData []byte
+
+	//go:embed fixtures/intune/devices_logs.json
+	intuneDevicesLogData []byte
+
+	//go:embed fixtures/intune/device_compliance_org_logs.json
+	intuneDeviceComplianceOrgLogData []byte
 )
 
 func TestParseLogs(t *testing.T) {
@@ -532,4 +548,271 @@ func TestParseContainerAppLogs(t *testing.T) {
 	assert.Equal(t, 3, got)
 	// Two console records get per-app resource_id; the system record (no ContainerAppName) gets none.
 	assert.ElementsMatch(t, []string{rundeckResourceId, workerResourceId}, resourceIdTags)
+}
+
+const (
+	intuneTenantId    = "11111111-1111-4111-8111-111111111111"
+	intuneSource      = "azure.intune"
+	intuneTenantIdTag = "tenant_id:" + intuneTenantId
+)
+
+// Intune exports tenant-scoped blobs, named by tenant rather than by resource ID.
+func newIntuneBlob(containerName string) storage.Blob {
+	return storage.Blob{
+		Name:      "tenantId=" + intuneTenantId + "/y=2026/m=12/d=18/h=01/m=00/PT1H.json",
+		Container: storage.Container{Name: containerName},
+	}
+}
+
+func parseAll(t *testing.T, data []byte, blob storage.Blob) []logs.ParsedLogResponse {
+	t.Helper()
+	parsedLogsIter, _, err := logs.Parse(io.NopCloser(bytes.NewReader(data)), blob, MockScrubber(t, data))
+	require.NoError(t, err)
+	var responses []logs.ParsedLogResponse
+	for response := range parsedLogsIter {
+		responses = append(responses, response)
+	}
+	return responses
+}
+
+// firstRecordWith returns the first JSON line of data after applying mutate to it.
+func firstRecordWith(t *testing.T, data []byte, mutate func(record map[string]any)) []byte {
+	t.Helper()
+	line, _, _ := bytes.Cut(data, []byte("\n"))
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(line, &record))
+	mutate(record)
+	mutated, err := json.Marshal(record)
+	require.NoError(t, err)
+	return append(mutated, '\n')
+}
+
+func requireIntuneLog(t *testing.T, response logs.ParsedLogResponse, category string, containerName string) {
+	t.Helper()
+	require.NoError(t, response.Err)
+	currLog := response.ParsedLog
+	assert.Equal(t, intuneSource, currLog.Source)
+	assert.Contains(t, currLog.Tags, "source:"+intuneSource)
+	assert.Contains(t, currLog.Tags, intuneTenantIdTag)
+	assert.Equal(t, category, currLog.Category)
+	assert.Equal(t, containerName, currLog.Container)
+	assert.Empty(t, currLog.ResourceId)
+	assert.False(t, currLog.Time.IsZero())
+	assert.Contains(t, string(currLog.Content), intuneTenantId)
+}
+
+func requireNotIntuneLog(t *testing.T, currLog *logs.Log) {
+	t.Helper()
+	assert.NotEqual(t, intuneSource, currLog.Source)
+	assert.NotContains(t, currLog.Tags, "source:"+intuneSource)
+	assert.NotContains(t, currLog.Tags, intuneTenantIdTag)
+}
+
+func TestParseIntuneLogs(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		logData          []byte
+		containerName    string
+		categoryName     string
+		expectedLogCount int
+	}{
+		"labels audit logs": {
+			logData:          intuneAuditLogData,
+			containerName:    "insights-logs-auditlogs",
+			categoryName:     "AuditLogs",
+			expectedLogCount: 3,
+		},
+		"labels operational logs": {
+			logData:          intuneOperationalLogData,
+			containerName:    "insights-logs-operationallogs",
+			categoryName:     "OperationalLogs",
+			expectedLogCount: 1,
+		},
+		"labels device inventory logs, including the batch summary record": {
+			logData:          intuneDevicesLogData,
+			containerName:    "insights-logs-devices",
+			categoryName:     "Devices",
+			expectedLogCount: 2,
+		},
+		"labels device compliance logs, including the batch summary record": {
+			logData:          intuneDeviceComplianceOrgLogData,
+			containerName:    "insights-logs-devicecomplianceorg",
+			categoryName:     "DeviceComplianceOrg",
+			expectedLogCount: 3,
+		},
+	}
+
+	for name, testData := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// WHEN
+			responses := parseAll(t, testData.logData, newIntuneBlob(testData.containerName))
+
+			// THEN
+			require.Len(t, responses, testData.expectedLogCount)
+			for _, response := range responses {
+				requireIntuneLog(t, response, testData.categoryName, testData.containerName)
+			}
+		})
+	}
+
+	t.Run("labels Entra ID and Intune records in the same audit blob", func(t *testing.T) {
+		t.Parallel()
+		// WHEN
+		responses := parseAll(t, intuneMixedAuditLogData, newIntuneBlob("insights-logs-auditlogs"))
+
+		// THEN
+		require.Len(t, responses, 2)
+		require.NoError(t, responses[0].Err)
+		assert.Equal(t, "azure.activedirectory", responses[0].ParsedLog.Source)
+		requireNotIntuneLog(t, responses[0].ParsedLog)
+		requireIntuneLog(t, responses[1], "AuditLogs", "insights-logs-auditlogs")
+	})
+}
+
+func TestParseIntuneLogsFailClosed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("audit records without an Intune signature keep the missing resourceId error", func(t *testing.T) {
+		t.Parallel()
+		mutations := map[string]func(record map[string]any){
+			"no AuditEventId": func(record map[string]any) {
+				delete(record["properties"].(map[string]any), "AuditEventId")
+			},
+			"no Actor": func(record map[string]any) {
+				delete(record["properties"].(map[string]any), "Actor")
+			},
+			"Actor is not an object": func(record map[string]any) {
+				record["properties"].(map[string]any)["Actor"] = "user@example.com"
+			},
+			"no tenantId": func(record map[string]any) {
+				delete(record, "tenantId")
+			},
+			"non-audit category": func(record map[string]any) {
+				record["category"] = "SignInLogs"
+			},
+		}
+		for name, mutate := range mutations {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				data := firstRecordWith(t, intuneAuditLogData, mutate)
+
+				responses := parseAll(t, data, newIntuneBlob("insights-logs-auditlogs"))
+
+				require.Len(t, responses, 1)
+				require.ErrorContains(t, responses[0].Err, "'resourceId' key is missing")
+			})
+		}
+	})
+
+	t.Run("audit-shaped Intune records outside the audit container are not labeled", func(t *testing.T) {
+		t.Parallel()
+		responses := parseAll(t, intuneAuditLogData, newIntuneBlob("insights-logs-signinlogs"))
+
+		require.NotEmpty(t, responses)
+		for _, response := range responses {
+			require.ErrorContains(t, response.Err, "'resourceId' key is missing")
+		}
+	})
+
+	t.Run("operational records are labeled only when they have an Intune signature", func(t *testing.T) {
+		t.Parallel()
+		mutations := map[string]func(record map[string]any){
+			"no IntuneAccountId": func(record map[string]any) {
+				delete(record["properties"].(map[string]any), "IntuneAccountId")
+			},
+			"no tenantId": func(record map[string]any) {
+				delete(record, "tenantId")
+			},
+			"unparseable resourceId": func(record map[string]any) {
+				record["resourceId"] = "/tenants/" + intuneTenantId + "/providers/Microsoft.Intune"
+			},
+			"category does not match the container": func(record map[string]any) {
+				record["category"] = "AuditLogs"
+			},
+		}
+		for name, mutate := range mutations {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				data := firstRecordWith(t, intuneOperationalLogData, mutate)
+
+				responses := parseAll(t, data, newIntuneBlob("insights-logs-operationallogs"))
+
+				require.Len(t, responses, 1)
+				require.NoError(t, responses[0].Err)
+				requireNotIntuneLog(t, responses[0].ParsedLog)
+			})
+		}
+	})
+
+	t.Run("device records are not labeled when the category does not match the container", func(t *testing.T) {
+		t.Parallel()
+		data := firstRecordWith(t, intuneDevicesLogData, func(record map[string]any) {
+			record["category"] = "DeviceComplianceOrg"
+		})
+
+		responses := parseAll(t, data, newIntuneBlob("insights-logs-devices"))
+
+		require.Len(t, responses, 1)
+		require.NoError(t, responses[0].Err)
+		requireNotIntuneLog(t, responses[0].ParsedLog)
+	})
+
+	t.Run("operational logs with a resource ID keep their resource source", func(t *testing.T) {
+		t.Parallel()
+		// Service Bus exports an OperationalLogs category to the same container as Intune.
+		const serviceBusResourceId = "/SUBSCRIPTIONS/0B62A232-B8DB-4380-9DA6-640F7272ED6D/RESOURCEGROUPS/TEST-RG/PROVIDERS/MICROSOFT.SERVICEBUS/NAMESPACES/TEST-NAMESPACE"
+		data := []byte(`{"time": "2026-12-18T01:00:00.0000000Z", "resourceId": "` + serviceBusResourceId + `", "category": "OperationalLogs", "operationName": "Create Queue", "tenantId": "` + intuneTenantId + `", "properties": {"IntuneAccountId": "00000000-0000-4000-8000-000000000001"}}` + "\n")
+
+		responses := parseAll(t, data, newBlob(serviceBusResourceId, "insights-logs-operationallogs"))
+
+		require.Len(t, responses, 1)
+		require.NoError(t, responses[0].Err)
+		assert.Equal(t, "azure.servicebus", responses[0].ParsedLog.Source)
+		requireNotIntuneLog(t, responses[0].ParsedLog)
+	})
+}
+
+func TestParseExistingFixturesAreNotLabeledIntune(t *testing.T) {
+	t.Parallel()
+
+	fixtures := map[string]struct {
+		logData       []byte
+		containerName string
+	}{
+		"ad audit logs":                     {adAuditLogData, "insights-logs-auditlogs"},
+		"ad managed identity sign in logs":  {adManagedIdentitySignInLogData, "insights-logs-managedidentitysigninlogs"},
+		"ad graph activity logs":            {adMicrosoftGraphActivityLogData, "insights-logs-microsoftgraphactivitylogs"},
+		"ad non interactive sign in logs":   {adNonInteractiveUserSignInLogData, "insights-logs-noninteractiveusersigninlogs"},
+		"ad risky users logs":               {adRiskyUsersLogData, "insights-logs-riskyusers"},
+		"ad service principal sign in logs": {adServicePrincipalSignInLogData, "insights-logs-serviceprincipalsigninlogs"},
+		"ad microsoft service principal sign in logs": {
+			adMicrosoftServicePrincipalSignInLogData, "insights-logs-microsoftserviceprincipalsigninlogs",
+		},
+		"ad sign in logs":                   {adSignInLogData, "insights-logs-signinlogs"},
+		"ad user risk event logs":           {adUserRiskEventLogData, "insights-logs-userriskevents"},
+		"aks logs":                          {aksLogData, "insights-logs-kube-audit"},
+		"function app logs":                 {functionAppLogData, functionAppContainer},
+		"workflow runtime logs":             {workflowRuntimeLogData, "insights-logs-workflowruntime"},
+		"logs with level as int or string":  {logsWithLevelAsIntOrStringData, "insights-logs-operationallogs"},
+		"log analytics workspace logs":      {lawLogData, "insights-logs-operationallogs"},
+		"container app logs":                {containerAppLogData, "insights-logs-containerappconsolelogs"},
+		"container app logs in operational": {containerAppLogData, "insights-logs-operationallogs"},
+	}
+
+	for name, fixture := range fixtures {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			responses := parseAll(t, fixture.logData, newBlob(resourceId, fixture.containerName))
+
+			require.NotEmpty(t, responses)
+			for _, response := range responses {
+				if response.Err != nil {
+					continue
+				}
+				requireNotIntuneLog(t, response.ParsedLog)
+			}
+		})
+	}
 }
