@@ -8,6 +8,8 @@ import (
 	// stdlib
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"testing"
@@ -138,5 +140,32 @@ func TestSaveDLQ(t *testing.T) {
 
 		// THEN
 		assert.NoError(t, err)
+	})
+}
+
+func TestProcessDLQ(t *testing.T) {
+	t.Parallel()
+
+	t.Run("keeps every log when all batches fail", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN - a queue that needs more than one batch
+		ctrl := gomock.NewController(t)
+		datadogClient := logmocks.NewMockDatadogLogsSubmitter(ctrl)
+		datadogClient.EXPECT().SubmitLog(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil, errors.New("submission failed")).AnyTimes()
+
+		dlq, err := deadletterqueue.FromBytes(logs.NewClient(datadogClient), []byte("[]"))
+		require.NoError(t, err)
+		var queue []datadogV2.HTTPLogItem
+		for i := range logs.MaxPayloadAmount * 2 {
+			queue = append(queue, datadogV2.HTTPLogItem{Message: fmt.Sprintf("log %d", i)})
+		}
+		dlq.Add(queue)
+		logger, _ := MockLogger()
+
+		// WHEN
+		dlq.Process(context.Background(), time.Now, logger)
+
+		// THEN
+		assert.Equal(t, queue, dlq.GetQueue())
 	})
 }
