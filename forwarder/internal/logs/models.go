@@ -177,6 +177,7 @@ type azureLog struct {
 	ResourceIdLower      string `json:"resourceId,omitempty"`
 	ResourceIdUpper      string `json:"ResourceId,omitempty"`
 	ResourceIdUnderscore string `json:"_ResourceId,omitempty"`
+	TenantId             string `json:"tenantId,omitempty"`
 	// resource ID from blob name, used as a backup
 	blobResourceId string
 	Time           AzureLogTime       `json:"time"`
@@ -189,6 +190,7 @@ type azureLog struct {
 // non-object values instead of returning an error.
 type azureLogProperties struct {
 	ContainerAppName string `json:"ContainerAppName,omitempty"`
+	IntuneAccountId  string `json:"IntuneAccountId,omitempty"`
 }
 
 func (p *azureLogProperties) UnmarshalJSON(data []byte) error {
@@ -228,6 +230,9 @@ func (l *azureLog) ToLog(scrubber Scrubber) (*Log, error) {
 		if strings.EqualFold(parsedId.ResourceType.String(), managedEnvironmentsType) && l.Properties.ContainerAppName != "" {
 			tags = append(tags, "resource_id:"+containerAppResourceId(parsedId, l.Properties.ContainerAppName))
 		}
+	} else if l.isIntune() {
+		logSource = intuneSource
+		tags = append(tags, intuneTags(l.TenantId)...)
 	}
 
 	if l.Level == "" {
@@ -306,6 +311,10 @@ func (adl *activeDirectoryLog) ToLog(blob storage.Blob) (*Log, error) {
 	var resourceId string
 	value, ok = (*adl)["resourceId"]
 	if !ok {
+		// Intune audit logs share this container with Entra ID but have no resource ID.
+		if tenantId, isIntune := adl.intuneAuditTenantId(blob, category); isIntune {
+			return newIntuneLog(logBytes, logTime, category, tenantId, blob), nil
+		}
 		return nil, errors.New("'resourceId' key is missing")
 	}
 	resourceId = strings.Trim(string(value), "\"")
