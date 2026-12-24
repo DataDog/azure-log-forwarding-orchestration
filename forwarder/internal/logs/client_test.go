@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+
+	// datadog
+	"github.com/DataDog/datadog-api-client-go/v2/api/datadogV2"
 
 	// project
 	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/logs"
@@ -167,6 +171,46 @@ func TestAddLog(t *testing.T) {
 		// THEN
 		assert.NoError(t, err)
 		assert.Empty(t, buffer)
+	})
+}
+
+func TestAddRawLog(t *testing.T) {
+	t.Parallel()
+
+	t.Run("keeps the log that triggers a failed flush", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN - a buffer that the next log will flush, and a first submission that fails
+		errSubmit := errors.New("submission failed")
+		var submitted []datadogV2.HTTPLogItem
+
+		ctrl := gomock.NewController(t)
+		mockClient := mocks.NewMockDatadogLogsSubmitter(ctrl)
+		gomock.InOrder(
+			mockClient.EXPECT().SubmitLog(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil, errSubmit),
+			mockClient.EXPECT().SubmitLog(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, body []datadogV2.HTTPLogItem, _ ...datadogV2.SubmitLogOptionalParameters) (any, *http.Response, error) {
+					submitted = append(submitted, body...)
+					return nil, nil, nil
+				}).MaxTimes(1),
+		)
+
+		client := logs.NewClient(mockClient)
+		ctx := context.Background()
+		logger, _ := MockLogger()
+		for i := range logs.MaxPayloadAmount - 1 {
+			require.NoError(t, client.AddRawLog(ctx, time.Now, logger, datadogV2.HTTPLogItem{Message: fmt.Sprintf("log %d", i)}))
+		}
+
+		// WHEN
+		addErr := client.AddRawLog(ctx, time.Now, logger, datadogV2.HTTPLogItem{Message: "trigger"})
+		flushErr := client.Flush(ctx)
+
+		// THEN - the error is reported, and the log goes out with the next batch
+		assert.ErrorIs(t, addErr, errSubmit)
+		assert.NoError(t, flushErr)
+		assert.Len(t, client.FailedLogs, logs.MaxPayloadAmount-1)
+		require.Len(t, submitted, 1)
+		assert.Equal(t, "trigger", submitted[0].Message)
 	})
 }
 

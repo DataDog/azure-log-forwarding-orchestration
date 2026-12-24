@@ -89,14 +89,14 @@ func (c *Client) AddRawLog(ctx context.Context, now customtime.Now, logger *log.
 	}
 	logBytes := int64(len(rawBytes))
 	if c.shouldFlushBytes(logBytes) {
-		if err := c.Flush(ctx); err != nil {
-			return err
-		}
+		err = c.Flush(ctx)
 	}
 
+	// Buffer the log even if the flush failed. Flush only moves the logs that
+	// were already buffered to FailedLogs, so returning early would lose this one.
 	c.logsBuffer = append(c.logsBuffer, log)
 	c.currentSize += logBytes
-	return nil
+	return err
 }
 
 // Flush sends all buffered logs to the Datadog API.
