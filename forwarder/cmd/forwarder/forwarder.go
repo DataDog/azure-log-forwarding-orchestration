@@ -146,19 +146,20 @@ func parseLogs(ctx context.Context, reader io.ReadCloser, blob storage.Blob, pii
 }
 
 func processLogs(ctx context.Context, logsClient *logs.Client, now customtime.Now, logger *log.Entry, logsCh <-chan *logs.Log, resourceIdCh chan<- string, resourceBytesCh chan<- resourceBytes) (err error) {
-LogChannelLoop:
+	// Keep reading after the context is done. Cursors are already past every log
+	// in the channel, so a log dropped here would never be read again. Its
+	// submission fails instead, which leaves it in FailedLogs for the DLQ. Only
+	// the metrics are skipped, because their readers stop with the context.
 	for logItem := range logsCh {
 		select {
 		case resourceIdCh <- logItem.ResourceId:
 		case <-ctx.Done():
-			break LogChannelLoop
 		}
 		currErr := logsClient.AddLog(ctx, now, logger, logItem, environment.Get(environment.ControlPlaneId))
 		err = errors.Join(err, currErr)
 		select {
 		case resourceBytesCh <- resourceBytes{resourceId: logItem.ResourceId, bytes: logItem.RawLength()}:
 		case <-ctx.Done():
-			break LogChannelLoop
 		}
 	}
 

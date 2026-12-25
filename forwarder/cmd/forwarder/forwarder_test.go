@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DataDog/azure-log-forwarding-orchestration/forwarder/internal/pointer"
@@ -821,6 +822,69 @@ func TestRun(t *testing.T) {
 			assert.Contains(t, dlqLogs[0].Message, testString, "DLQ log should contain our test message")
 		}
 	})
+
+	t.Run("saves logs still in the channel to DLQ when context times out", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, testSavesLogsInChannelOnTimeout)
+	})
+}
+
+// testSavesLogsInChannelOnTimeout runs on a fake clock, so the deadline only
+// expires once every goroutine is blocked on the hanging submission.
+func testSavesLogsInChannelOnTimeout(t *testing.T) {
+	// GIVEN - enough logs to fill a batch, where the last one triggers its
+	// submission, and one more that waits in the channel while that hangs
+	now := time.Now()
+	var content strings.Builder
+	addLine := func(name string) {
+		fmt.Fprintf(&content, `{"time":"%s","resourceId":"%s","category":"a","name":"%s"}`+"\n", azureTimestamp(now), resourceId, name)
+	}
+	for i := range logs.MaxPayloadAmount {
+		addLine(fmt.Sprintf("batch-%d", i))
+	}
+	addLine("in-channel")
+
+	containerName := "insights-logs-test"
+	blobItem := newBlobItem("channel-timeout-test", int64(content.Len()), now)
+
+	getDownloadResp := func(o *azblob.DownloadStreamOptions) azblob.DownloadStreamResponse {
+		resp := azblob.DownloadStreamResponse{}
+		resp.Body = io.NopCloser(strings.NewReader(content.String()))
+		return resp
+	}
+	cursorResp := azblob.DownloadStreamResponse{}
+	cursorResp.Body = io.NopCloser(strings.NewReader("{}"))
+	deadLetterQueueResp := azblob.DownloadStreamResponse{}
+	deadLetterQueueResp.Body = io.NopCloser(strings.NewReader("[]"))
+
+	var savedCursors *cursor.Cursors
+	var savedDLQ []datadogV2.HTTPLogItem
+	uploadFunc := func(ctx context.Context, containerName string, blobName string, content []byte, o *azblob.UploadBufferOptions) (azblob.UploadBufferResponse, error) {
+		switch blobName {
+		case cursor.BlobName:
+			savedCursors = cursor.FromBytes(content, log.NewEntry(nullLogger()))
+		case deadletterqueue.BlobName:
+			assert.NoError(t, json.Unmarshal(content, &savedDLQ))
+		}
+		return azblob.UploadBufferResponse{}, nil
+	}
+	logResp := func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), ForwarderMaxRuntime)
+	defer cancel()
+
+	// WHEN
+	_, _ = mockedRun(t, timeoutCtx, []*service.ContainerItem{newContainerItem(containerName)}, []*container.BlobItem{blobItem},
+		getDownloadResp, cursorResp, deadLetterQueueResp, uploadFunc, logResp, time.Now)
+
+	// THEN - the cursor is past every log, so every log must be in the DLQ
+	require.NotNil(t, savedCursors)
+	assert.Equal(t, int64(content.Len()), savedCursors.Get(containerName, *blobItem.Name))
+	require.Len(t, savedDLQ, logs.MaxPayloadAmount+1)
+	assert.Contains(t, savedDLQ[logs.MaxPayloadAmount].Message, "in-channel")
 }
 
 func TestProcessLogs(t *testing.T) {
@@ -957,6 +1021,37 @@ func TestProcessLogs(t *testing.T) {
 		// THEN
 		assert.Nil(t, err)
 		mockDDClient.EXPECT().SubmitLog(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	})
+
+	t.Run("keeps every log in the channel when the context has timed out", func(t *testing.T) {
+		t.Parallel()
+		// GIVEN - an expired context, logs left in the channel, and nobody reading the counters
+		ctx, cancel := context.WithTimeout(context.Background(), 0)
+		defer cancel()
+		<-ctx.Done()
+
+		ctrl := gomock.NewController(t)
+		mockDDClient := logmocks.NewMockDatadogLogsSubmitter(ctrl)
+		mockDDClient.EXPECT().SubmitLog(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil, context.DeadlineExceeded).AnyTimes()
+		datadogClient := logs.NewClient(mockDDClient)
+
+		messages := []string{"first", "second", "third"}
+		logsCh := make(chan *logs.Log, len(messages))
+		for _, message := range messages {
+			logsCh <- &logs.Log{Content: []byte(message), ResourceId: resourceId, Time: time.Now()}
+		}
+		close(logsCh)
+
+		// WHEN
+		err := processLogs(ctx, datadogClient, time.Now, log.NewEntry(nullLogger()), logsCh, make(chan string), make(chan resourceBytes))
+
+		// THEN - every log is in FailedLogs, which run adds to the DLQ
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		var failed []string
+		for _, item := range datadogClient.FailedLogs {
+			failed = append(failed, item.Message)
+		}
+		assert.Equal(t, messages, failed)
 	})
 }
 
