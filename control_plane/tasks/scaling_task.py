@@ -552,7 +552,7 @@ class ScalingTask(Task):
         self.log.info("Updating settings for forwarder %s", config_id)
         # just await the begin_update call, don't poll for it to finish
         await client.create_or_update_log_forwarder_container_app(
-            region, config_id, env=expected_settings, secrets=expected_secrets
+            region, config_id, tags=forwarder.tags, env=expected_settings, secrets=expected_secrets
         )
 
     async def ensure_forwarder_env_ready(

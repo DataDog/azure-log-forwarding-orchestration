@@ -769,7 +769,7 @@ class TestScalingTask(TaskTestCase):
         self.client.get_forwarder_resources.assert_awaited_once_with(OLD_LOG_FORWARDER_ID)
         self.assertEqual(self.cache, {SUB_ID1: {}})
 
-    async def test_ensure_region_forwarders_fixes_missing_settings(self):
+    async def test_ensure_region_forwarders_fixes_missing_settings_and_preserves_tags(self):
         actual_settings = [
             EnvironmentVar(name=STORAGE_CONNECTION_SETTING, secret_ref=CONNECTION_STRING_SECRET),
             EnvironmentVar(name=DD_API_KEY_SETTING, secret_ref="messed-up-secret"),
@@ -782,8 +782,13 @@ class TestScalingTask(TaskTestCase):
             Secret(name=CONNECTION_STRING_SECRET, value="invalid_connection_string"),
         ]
         self.forwarder_resources_mapping.clear()
+        existing_tags = {"owner": "log-forwarding"}
         self.forwarder_resources_mapping[OLD_LOG_FORWARDER_ID] = (
-            mock(template=mock(containers=[mock(env=actual_settings)]), configuration=mock(secrets=actual_secrets)),
+            mock(
+                template=mock(containers=[mock(env=actual_settings)]),
+                configuration=mock(secrets=actual_secrets),
+                tags=existing_tags,
+            ),
             mock(),
         )
         await self.run_scaling_task(
@@ -802,6 +807,7 @@ class TestScalingTask(TaskTestCase):
         self.client.create_or_update_log_forwarder_container_app.assert_awaited_once_with(
             EAST_US,
             OLD_LOG_FORWARDER_ID,
+            tags=existing_tags,
             env=[
                 AzureModelMatcher(dict(name=STORAGE_CONNECTION_SETTING, secret_ref=CONNECTION_STRING_SECRET)),
                 AzureModelMatcher(dict(name=DD_API_KEY_SETTING, secret_ref=DD_API_KEY_SECRET)),
