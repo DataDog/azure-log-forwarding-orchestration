@@ -158,12 +158,16 @@ class TestLogForwarderClient(AsyncTestCase):
                     "sku": {"name": "Standard_LRS"},
                     "kind": "StorageV2",
                     "location": EAST_US,
+                    "tags": {"datadog_cloud_integration": "azure"},
                     "public_network_access": "Enabled",
                     "minimum_tls_version": "TLS1_2",
                     "enable_https_traffic_only": True,
                     "allow_blob_public_access": False,
                 }
             ),
+        )
+        self.assertEqual(
+            storage_create.await_args_list[0].args[2].serialize()["tags"], {"datadog_cloud_integration": "azure"}
         )
         (await storage_create()).result.assert_awaited_once_with()
         # container job
@@ -174,6 +178,7 @@ class TestLogForwarderClient(AsyncTestCase):
             AzureModelMatcher(
                 {
                     "location": EAST_US,
+                    "tags": {"datadog_cloud_integration": "azure"},
                     "environment_id": "/subscriptions/decc348e-ca9e-4925-b351-ae56b0d9f811/resourcegroups/test_lfo/providers/microsoft.app/managedenvironments/dd-log-forwarder-env-e90ecb54476d-eastus",
                     "configuration": {
                         "secrets": [
@@ -218,6 +223,10 @@ class TestLogForwarderClient(AsyncTestCase):
                 }
             ),
         )
+        self.assertEqual(
+            container_app_job_create.await_args_list[0].args[2].serialize()["tags"],
+            {"datadog_cloud_integration": "azure"},
+        )
         (await container_app_job_create()).result.assert_awaited_once_with()
 
     def generated_settings(self) -> dict[str | None, str | None]:
@@ -255,6 +264,7 @@ class TestLogForwarderClient(AsyncTestCase):
                     "sku": {"name": "Standard_LRS"},
                     "kind": "StorageV2",
                     "location": NEW_ZEALAND_NORTH,
+                    "tags": {"datadog_cloud_integration": "azure"},
                     "public_network_access": "Enabled",
                     "minimum_tls_version": "TLS1_2",
                     "enable_https_traffic_only": True,
@@ -271,6 +281,7 @@ class TestLogForwarderClient(AsyncTestCase):
             AzureModelMatcher(
                 {
                     "location": EAST_US,
+                    "tags": {"datadog_cloud_integration": "azure"},
                     "environment_id": "/subscriptions/decc348e-ca9e-4925-b351-ae56b0d9f811/resourcegroups/test_lfo/providers/microsoft.app/managedenvironments/dd-log-forwarder-env-e90ecb54476d-eastus",
                     "configuration": {
                         "secrets": [
@@ -996,7 +1007,12 @@ class TestLogForwarderClient(AsyncTestCase):
         asp_create.assert_awaited_once_with(
             RESOURCE_GROUP_NAME,
             MANAGED_ENV_EAST_US_NAME,
-            AzureModelMatcher({"location": EAST_US, "zone_redundant": False}),
+            AzureModelMatcher(
+                {"location": EAST_US, "zone_redundant": False, "tags": {"datadog_cloud_integration": "azure"}}
+            ),
+        )
+        self.assertEqual(
+            asp_create.await_args_list[0].args[2].serialize()["tags"], {"datadog_cloud_integration": "azure"}
         )
         (await asp_create()).result.assert_awaited_once_with()
 
@@ -1007,7 +1023,9 @@ class TestLogForwarderClient(AsyncTestCase):
         asp_create.assert_awaited_once_with(
             RESOURCE_GROUP_NAME,
             MANAGED_ENV_EAST_US_NAME,
-            AzureModelMatcher({"location": EAST_US, "zone_redundant": False}),
+            AzureModelMatcher(
+                {"location": EAST_US, "zone_redundant": False, "tags": {"datadog_cloud_integration": "azure"}}
+            ),
         )
         (await asp_create()).result.assert_not_called()
 

@@ -105,6 +105,7 @@ from tasks.deploy_common import wait_for_resource
 from tasks.telemetry import TELEMETRY_ENABLED
 
 FORWARDER_METRIC_CONTAINER_NAME = "dd-forwarder"
+FORWARDER_RESOURCE_TAGS = {"datadog_cloud_integration": "azure"}
 
 
 FORWARDER_TIMEOUT_SECONDS = 1800  # 30 minutes
@@ -240,9 +241,12 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
         storage_account_name = get_storage_account_name(config_id)
 
         await wait_for_resource(*await self.create_log_forwarder_storage_account(region, storage_account_name))
+        job_poller = await self.create_or_update_log_forwarder_container_app(
+            region, config_id, tags=FORWARDER_RESOURCE_TAGS
+        )
 
         maybe_errors = await gather(
-            wait_for_resource(*await self.create_or_update_log_forwarder_container_app(region, config_id)),
+            wait_for_resource(*job_poller),
             self.create_log_forwarder_containers(storage_account_name),
             self.create_log_forwarder_storage_management_policy(storage_account_name),
             return_exceptions=True,
@@ -303,6 +307,7 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
                 ),
                 kind="StorageV2",
                 location=region,
+                tags=FORWARDER_RESOURCE_TAGS,
                 public_network_access=PublicNetworkAccess.ENABLED,
                 minimum_tls_version="TLS1_2",
                 enable_https_traffic_only=True,
@@ -325,6 +330,7 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
             env_name,
             ManagedEnvironment(
                 location=container_app_region,
+                tags=FORWARDER_RESOURCE_TAGS,
                 zone_redundant=False,
             ),
         )
@@ -359,6 +365,7 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
         region: str,
         config_id: str,
         *,
+        tags: dict[str, str] | None,
         env: list[EnvironmentVar] | None = None,
         secrets: list[Secret] | None = None,
     ) -> ResourcePoller[Job]:
@@ -371,6 +378,7 @@ class LogForwarderClient(AbstractAsyncContextManager["LogForwarderClient"]):
             job_name,
             Job(
                 location=forwarder_region,
+                tags=tags,
                 environment_id=get_managed_env_id(
                     self.subscription_id,
                     self.resource_group,
