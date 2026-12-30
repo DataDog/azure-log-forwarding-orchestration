@@ -32,8 +32,7 @@ type Hook struct {
 }
 
 // NewHook creates a new Hook.
-// The context must be the one configured with the Datadog API key and site,
-// e.g. the forwarder's run context; it is used when submitting telemetry logs.
+// The context must be configured with the Datadog API key and site,
 func NewHook(ctx context.Context, client *Client, logger *logrus.Entry) Hook {
 	return Hook{
 		ctx:    ctx,
