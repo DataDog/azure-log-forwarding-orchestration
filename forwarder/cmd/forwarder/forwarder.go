@@ -146,19 +146,21 @@ func parseLogs(ctx context.Context, reader io.ReadCloser, blob storage.Blob, pii
 }
 
 func processLogs(ctx context.Context, logsClient *logs.Client, now customtime.Now, logger *log.Entry, logsCh <-chan *logs.Log, resourceIdCh chan<- string, resourceBytesCh chan<- resourceBytes) (err error) {
-LogChannelLoop:
+	// Keep reading logs from the channel after the context is done. The cursors
+	// have already moved past every log sent to the channel, so any logs
+	// remaining in the channel would never be read again. When the logs are
+	// submitted by the client, the expired context will cause them to move to the
+	// DLQ and be retried. Log metrics are skipped for these logs.
 	for logItem := range logsCh {
 		select {
 		case resourceIdCh <- logItem.ResourceId:
 		case <-ctx.Done():
-			break LogChannelLoop
 		}
 		currErr := logsClient.AddLog(ctx, now, logger, logItem, environment.Get(environment.ControlPlaneId))
 		err = errors.Join(err, currErr)
 		select {
 		case resourceBytesCh <- resourceBytes{resourceId: logItem.ResourceId, bytes: logItem.RawLength()}:
 		case <-ctx.Done():
-			break LogChannelLoop
 		}
 	}
 
