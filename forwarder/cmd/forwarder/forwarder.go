@@ -37,6 +37,9 @@ const (
 	ForwarderMaxRuntime = 45 * time.Second
 	EvpOriginHeader     = "dd-evp-origin"
 	LfoValue            = "lfo"
+
+	// dlqStorageTimeout is how long loading the DLQ may take, and how long saving it may take.
+	dlqStorageTimeout = 5 * time.Second
 )
 
 // resourceBytes is a struct to hold the resource id and the number of bytes processed for that resource.
@@ -340,10 +343,12 @@ func fetchAndProcessLogs(ctx context.Context, storageClient *storage.Client, log
 }
 
 func processDeadLetterQueue(ctx context.Context, now customtime.Now, logger *log.Entry, storageClient *storage.Client, logsClient *logs.Client, flushedLogsClients []*logs.Client) error {
-	loadAndSaveCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// The DLQ is loaded and saved even if the run has timed out, but with a time
+	// limit on each, so that the run ends before the next one loads the DLQ.
+	loadCtx, cancelLoad := context.WithTimeout(context.Background(), dlqStorageTimeout)
+	defer cancelLoad()
 
-	dlq, err := deadletterqueue.Load(loadAndSaveCtx, storageClient, logsClient)
+	dlq, err := deadletterqueue.Load(loadCtx, storageClient, logsClient)
 	if err != nil {
 		return err
 	}
@@ -354,7 +359,9 @@ func processDeadLetterQueue(ctx context.Context, now customtime.Now, logger *log
 		dlq.Add(client.FailedLogs)
 	}
 
-	return dlq.Save(loadAndSaveCtx, storageClient, now, logger)
+	saveCtx, cancelSave := context.WithTimeout(context.Background(), dlqStorageTimeout)
+	defer cancelSave()
+	return dlq.Save(saveCtx, storageClient, now, logger)
 }
 
 func run(ctx context.Context, logParent *log.Logger, goroutineCount int, datadogConfig *datadog.Configuration, azBlobClient storage.AzureBlobClient, piiScrubber logs.Scrubber, now customtime.Now, versionTag string) error {
