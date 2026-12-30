@@ -39,6 +39,26 @@ func TestBlankLines(t *testing.T) {
 					require.NoError(t, err)
 					assertIntegrityMessages(t, messages, expected, expected)
 					require.Equal(t, int64(len(data)), checkpoints.Get(blob.Container.Name, blob.Name))
+
+					t.Run("logs appended after blank lines", func(t *testing.T) {
+						initial := bytes.Join([][]byte{first, []byte("\n" + blank + "  ")}, nil)
+						checkpoints := cursor.New(nil)
+						blob := c.blob()
+
+						messages, err := forwardIntegrityBlob(t, c, initial, checkpoints, 0, blob)
+						require.NoError(t, err)
+						firstMessages := integrityExpectedMessages(t, c, first)
+						assertIntegrityMessages(t, messages, firstMessages, firstMessages)
+						start := checkpoints.Get(blob.Container.Name, blob.Name)
+						require.Equal(t, int64(len(initial)), start)
+
+						full := bytes.Join([][]byte{initial, second, nil}, []byte("\n"))
+						messages, err = forwardIntegrityBlob(t, c, full, checkpoints, start, blob)
+						require.NoError(t, err)
+						secondMessages := integrityExpectedMessages(t, c, second)
+						assertIntegrityMessages(t, messages, secondMessages, secondMessages)
+						require.Equal(t, int64(len(full)), checkpoints.Get(blob.Container.Name, blob.Name))
+					})
 				})
 			}
 
