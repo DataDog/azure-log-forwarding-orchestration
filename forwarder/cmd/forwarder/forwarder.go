@@ -370,7 +370,7 @@ func run(ctx context.Context, logParent *log.Logger, goroutineCount int, datadog
 		hookClient = logs.NewClient(datadogLogsClient)
 		hookLogger := log.New()
 
-		logParent.AddHook(logs.NewHook(hookClient, log.NewEntry(hookLogger)))
+		logParent.AddHook(logs.NewHook(ctx, hookClient, log.NewEntry(hookLogger)))
 	}
 
 	logger := logParent.WithField("run_id", start.Unix())
