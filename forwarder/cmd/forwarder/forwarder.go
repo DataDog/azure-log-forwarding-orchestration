@@ -146,10 +146,11 @@ func parseLogs(ctx context.Context, reader io.ReadCloser, blob storage.Blob, pii
 }
 
 func processLogs(ctx context.Context, logsClient *logs.Client, now customtime.Now, logger *log.Entry, logsCh <-chan *logs.Log, resourceIdCh chan<- string, resourceBytesCh chan<- resourceBytes) (err error) {
-	// Keep reading after the context is done. Cursors are already past every log
-	// in the channel, so a log dropped here would never be read again. Its
-	// submission fails instead, which leaves it in FailedLogs for the DLQ. Only
-	// the metrics are skipped, because their readers stop with the context.
+	// Keep reading logs from the channel after the context is done. The cursors
+	// have already moved past every log sent to the channel, so any logs
+	// remaining in the channel would never be read again. When the logs are
+	// submitted by the client, the expired context will cause them to move to the
+	// DLQ and be retried. Log metrics are skipped for these logs.
 	for logItem := range logsCh {
 		select {
 		case resourceIdCh <- logItem.ResourceId:
