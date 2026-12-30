@@ -26,13 +26,16 @@ const ServiceName = "dd-azure-forwarder"
 
 // Hook is a logrus hook that sends logs to Datadog.
 type Hook struct {
+	ctx    context.Context
 	client *Client
 	logger *logrus.Entry
 }
 
 // NewHook creates a new Hook.
-func NewHook(client *Client, logger *logrus.Entry) Hook {
+// The context must be configured with the Datadog API key and site,
+func NewHook(ctx context.Context, client *Client, logger *logrus.Entry) Hook {
 	return Hook{
+		ctx:    ctx,
 		client: client,
 		logger: logger,
 	}
@@ -56,5 +59,5 @@ func (h Hook) Fire(entry *logrus.Entry) error {
 		Service:              pointer.Get(ServiceName),
 		AdditionalProperties: additionalProperties,
 	}
-	return h.client.AddRawLog(context.Background(), time.Now, h.logger, log)
+	return h.client.AddRawLog(h.ctx, time.Now, h.logger, log)
 }
