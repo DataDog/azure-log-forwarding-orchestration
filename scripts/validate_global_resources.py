@@ -7005,6 +7005,12 @@ class Lab:
             and self.state["evidence"].get("run-failure", {}).get("phase") == "fresh-transition"
         ):
             shutdown_holds.update({"fresh-reset", "fresh-replay"})
+        if (
+            (discard_failed_lab_data or "failed-lab-disposal" in self.state["evidence"])
+            and self.config["scenario"] == "recovery"
+            and self.state["evidence"].get("run-failure", {}).get("phase") == "recovery-transition"
+        ):
+            shutdown_holds.add("recovery")
         if (self.state.get("root_deployment") or self.state.get("tasks")) and not set(
             self.state.get("cleanup_holds", {})
         ) - shutdown_holds:

@@ -2947,9 +2947,9 @@ class TestLab(unittest.TestCase):
         deletions = [c for c in self.azure.calls if c[:2] == ["group", "delete"]]
         self.assertEqual(len(deletions), 1)
 
-    def runtime_teardown_fixture(self, name):
+    def runtime_teardown_fixture(self, name, *, scenario=None):
         config = copy.deepcopy(self.config)
-        config["scenario"] = name if name in {"fresh", "upgrade", "recovery"} else "upgrade"
+        config["scenario"] = scenario or (name if name in {"fresh", "upgrade", "recovery"} else "upgrade")
         if config["scenario"] == "recovery":
             config["recovery"] = copy.deepcopy(config["candidate"])
         root = self.root / ("teardown-" + name)
@@ -3010,8 +3010,8 @@ class TestLab(unittest.TestCase):
                 self.assertEqual(lab.state["operations"], before)
                 self.assertEqual(events.count("shutdown"), 1)
 
-    def failed_lab_disposal_fixture(self, name):
-        lab, azure, events = self.runtime_teardown_fixture(name)
+    def failed_lab_disposal_fixture(self, name, *, scenario=None):
+        lab, azure, events = self.runtime_teardown_fixture(name, scenario=scenario)
         failure = {"phase": "candidate-transition", "type": "ValidationError", "reason": "missing exported marker"}
         lab.state["evidence"]["run-failure"] = failure
         lab.state["cleanup_holds"] = {
@@ -3062,6 +3062,50 @@ class TestLab(unittest.TestCase):
         lab.down()
         self.assertEqual(lab.state["operations"], operations)
         self.assertNotIn("teardown-shutdown", lab.state["evidence"])
+
+    def test_explicit_failed_recovery_disposal_preserves_failure_and_requires_export_inventory(self):
+        lab, azure, events, failure = self.failed_lab_disposal_fixture("recovery")
+        failure["phase"] = "recovery-transition"
+        failure["reason"] = "Controlled job did not succeed: scaling_task/Failed"
+        lab.state["cleanup_holds"] = {
+            key: {"reason": "recovery incomplete"} for key in ("recovery", "preserved-regional-routes")
+        }
+        lab.down(discard_failed_lab_data=True)
+        self.assertEqual(lab.state["phase"], "disposed")
+        self.assertEqual(lab.state["evidence"]["run-failure"], failure)
+        self.assertFalse(lab.state["evidence"]["failed-lab-disposal"]["drain_proven"])
+        self.assertFalse(lab.state["evidence"]["failed-lab-disposal"]["functional_acceptance_credit"])
+        self.assertEqual(azure.resources, {})
+        self.assertLess(events.index("stop-exports"), events.index("independent-scan"))
+        self.assertLess(events.index("independent-scan"), events.index("delete-grants"))
+        assert isinstance(lab.shutdown_lab, Mock)
+        lab.shutdown_lab.assert_not_called()
+        self.assertNotIn("teardown-shutdown", lab.state["evidence"])
+        before = copy.deepcopy(lab.state["operations"])
+        lab.down()
+        self.assertEqual(lab.state["operations"], before)
+
+    def test_failed_recovery_hold_still_requires_explicit_disposal_and_matching_failure(self):
+        for fault in ("no-discard", "wrong-phase", "wrong-scenario", "unknown-hold", "export-still-active"):
+            with self.subTest(fault=fault):
+                lab, azure, events, failure = self.failed_lab_disposal_fixture(
+                    "failed-recovery-" + fault, scenario="upgrade" if fault == "wrong-scenario" else "recovery"
+                )
+                failure["phase"] = "recovery-transition"
+                lab.state["cleanup_holds"] = {"recovery": {"reason": "recovery incomplete"}}
+                if fault == "wrong-phase":
+                    failure["phase"] = "candidate-transition"
+                elif fault == "unknown-hold":
+                    lab.state["cleanup_holds"]["unknown-export"] = {"reason": "unknown destination"}
+                elif fault == "export-still-active":
+                    lab.require_exports_stopped = Mock(side_effect=validation.ValidationError("export remains"))
+                before = copy.deepcopy(azure.resources)
+                with self.assertRaises(validation.ValidationError):
+                    lab.down(discard_failed_lab_data=fault != "no-discard")
+                self.assertEqual(azure.resources, before)
+                assert isinstance(lab.delete_grants, Mock)
+                lab.delete_grants.assert_not_called()
+                self.assertNotIn("delete-group", events)
 
     def test_explicit_cleanup_only_disposal_preserves_successful_observations(self):
         lab, azure, events, _ = self.failed_lab_disposal_fixture("cleanup-only")
