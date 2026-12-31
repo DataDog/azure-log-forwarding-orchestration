@@ -1043,6 +1043,76 @@ var (
 func TestCursors(t *testing.T) {
 	t.Parallel()
 
+	t.Run("resumes from saved cursor after blank lines", func(t *testing.T) {
+		t.Parallel()
+		containerName := "insights-logs-functionapplogs"
+		blobName := "function_app_logs.json"
+		containerPage := []*service.ContainerItem{newContainerItem(containerName)}
+		now := time.Now()
+		customNow := func() time.Time { return now }
+		first := getLogWithContent("before-blank-lines", 5*time.Minute)
+		second := getLogWithContent("appended-after-blank-lines", 5*time.Minute)
+		savedCursor := []byte("{}")
+		var currentLogData []byte
+		var previousLength int64
+
+		for _, step := range []struct {
+			name     string
+			appended []byte
+			message  string
+			absent   string
+		}{
+			{"initial run", append(first, []byte("\n\n\r\n \t\n  ")...), "before-blank-lines", "appended-after-blank-lines"},
+			{"after append", bytes.Join([][]byte{nil, second, nil}, []byte("\n")), "appended-after-blank-lines", "before-blank-lines"},
+		} {
+			t.Run(step.name, func(t *testing.T) {
+				currentLogData = append(currentLogData, step.appended...)
+				currentLength := int64(len(currentLogData))
+				blobItem := &container.BlobItem{
+					Name: &blobName,
+					Properties: &container.BlobProperties{
+						ContentLength: &currentLength,
+						CreationTime:  pointer.Get(now),
+					},
+				}
+				cursorResp := azblob.DownloadStreamResponse{}
+				cursorResp.Body = io.NopCloser(bytes.NewReader(savedCursor))
+				deadLetterQueueResp := azblob.DownloadStreamResponse{}
+				deadLetterQueueResp.Body = io.NopCloser(strings.NewReader("[]"))
+
+				var uploadedCursor []byte
+				uploadFunc := func(_ context.Context, _, name string, content []byte, _ *azblob.UploadBufferOptions) (azblob.UploadBufferResponse, error) {
+					if name == cursor.BlobName {
+						uploadedCursor = bytes.Clone(content)
+					}
+					return azblob.UploadBufferResponse{}, nil
+				}
+				getDownloadResp := func(o *azblob.DownloadStreamOptions) azblob.DownloadStreamResponse {
+					assert.Equal(t, previousLength, o.Range.Offset)
+					assert.Equal(t, currentLength-previousLength, o.Range.Count)
+					resp := azblob.DownloadStreamResponse{}
+					resp.Body = io.NopCloser(bytes.NewReader(currentLogData[o.Range.Offset:]))
+					return resp
+				}
+				logResp := func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+
+				submittedLogs, err := mockedRun(t, context.Background(), containerPage, []*container.BlobItem{blobItem}, getDownloadResp, cursorResp, deadLetterQueueResp, uploadFunc, logResp, customNow)
+
+				require.NoError(t, err)
+				require.Len(t, submittedLogs, 1)
+				assert.Contains(t, submittedLogs[0].Message, step.message)
+				assert.NotContains(t, submittedLogs[0].Message, step.absent)
+				require.NotEmpty(t, uploadedCursor)
+				checkpoints := cursor.FromBytes(uploadedCursor, log.NewEntry(nullLogger()))
+				require.Equal(t, currentLength, checkpoints.Get(containerName, blobName))
+				savedCursor = uploadedCursor
+				previousLength = currentLength
+			})
+		}
+	})
+
 	t.Run("works with aks logs", func(t *testing.T) {
 		t.Parallel()
 		// GIVEN
@@ -1061,9 +1131,12 @@ func TestCursors(t *testing.T) {
 		}
 
 		lastCursor := cursor.New(nil)
+		savedCursor := []byte("{}")
+		var expectedLogs []datadogV2.HTTPLogItem
 
 		for range numExecutions {
 			// REPEATED GIVEN
+			expectedOffset := int64(len(currentLogData))
 			currentLogData = append(currentLogData, aksLogData...)
 			currentLength := int64(len(currentLogData))
 
@@ -1076,19 +1149,22 @@ func TestCursors(t *testing.T) {
 			}
 
 			cursorResp := azblob.DownloadStreamResponse{}
-			cursorResp.Body = io.NopCloser(strings.NewReader("{}"))
+			cursorResp.Body = io.NopCloser(bytes.NewReader(savedCursor))
 
 			deadLetterQeueResp := azblob.DownloadStreamResponse{}
 			deadLetterQeueResp.Body = io.NopCloser(strings.NewReader("[]"))
 
 			uploadFunc := func(ctx context.Context, containerName string, blobName string, content []byte, o *azblob.UploadBufferOptions) (azblob.UploadBufferResponse, error) {
 				if blobName == cursor.BlobName {
+					savedCursor = bytes.Clone(content)
 					lastCursor = cursor.FromBytes(content, log.NewEntry(nullLogger()))
 				}
 				return azblob.UploadBufferResponse{}, nil
 			}
 
 			getDownloadResp := func(o *azblob.DownloadStreamOptions) azblob.DownloadStreamResponse {
+				assert.Equal(t, expectedOffset, o.Range.Offset)
+				assert.Equal(t, currentLength-expectedOffset, o.Range.Count)
 				resp := azblob.DownloadStreamResponse{}
 				resp.Body = io.NopCloser(strings.NewReader(string(currentLogData[o.Range.Offset:])))
 				return resp
@@ -1107,7 +1183,13 @@ func TestCursors(t *testing.T) {
 			// THEN
 			assert.NoError(t, err)
 
-			assert.Equal(t, int64(len(currentLogData)), lastCursor.Get(containerName, blobName))
+			require.Equal(t, int64(len(currentLogData)), lastCursor.Get(containerName, blobName))
+			if expectedLogs == nil {
+				require.NotEmpty(t, submittedLogs)
+				expectedLogs = submittedLogs
+			} else {
+				require.ElementsMatch(t, expectedLogs, submittedLogs, "each append must submit exactly one fixture batch")
+			}
 
 			for _, logItem := range submittedLogs {
 				assert.Equal(t, azureService, *logItem.Service)
@@ -1130,14 +1212,17 @@ func TestCursors(t *testing.T) {
 		var currentLogData []byte
 
 		lastCursor := cursor.New(nil)
+		savedCursor := []byte("{}")
+		var expectedLogs []datadogV2.HTTPLogItem
 
 		customNow := func() time.Time {
-			// return the time object for timestamp (UTC): 2025-04-21T17:30:25Z
-			return time.Now()
+			// Keep fixture logs within the intake's 18-hour age limit.
+			return time.Date(2024, 11, 11, 19, 0, 0, 0, time.UTC)
 		}
 
 		for range numExecutions {
 			// REPEATED GIVEN
+			expectedOffset := int64(len(currentLogData))
 			currentLogData = append(currentLogData, functionAppLogData...)
 			currentLength := int64(len(currentLogData))
 
@@ -1150,19 +1235,22 @@ func TestCursors(t *testing.T) {
 			}
 
 			cursorResp := azblob.DownloadStreamResponse{}
-			cursorResp.Body = io.NopCloser(strings.NewReader("{}"))
+			cursorResp.Body = io.NopCloser(bytes.NewReader(savedCursor))
 
 			deadLetterQueueResp := azblob.DownloadStreamResponse{}
 			deadLetterQueueResp.Body = io.NopCloser(strings.NewReader("[]"))
 
 			uploadFunc := func(ctx context.Context, containerName string, blobName string, content []byte, o *azblob.UploadBufferOptions) (azblob.UploadBufferResponse, error) {
 				if blobName == cursor.BlobName {
+					savedCursor = bytes.Clone(content)
 					lastCursor = cursor.FromBytes(content, log.NewEntry(nullLogger()))
 				}
 				return azblob.UploadBufferResponse{}, nil
 			}
 
 			getDownloadResp := func(o *azblob.DownloadStreamOptions) azblob.DownloadStreamResponse {
+				assert.Equal(t, expectedOffset, o.Range.Offset)
+				assert.Equal(t, currentLength-expectedOffset, o.Range.Count)
 				resp := azblob.DownloadStreamResponse{}
 				resp.Body = io.NopCloser(strings.NewReader(string(currentLogData[o.Range.Offset:])))
 				return resp
@@ -1180,11 +1268,17 @@ func TestCursors(t *testing.T) {
 			// THEN
 			assert.NoError(t, err)
 
-			assert.Equal(t, int64(len(currentLogData)), lastCursor.Get(containerName, blobName))
+			require.Equal(t, int64(len(currentLogData)), lastCursor.Get(containerName, blobName))
+			if expectedLogs == nil {
+				require.NotEmpty(t, submittedLogs)
+				expectedLogs = submittedLogs
+			} else {
+				require.ElementsMatch(t, expectedLogs, submittedLogs, "each append must submit exactly one fixture batch")
+			}
 
 			for _, logItem := range submittedLogs {
 				assert.Equal(t, azureService, *logItem.Service)
-				assert.Equal(t, "azure.web.sites", *logItem.Ddsource)
+				assert.Equal(t, "azure.web", *logItem.Ddsource)
 				assert.Contains(t, *logItem.Ddtags, "forwarder:lfo")
 			}
 		}
@@ -1259,9 +1353,12 @@ func TestCursorsOnActiveDirectoryLogs(t *testing.T) {
 		now := time.Now()
 
 		lastCursor := cursor.New(nil)
+		savedCursor := []byte("{}")
+		var expectedLogs []datadogV2.HTTPLogItem
 
 		for range numExecutions {
 			// REPEATED GIVEN
+			expectedOffset := int64(len(currentLogData))
 			currentLogData = append(currentLogData, test.testLogData...)
 			currentLength := int64(len(currentLogData))
 
@@ -1274,19 +1371,22 @@ func TestCursorsOnActiveDirectoryLogs(t *testing.T) {
 			}
 
 			cursorResp := azblob.DownloadStreamResponse{}
-			cursorResp.Body = io.NopCloser(strings.NewReader("{}"))
+			cursorResp.Body = io.NopCloser(bytes.NewReader(savedCursor))
 
 			deadLetterQueueResp := azblob.DownloadStreamResponse{}
 			deadLetterQueueResp.Body = io.NopCloser(strings.NewReader("[]"))
 
 			uploadFunc := func(ctx context.Context, containerName string, blobName string, content []byte, o *azblob.UploadBufferOptions) (azblob.UploadBufferResponse, error) {
 				if blobName == cursor.BlobName {
+					savedCursor = bytes.Clone(content)
 					lastCursor = cursor.FromBytes(content, log.NewEntry(nullLogger()))
 				}
 				return azblob.UploadBufferResponse{}, nil
 			}
 
 			getDownloadResp := func(o *azblob.DownloadStreamOptions) azblob.DownloadStreamResponse {
+				assert.Equal(t, expectedOffset, o.Range.Offset)
+				assert.Equal(t, currentLength-expectedOffset, o.Range.Count)
 				resp := azblob.DownloadStreamResponse{}
 				resp.Body = io.NopCloser(strings.NewReader(string(currentLogData[o.Range.Offset:])))
 				return resp
@@ -1308,7 +1408,13 @@ func TestCursorsOnActiveDirectoryLogs(t *testing.T) {
 			// THEN
 			assert.NoError(t, err)
 
-			assert.Equal(t, int64(len(currentLogData)), lastCursor.Get(containerName, blobName), name)
+			require.Equal(t, int64(len(currentLogData)), lastCursor.Get(containerName, blobName), name)
+			if expectedLogs == nil {
+				require.NotEmpty(t, submittedLogs, name)
+				expectedLogs = submittedLogs
+			} else {
+				require.ElementsMatch(t, expectedLogs, submittedLogs, "%s: each append must submit exactly one fixture batch", name)
+			}
 
 			for _, logItem := range submittedLogs {
 				assert.Equal(t, azureService, *logItem.Service)
@@ -1326,16 +1432,19 @@ func TestCursorsOnVnetFlowLogs(t *testing.T) {
 		containerName string
 		testFileName  string
 		testLogData   string
+		now           time.Time
 	}{
 		"works with vnet flow event logs": {
 			containerName: "insights-logs-flowlogflowevent",
 			testFileName:  "flowevent_logs.json",
 			testLogData:   vnetFlowLogData,
+			now:           time.Date(2025, 8, 6, 16, 0, 0, 0, time.UTC),
 		},
 		"works with vnet network security group flow event logs": {
 			containerName: "insights-logs-networksecuritygroupflowevent",
 			testFileName:  "networksecuritygroupflowevent_logs.json",
 			testLogData:   networkSecurityGroupFlowEventLogData,
+			now:           time.Date(2025, 3, 21, 22, 0, 0, 0, time.UTC),
 		},
 	}
 
@@ -1352,6 +1461,8 @@ func TestCursorsOnVnetFlowLogs(t *testing.T) {
 		now := time.Now()
 
 		lastCursor := cursor.New(nil)
+		savedCursor := []byte("{}")
+		var expectedLogs []datadogV2.HTTPLogItem
 
 		for range numExecutions {
 			// REPEATED GIVEN
@@ -1367,19 +1478,23 @@ func TestCursorsOnVnetFlowLogs(t *testing.T) {
 			}
 
 			cursorResp := azblob.DownloadStreamResponse{}
-			cursorResp.Body = io.NopCloser(strings.NewReader("{}"))
+			cursorResp.Body = io.NopCloser(bytes.NewReader(savedCursor))
 
 			deadLetterQueueResp := azblob.DownloadStreamResponse{}
 			deadLetterQueueResp.Body = io.NopCloser(strings.NewReader("[]"))
 
 			uploadFunc := func(ctx context.Context, containerName string, blobName string, content []byte, o *azblob.UploadBufferOptions) (azblob.UploadBufferResponse, error) {
 				if blobName == cursor.BlobName {
+					savedCursor = bytes.Clone(content)
 					lastCursor = cursor.FromBytes(content, log.NewEntry(nullLogger()))
 				}
 				return azblob.UploadBufferResponse{}, nil
 			}
 
 			getDownloadResp := func(o *azblob.DownloadStreamOptions) azblob.DownloadStreamResponse {
+				// Flow logs need the JSON envelope even when resuming from a checkpoint.
+				assert.Zero(t, o.Range.Offset)
+				assert.Equal(t, currentLength, o.Range.Count)
 				resp := azblob.DownloadStreamResponse{}
 				resp.Body = io.NopCloser(strings.NewReader(string(currentLogData[o.Range.Offset:])))
 				return resp
@@ -1391,7 +1506,7 @@ func TestCursorsOnVnetFlowLogs(t *testing.T) {
 				}, nil
 			}
 			customNow := func() time.Time {
-				return time.Now()
+				return test.now
 			}
 
 			// WHEN
@@ -1402,7 +1517,13 @@ func TestCursorsOnVnetFlowLogs(t *testing.T) {
 
 			// A successfully parsed flow-log snapshot checkpoints EOF. On the next
 			// run, the forwarder can skip it unless Azure has appended more records.
-			assert.Equal(t, int64(len(currentLogData)), lastCursor.Get(containerName, blobName), name)
+			require.Equal(t, int64(len(currentLogData)), lastCursor.Get(containerName, blobName), name)
+			if expectedLogs == nil {
+				require.NotEmpty(t, submittedLogs, name)
+				expectedLogs = submittedLogs
+			} else {
+				require.ElementsMatch(t, expectedLogs, submittedLogs, "%s: each append must submit exactly one fixture batch", name)
+			}
 
 			for _, logItem := range submittedLogs {
 				assert.Equal(t, azureService, *logItem.Service)
